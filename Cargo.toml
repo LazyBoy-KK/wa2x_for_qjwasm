@@ -1,0 +1,20 @@
+[package]
+name = "runtime"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+no-check = []
+no-runtime-check = ["no-check"]
+
+[dependencies]
+snafu = { version = "0.7.3", default-features = false, features = ["unstable-core-error", "rust_1_61"]}
+phf = { version = "0.11", default-features = false, features = ["macros"] }
+delegate = "0.8.0"
+paste = "1.0.9"
+
+[target.'cfg(any(unix, windows))'.dependencies]
+memmap2 = "0.5"
+
+[profile.release]
+debug = true
