@@ -31,9 +31,6 @@ impl MemMap {
     }
 
     pub fn map_ro(&mut self) -> Result<()> {
-        if self.code {
-            panic!("Can't map code page to RO")
-        }
         let ret = unsafe {
             Memory::VirtualProtect(
                 self.addr as _,
@@ -72,9 +69,6 @@ impl MemMap {
     }
 
     pub fn map_rx(mut self) -> Result<()> {
-        if !self.code {
-            panic!("Can't map data page to RX")
-        }
         let ret = unsafe {
             Memory::VirtualProtect(
                 self.addr as _,

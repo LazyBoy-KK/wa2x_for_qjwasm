@@ -5,6 +5,8 @@ use crate::aot::*;
 
 use nix::sys::mman;
 
+const WASM_MEM_GUARD_SIZE: NonZeroUsize = NonZeroUsize::new(2 * 2usize.pow(32)).unwrap();
+
 impl MemMap {
     pub fn new(size: NonZeroUsize, code: bool) -> Result<Self> {
         let prot_flags = mman::ProtFlags::PROT_READ | mman::ProtFlags::PROT_WRITE;
@@ -20,22 +22,43 @@ impl MemMap {
         if code {
             unsafe { libc::pthread_jit_write_protect_np(0) };
         }
+        let state = if code { MmapState::RwNx } else { MmapState::Rw };
         Ok(MemMap {
             addr: addr as *const u8,
             size: size.into(),
-            range: 0..size.into(),
-            state: MemState::Rw,
-            code,
+            valid_size: size.into(),
+            state,
         })
     }
 
-    pub fn map_ro(&mut self) -> Result<()> {
-        if self.code {
-            panic!("Can't map code page to RO")
-        }
-        unsafe { mman::mprotect(self.addr as _, self.size, mman::ProtFlags::PROT_READ) }
+    pub fn new_mem(size: NonZeroUsize) -> Result<Self> {
+        let prot_flags = mman::ProtFlags::PROT_NONE;
+        let mut map_flags = mman::MapFlags::MAP_ANON;
+        map_flags |= mman::MapFlags::MAP_PRIVATE;
+        let addr = unsafe { mman::mmap(None, WASM_MEM_GUARD_SIZE, prot_flags, map_flags, -1, 0) }
             .context(ErrnoSnafu)?;
-        self.state = MemState::Ro;
+        let rw_prot_flags = mman::ProtFlags::PROT_READ | mman::ProtFlags::PROT_WRITE;
+        unsafe {
+            mman::mprotect(addr, size.into(), rw_prot_flags).context(ErrnoSnafu)?;
+        }
+        Ok(MemMap {
+            addr: addr as *const u8,
+            size: size.into(),
+            valid_size: size.into(),
+            state: MmapState::Mem,
+        })
+    }
+
+    pub unsafe fn grow(&mut self, size: NonZeroUsize) -> Result<()> {
+        let rw_prot_flags = mman::ProtFlags::PROT_READ | mman::ProtFlags::PROT_WRITE;
+        self.valid_size += size.get();
+        mman::mprotect(self.addr as _, self.valid_size, rw_prot_flags).context(ErrnoSnafu)
+    }
+
+    pub fn map_ro(&mut self) -> Result<()> {
+        unsafe { mman::mprotect(self.addr as _, self.valid_size, mman::ProtFlags::PROT_READ) }
+            .context(ErrnoSnafu)?;
+        self.state = MmapState::Ro;
         Ok(())
     }
 
@@ -43,24 +66,24 @@ impl MemMap {
         #[cfg(target_vendor = "apple")]
         if self.code {
             unsafe { libc::pthread_jit_write_protect_np(0) };
-            self.state = MemState::Rw;
+            self.state = MmapState::Rw;
             return Ok(());
         }
         unsafe {
             mman::mprotect(
                 self.addr as _,
-                self.size,
+                self.valid_size,
                 mman::ProtFlags::PROT_READ | mman::ProtFlags::PROT_WRITE,
             )
         }
         .context(ErrnoSnafu)?;
-        self.state = MemState::Rw;
+        self.state = MmapState::Rw;
         Ok(())
     }
 
     pub fn map_rx(&mut self) -> Result<()> {
-        if !self.code {
-            panic!("Can't map data page to RX")
+        if self.state != MmapState::RwNx {
+            unreachable!("invalid mmap usage")
         }
         #[cfg(target_vendor = "apple")]
         {
@@ -71,14 +94,14 @@ impl MemMap {
             unsafe {
                 mman::mprotect(
                     self.addr as _,
-                    self.size,
+                    self.valid_size,
                     mman::ProtFlags::PROT_READ | mman::ProtFlags::PROT_EXEC,
                 )
             }
             .context(ErrnoSnafu)?;
         }
-        unsafe { clear_icache::clear_icache(self.addr, self.size) }.unwrap();
-        self.state = MemState::Rx;
+        unsafe { clear_icache::clear_icache(self.addr, self.valid_size) }.unwrap();
+        self.state = MmapState::Rx;
         Ok(())
     }
 }

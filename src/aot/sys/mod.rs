@@ -1,13 +1,25 @@
-use core::ops::{Deref, DerefMut, Range};
+use core::ops::{Deref, DerefMut};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-enum MemState {
-    No,
+#[repr(C)]
+pub enum MmapState {
     Ro,
     Rw,
+    RwNx,
     Rx,
+    Mem,
     #[default]
     Uninit,
+}
+
+impl MmapState {
+    fn can_read(&self) -> bool {
+        *self != MmapState::Uninit
+    }
+
+    fn can_write(&self) -> bool {
+        matches!(self, MmapState::Mem | MmapState::Rw | MmapState::RwNx)
+    }
 }
 
 cfg_if::cfg_if! {
@@ -25,7 +37,8 @@ cfg_if::cfg_if! {
         // cfg(unix) expand to haiku, freebsd, solaris, linux, netbsd,
         // dragonfly, espidf, apple, aix, illumos, redox, qnx, openbsd, fuchsia,
         // 3ds, l4re, vxworks
-        // But we only support linux and apple.
+        // But we only support linux and apple currently.
+        // Maybe works on haiku, freebsd, solaris, netbsd, dragonfly, openbsd.
         mod mmap;
     } else if #[cfg(windows)] {
         mod windows;
@@ -35,22 +48,21 @@ cfg_if::cfg_if! {
 }
 
 #[derive(Debug)]
+#[repr(C)]
 pub struct MemMap {
-    addr: *const u8,
-    size: usize,
-    state: MemState,
-    range: Range<usize>,
-    code: bool,
+    pub addr: *const u8,
+    pub size: usize,
+    pub valid_size: usize,
+    pub state: MmapState,
 }
 
 impl Default for MemMap {
     fn default() -> Self {
         MemMap {
             addr: core::ptr::null(),
+            valid_size: 0,
             size: 0,
-            state: MemState::Uninit,
-            range: 0..0,
-            code: false,
+            state: MmapState::Uninit,
         }
     }
 }
@@ -58,8 +70,8 @@ impl Default for MemMap {
 impl Deref for MemMap {
     type Target = [u8];
     fn deref(&self) -> &Self::Target {
-        if let MemState::Ro | MemState::Rw | MemState::Rx = self.state {
-            unsafe { core::slice::from_raw_parts(self.addr, self.size) }
+        if self.state.can_read() {
+            unsafe { core::slice::from_raw_parts(self.addr, self.valid_size) }
         } else {
             panic!("Try to read guard page")
         }
@@ -68,8 +80,8 @@ impl Deref for MemMap {
 
 impl DerefMut for MemMap {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        if self.state == MemState::Rw {
-            unsafe { core::slice::from_raw_parts_mut(self.addr as _, self.size) }
+        if self.state.can_write() {
+            unsafe { core::slice::from_raw_parts_mut(self.addr as _, self.valid_size) }
         } else {
             panic!("Try to write read only page")
         }

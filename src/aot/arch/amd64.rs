@@ -1,6 +1,6 @@
-use core::mem::size_of;
-use alloc::vec::Vec;
 use alloc::borrow::ToOwned;
+use alloc::vec::Vec;
+use core::mem::size_of;
 
 use crate::aot::native::*;
 use crate::aot::AOTReloc;
@@ -107,92 +107,20 @@ impl AOTReloc for Amd64Reloc {
                 symbol: symbol.to_owned()
             }
         );
-        let address = match addr {
-            crate::RelocTargetAddr::AotSym(addr) => addr,
-            crate::RelocTargetAddr::NativeSym(idx) => self.symbol_maps[idx],
-        };
         match reloc.relocation_type {
-            R_X86_64_64 => {
-                //panic!("unspported");
-                // S + A
-                let val = address.overflowing_add_signed(reloc.addend).0;
-                unsafe {
-                    let ptr = code.as_mut_ptr().offset(reloc.offset as isize) as *mut usize;
-                    // FIXME: bug in wamr?
-                    check!(
-                        ptr.read() == 0,
-                        RelocationSnafu {
-                            msg: "relocation type is invalid",
-                            symbol: symbol.to_owned()
-                        }
-                    );
-                    ptr.write_unaligned(val);
-                }
-                Ok(())
-            }
-            R_X86_64_PC32 => {
-                // S + A - P -> i32
-                let val = address
-                    .overflowing_add_signed(reloc.addend)
-                    .0
-                    .overflowing_sub(code.as_ptr() as usize + reloc.offset)
-                    .0 as isize;
-                check!(
-                    val <= i32::MAX as isize && val >= i32::MIN as isize,
-                    RelocationSnafu {
-                        msg: "address offset overflow in relocation R_X86_64_PC32",
-                        symbol: symbol.to_owned()
-                    }
-                );
-                unsafe {
-                    let ptr = code.as_mut_ptr().offset(reloc.offset as isize) as *mut i32;
-                    ptr.write_unaligned(val as i32);
-                }
-                Ok(())
-            }
-            R_X86_64_32 => {
-                //panic!("unspported");
-                // S + A -> u32
-                let val = address.overflowing_add_signed(reloc.addend).0;
-                /*check!(
-                    val < u32::MAX as usize,
-                    RelocationSnafu {
-                        msg: "address offset overflow in relocation R_X86_64_32",
-                        symbol: symbol.to_owned()
-                    }
-                );*/
-                unsafe {
-                    let ptr = code.as_mut_ptr().offset(reloc.offset as isize) as *mut u32;
-                    ptr.write_unaligned(val as u32);
-                }
-                Ok(())
-            }
-            R_X86_64_32S => {
-                //panic!("unspported");
-                // S + A -> i32
-                let val = address.overflowing_add_signed(reloc.addend).0 as isize;
-                /*check!(
-                    val <= i32::MAX as isize && val >= i32::MIN as isize,
-                    RelocationSnafu {
-                        msg: "address offset overflow in relocation R_X86_64_32S",
-                        symbol: symbol.to_owned()
-                    }
-                );*/
-                unsafe {
-                    let ptr = code.as_mut_ptr().offset(reloc.offset as isize) as *mut i32;
-                    ptr.write_unaligned(val as i32);
-                }
-                Ok(())
-            }
-            R_X86_64_PLT32 => {
+            R_X86_64_PC32 | R_X86_64_PLT32 => {
                 let address = match addr {
                     crate::RelocTargetAddr::AotSym(address) => address,
                     crate::RelocTargetAddr::NativeSym(idx) => {
-                        code.as_ptr() as usize + code.len() - self.plt_table_size()
-                            + idx * PLT_ITEM_SIZE
+                        if reloc.relocation_type == R_X86_64_PLT32 {
+                            code.as_ptr() as usize + code.len() - self.plt_table_size()
+                                + idx * PLT_ITEM_SIZE
+                        } else {
+                            self.symbol_maps[idx]
+                        }
                     }
                 };
-                // L + A - P -> i32
+                // S + A - P -> i32
                 let val = address
                     .overflowing_add_signed(reloc.addend)
                     .0
@@ -211,6 +139,18 @@ impl AOTReloc for Amd64Reloc {
                 }
                 Ok(())
             }
+            R_X86_64_64 => Err(Error::RelocationError {
+                msg: "unsupported relocation type R_X86_64_64",
+                symbol: symbol.to_owned(),
+            }),
+            R_X86_64_32 => Err(Error::RelocationError {
+                msg: "unsupported relocation type R_X86_64_32",
+                symbol: symbol.to_owned(),
+            }),
+            R_X86_64_32S => Err(Error::RelocationError {
+                msg: "unsupported relocation type R_X86_64_32S",
+                symbol: symbol.to_owned(),
+            }),
             _ => Err(Error::RelocationError {
                 msg: "unknown relocation type",
                 symbol: symbol.to_owned(),

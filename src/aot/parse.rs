@@ -844,11 +844,6 @@ impl AOTModule {
                 });
             }
         };
-        println!(
-            "code relocation: reloc {:x?} sym {}",
-            reloc,
-            s
-        );
         obj.apply_relocation(&mut self.text.code, reloc, addr, s)
     }
 
@@ -895,12 +890,6 @@ impl AOTModule {
             }
         );
         let addr = RelocTargetAddr::AotSym(self.text.code.as_ptr() as _);
-        println!(
-            "data relocation: target section {} reloc {:x?} sym {}",
-            self.data_sections[target].name,
-            reloc,
-            self.reloc.symbols[reloc.index as usize].as_str()
-        );
         obj.apply_relocation(
             &mut self.data_sections[target].data,
             reloc,
@@ -974,74 +963,4 @@ impl AOTModule {
         );
         Ok(())
     }
-}
-
-#[test]
-fn test2() {
-    const HELLO: &'static str = "/home/han/Project/runtime/hello.amd64.aot";
-    const ADD: &'static str = "/home/han/Project/runtime/add.amd64.aot";
-    const CORE: &'static str = "/home/han/Project/runtime/coremark.aot";
-    const CORE_NOPIC: &'static str = "/home/han/Project/runtime/coremark.nopic.aot";
-
-    let file = std::fs::File::open(CORE_NOPIC).unwrap();
-    let reader = StdReader::new(file).unwrap();
-    let mut pal = PAL::new(reader);
-
-    let module = AOTModule::load_module(&mut pal).unwrap();
-
-    for t in module.func_type {
-        println!("func type {:?} -> {:?}", t.param, t.result);
-    }
-
-    for g in module.import_globals {
-        println!(
-            "import global {} {}, type: {:?}",
-            g.module, g.name, g.val_type
-        )
-    }
-
-    for g in module.globals {
-        println!(
-            "defined global, type {:?}, value {:?}",
-            g.val_type, g.init_expr
-        );
-    }
-
-    for t in module.table {
-        println!(
-            "defined table, type {:x?}, size {}..{}, mut: {}",
-            t.elem_type, t.init_size, t.max_size, t.possible_grow
-        );
-    }
-
-    for t in module.table_init_data {
-        println!(
-            "defined element section type {} {:?}",
-            t.elem_type, t.func_indexes
-        )
-    }
-
-    for d in module.data_sections {
-        println!("{}", d.name)
-    }
-    println!(
-        ">{} {}",
-        module.reloc.symbols.len(),
-        module.reloc.groups.len()
-    );
-    for g in module.reloc.groups {
-        println!(
-            ">>{} {} {}",
-            g.index,
-            g.relocations.len(),
-            module.reloc.symbols[g.index as usize]
-        );
-        /*for r in g.relocations {
-            println!(
-                ">>> {} {} {:x?} {}",
-                r.index, r.addend, r.offset, r.relocation_type
-            )
-        }*/
-    }
-    println!("{:?}", module.reloc.symbols);
 }

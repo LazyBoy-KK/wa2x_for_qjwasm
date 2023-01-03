@@ -1,7 +1,9 @@
-use core::mem::{align_of, size_of, MaybeUninit};
-use core::ptr::addr_of_mut;
-use alloc::format;
 use crate::alloc::borrow::ToOwned;
+use alloc::format;
+use core::mem::{align_of, size_of, MaybeUninit};
+use core::num::NonZeroUsize;
+use core::ops::Range;
+use core::ptr::addr_of_mut;
 
 use super::*;
 
@@ -17,8 +19,8 @@ pub struct AOTInstance {
     __padding1: AOTPointer<usize>,
 
     // address to imported or defined function
-    func_ptrs: AOTPointer<usize>,
-    func_type_indexes: AOTPointer<usize>,
+    func_ptrs: AOTPointer<*const usize>,
+    func_type_indexes: AOTPointer<*const u32>,
 
     __padding2: Vec<usize>,
     __padding3: Vec<usize>,
@@ -43,31 +45,21 @@ pub struct AOTInstance {
 
 #[repr(C)]
 struct AOTMemoryInstance {
-    module_type: u32,
     is_shared: bool,
-
-    num_bytes_per_page: u32,
-    cur_page_count: u32,
+    __padding1: u32,
     max_page_count: u32,
-    memory_data_size: u32,
-    memory_data: AOTPointer<usize>,
-    memory_data_end: AOTPointer<usize>,
+    cur_page_count: u32,
+    __padding2: u32,
+    cur_size: u32,
+    map: MemMap,
 
-    heap_data: AOTPointer<usize>,
-    heap_data_end: AOTPointer<usize>,
-    heap_handle: AOTPointer<usize>,
-
-    mem_bound_check_1byte: MemBound,
-    mem_bound_check_2bytes: MemBound,
-    mem_bound_check_4bytes: MemBound,
-    mem_bound_check_8bytes: MemBound,
-    mem_bound_check_16bytes: MemBound,
-}
-
-#[repr(align(8))]
-struct MemBound {
-    begin: u32,
-    end: u32,
+    __padding3: u32,
+    __padding4: u32,
+    mem_bound_check_1byte: Range<u32>,
+    mem_bound_check_2bytes: Range<u32>,
+    mem_bound_check_4bytes: Range<u32>,
+    mem_bound_check_8bytes: Range<u32>,
+    mem_bound_check_16bytes: Range<u32>,
 }
 
 // data will place after this struct
@@ -107,11 +99,15 @@ fn test_offset_and_size() {
     assert_eq!(offset_of!(AOTInstance, func_type_indexes), 48);
     assert_eq!(offset_of!(AOTInstance, cur_exception), 104);
     assert_eq!(size_of::<AOTInstance>(), 320);
-    assert_eq!(size_of::<MemBound>(), 8);
+    assert_eq!(size_of::<Range<u32>>(), 8);
     assert_eq!(size_of::<AOTMemoryInstance>(), 104);
     assert_eq!(offset_of!(AOTMemoryInstance, cur_page_count), 12);
-    assert_eq!(offset_of!(AOTMemoryInstance, memory_data_size), 20);
-    assert_eq!(offset_of!(AOTMemoryInstance, memory_data), 24);
+    assert_eq!(offset_of!(AOTMemoryInstance, cur_size), 20); // memory_data_size
+                                                             // memory_data
+    assert_eq!(
+        offset_of!(AOTMemoryInstance, map) + offset_of!(MemMap, addr),
+        24
+    );
     assert_eq!(offset_of!(AOTMemoryInstance, mem_bound_check_1byte), 64);
     assert_eq!(offset_of!(AOTMemoryInstance, mem_bound_check_2bytes), 72);
     assert_eq!(offset_of!(AOTMemoryInstance, mem_bound_check_4bytes), 80);
@@ -183,8 +179,20 @@ impl AOTInstance {
             addr_of_mut!((*ptr).globals).write(AOTPointer(globals as _));
             Self::init_globals(&module, globals)?;
             let tables = globals.offset(global_data_size as _);
-            addr_of_mut!((*ptr).globals).write(AOTPointer(tables as _));
+            addr_of_mut!((*ptr).tables).write(AOTPointer(tables as _));
             Self::init_tables(&module, tables)?;
+            let func_ptrs = Self::init_funcs(&module)?;
+            addr_of_mut!((*ptr).func_ptrs).write(AOTPointer(func_ptrs));
+
+            addr_of_mut!((*ptr).cur_exception).write([0; 128]);
+            addr_of_mut!((*ptr).__padding1).write(AOTPointer(0));
+            addr_of_mut!((*ptr).__padding2).write(Vec::new());
+            addr_of_mut!((*ptr).__padding3).write(Vec::new());
+            addr_of_mut!((*ptr).__padding4).write(Vec::new());
+            addr_of_mut!((*ptr).__padding5).write(Vec::new());
+            addr_of_mut!((*ptr).__padding6).write(Vec::new());
+            addr_of_mut!((*ptr).__padding7).write(AOTPointer(0));
+            addr_of_mut!((*ptr).__padding8).write(AOTPointer(0));
         }
         todo!()
     }
@@ -210,12 +218,29 @@ impl AOTInstance {
         );
 
         for (i, mem) in module.memory.iter().enumerate() {
-            // init AOTMemoryInstance struct
             let max_page_count = mem.mem_max_page_count as usize;
-            let init_page_count = mem.mem_init_page_count as usize;
+            let init_page_count = (mem.mem_init_page_count as usize).max(1);
+            let init_size = WASM_PAGESIZE * init_page_count;
+            let mem_mmap = MemMap::new_mem(NonZeroUsize::new(init_size).unwrap())?;
 
-            // alloc memory space
-            
+            let mem = &mut mem_insts[i];
+
+            mem.write(AOTMemoryInstance {
+                is_shared: false,
+                cur_page_count: init_page_count as u32,
+                max_page_count: max_page_count as u32,
+                cur_size: init_size as u32,
+                map: mem_mmap,
+                mem_bound_check_1byte: 0..(init_size as u32 - 1),
+                mem_bound_check_2bytes: 0..(init_size as u32 - 2),
+                mem_bound_check_4bytes: 0..(init_size as u32 - 4),
+                mem_bound_check_8bytes: 0..(init_size as u32 - 8),
+                mem_bound_check_16bytes: 0..(init_size as u32 - 16),
+                __padding1: 0,
+                __padding2: 0,
+                __padding3: 0,
+                __padding4: 0,
+            });
 
             mem_inst_ptr_slice[i]
                 .write(AOTPointer(mem_insts[i].as_ptr() as *const AOTMemoryInstance));
@@ -224,6 +249,36 @@ impl AOTInstance {
         // copy data section
         let mem_insts =
             core::slice::from_raw_parts_mut(base as *mut AOTMemoryInstance, module.memory.len());
+
+        for d in &module.init_data {
+            if d.is_passive {
+                continue;
+            }
+            let index = d.memory_index as usize;
+            // TODO: check overflow here!!!
+            let offset = match &d.offset {
+                AOTConstInstr::Const(c) => match c {
+                    WasmValue::I32(i) => *i as usize,
+                    _ => {
+                        return Err(Error::InstanceError {
+                            msg: format!("Can't init memory {index}, invalid offset type"),
+                        })
+                    }
+                },
+                AOTConstInstr::GlobalGet(g) => {
+                    todo!("Don't support offset as global.get")
+                }
+            };
+            let target_mem = &mut mem_insts[index].map;
+            let len = d.data.len();
+            if offset + len > target_mem.valid_size {
+                return Err(Error::InstanceError {
+                    msg: format!("Can't init memory {index}, offset overflow"),
+                });
+            }
+            let target = &mut mem_insts[index].map[offset..offset + len];
+            target.copy_from_slice(&d.data);
+        }
 
         Ok(AOTPointer(
             ptr_mem_inst as *const AOTPointer<*const AOTMemoryInstance>,
@@ -297,7 +352,7 @@ impl AOTInstance {
                 }
             };
             if offset < 0
-                || offset as usize + ele.func_indexes.len() >= (*table).current_size as usize
+                || offset as usize + ele.func_indexes.len() > (*table).current_size as usize
             {
                 return Err(Error::InstanceError {
                     msg: "offset of element section out of range".to_owned(),
@@ -311,5 +366,31 @@ impl AOTInstance {
             target.copy_from_slice(src);
         }
         Ok(())
+    }
+
+    unsafe fn init_funcs(module: &AOTModule) -> Result<*const usize> {
+        let count = module.func_count as usize + module.import_funcs.len();
+        let size = count * size_of::<*const u8>();
+        let layout = alloc::alloc::Layout::from_size_align(size, align_of::<*const u8>()).unwrap();
+        let ptr = alloc::alloc::alloc(layout) as *mut usize;
+        let funcs = core::slice::from_raw_parts_mut(ptr, count);
+        if module.import_funcs.len() > 0 {
+            todo!("import function is not supported")
+        }
+        funcs.copy_from_slice(&module.funcs.offset);
+        Ok(ptr)
+    }
+
+    unsafe fn init_func_type_indexes(module: &AOTModule) -> Result<*const u32> {
+        let count = module.func_count as usize + module.import_funcs.len();
+        let size = count * size_of::<u32>();
+        let layout = alloc::alloc::Layout::from_size_align(size, align_of::<u32>()).unwrap();
+        let ptr = alloc::alloc::alloc(layout) as *mut u32;
+        let indexes = core::slice::from_raw_parts_mut(ptr, count);
+        if module.import_funcs.len() > 0 {
+            todo!("import function is not supported")
+        }
+        indexes.copy_from_slice(&module.funcs.index);
+        Ok(ptr)
     }
 }
