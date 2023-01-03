@@ -1,4 +1,11 @@
+use alloc::borrow::ToOwned;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::num::NonZeroUsize;
+
 use super::*;
+
+use snafu::OptionExt;
 
 impl AOTTargetInfo {
     pub fn check(&self) -> Result<()> {
@@ -87,7 +94,6 @@ impl WasmType {
             c if c == V128 as _ => Some(V128),
             c if c == FuncRef as _ => Some(FuncRef),
             c if c == ExternRef as _ => Some(ExternRef),
-            c if c == Void as _ => Some(Void),
             _ => None,
         }
     }
@@ -103,18 +109,37 @@ impl WasmType {
 }
 
 impl AOTConstInstr {
-    fn from_u64(op: u32, val: u64) -> Option<Self> {
+    fn from_op_u64(op: u32, val: u64) -> Option<Self> {
         match op {
             op if op == OpCode::GetGlobal as _ => Some(AOTConstInstr::GlobalGet(val as _)),
-            op if op == OpCode::I32Const as _ => Some(AOTConstInstr::I32Const(val as _)),
-            op if op == OpCode::I64Const as _ => Some(AOTConstInstr::I64Const(val)),
-            op if op == OpCode::V128Const as _ => Some(AOTConstInstr::V128Const(val as _)),
+            op if op == OpCode::I32Const as _ => {
+                Some(AOTConstInstr::Const(WasmValue::I32(val as _)))
+            }
+            op if op == OpCode::I64Const as _ => {
+                Some(AOTConstInstr::Const(WasmValue::I64(val as _)))
+            }
+            op if op == OpCode::F32Const as _ => Some(AOTConstInstr::Const(WasmValue::F32(
+                f32::from_bits(val as u32),
+            ))),
+            op if op == OpCode::F64Const as _ => {
+                Some(AOTConstInstr::Const(WasmValue::F64(f64::from_bits(val))))
+            }
+            op if op == OpCode::RefNull as _ => {
+                Some(AOTConstInstr::Const(WasmValue::FuncRef(RefValue::null())))
+            }
+            op if op == OpCode::FuncRef as _ => {
+                Some(AOTConstInstr::Const(WasmValue::FuncRef(RefValue(val as _))))
+            }
+            op if op == OpCode::V128Const as _ => {
+                Some(AOTConstInstr::Const(WasmValue::V128(Box::new([val, 0]))))
+            }
             _ => None,
         }
     }
-    fn v128_add_hi(self, hi: u64) -> Option<Self> {
-        if let AOTConstInstr::V128Const(lo) = self {
-            Some(AOTConstInstr::V128Const(lo | (hi as u128) << 64))
+    fn v128_add_hi(mut self, hi: u64) -> Option<Self> {
+        if let AOTConstInstr::Const(WasmValue::V128(arr)) = &mut self {
+            arr[1] = hi;
+            Some(self)
         } else {
             None
         }
@@ -220,7 +245,8 @@ impl AOTModule {
                 msg: "Invalid length of section",
             }
         );
-        self.target_info.check()
+        //self.target_info.check()
+        Ok(())
     }
 
     fn load_init_data_section<R: AOTRead>(&mut self, obj: &mut PAL<R>, len: usize) -> Result<()> {
@@ -241,11 +267,19 @@ impl AOTModule {
         for _ in 0..memory_count {
             let memory_flags = obj.read::<u32>()?;
             let num_bytes_per_page = obj.read::<u32>()?;
+            println!("{}", num_bytes_per_page);
+            check!(
+                num_bytes_per_page as usize == super::WASM_PAGESIZE,
+                LoadSectionFailedSnafu {
+                    section_type: AOTSectionType::InitData,
+                    msg: "invalid page size",
+                    pos: obj.pos(),
+                }
+            );
             let mem_init_page_count = obj.read::<u32>()?;
             let mem_max_page_count = obj.read::<u32>()?;
             self.memory.push(AOTMemory {
                 memory_flags,
-                num_bytes_per_page,
                 mem_init_page_count,
                 mem_max_page_count,
             });
@@ -259,7 +293,7 @@ impl AOTModule {
             let init_expr_op = obj.read::<u32>()?;
             let init_expr_value = obj.read::<u64>()?;
             let offset =
-                AOTConstInstr::from_u64(init_expr_op, init_expr_value).with_context(|| {
+                AOTConstInstr::from_op_u64(init_expr_op, init_expr_value).with_context(|| {
                     LoadSectionFailedSnafu {
                         section_type: AOTSectionType::InitData,
                         pos: obj.pos(),
@@ -282,21 +316,35 @@ impl AOTModule {
             .reserve_exact(import_memory_count as usize);
         for _ in 0..import_table_count {
             let elem_type = obj.read::<u32>()?;
-            let table_init_size = obj.read::<u32>()?;
-            let table_max_size = obj.read::<u32>()?;
+            let init_size = obj.read::<u32>()?;
+            let max_size = obj.read::<u32>()?;
             let possible_grow_u32 = obj.read::<u32>()?;
-            // FIXME: WAMR: module & name is not emited.
+            let possible_grow = (possible_grow_u32 & 0x1) != 0;
+            check!(
+                if !possible_grow {
+                    init_size == max_size
+                } else {
+                    true
+                },
+                LoadSectionFailedSnafu {
+                    section_type: AOTSectionType::InitData,
+                    pos: obj.pos(),
+                    msg: "Invalid import table, init_size != max_size"
+                }
+            );
             self.import_table.push(AOTImportTable {
                 module: String::new(),
                 name: String::new(),
                 table: AOTTable {
                     elem_type,
                     table_flags: 0,
-                    table_init_size,
-                    table_max_size,
-                    possible_grow: (possible_grow_u32 & 0x1) != 0,
+                    init_size,
+                    max_size,
+                    possible_grow,
                 },
             });
+            // FIXME:
+            todo!("WAMR: module & name is not emited.");
         }
 
         let table_count = obj.read::<u32>()?;
@@ -304,15 +352,28 @@ impl AOTModule {
         for _ in 0..table_count {
             let elem_type = obj.read::<u32>()?;
             let table_flags = obj.read::<u32>()?;
-            let table_init_size = obj.read::<u32>()?;
-            let table_max_size = obj.read::<u32>()?;
+            let init_size = obj.read::<u32>()?;
+            let max_size = obj.read::<u32>()?;
             let possible_grow_u32 = obj.read::<u32>()?;
+            let possible_grow = (possible_grow_u32 & 0x1) != 0;
+            check!(
+                if !possible_grow {
+                    init_size == max_size
+                } else {
+                    true
+                },
+                LoadSectionFailedSnafu {
+                    section_type: AOTSectionType::InitData,
+                    pos: obj.pos(),
+                    msg: "Invalid import table, init_size != max_size"
+                }
+            );
             self.table.push(AOTTable {
                 elem_type,
                 table_flags,
-                table_init_size,
-                table_max_size,
-                possible_grow: (possible_grow_u32 & 0x1) != 0,
+                init_size,
+                max_size,
+                possible_grow,
             });
         }
 
@@ -323,16 +384,37 @@ impl AOTModule {
             let mode = obj.read::<u32>()?;
             let elem_type = obj.read::<u32>()?;
             let table_index = obj.read::<u32>()?;
+            check!(
+                (table_index as usize) < self.import_table.len() + self.table.len(),
+                LoadSectionFailedSnafu {
+                    section_type: AOTSectionType::InitData,
+                    pos: obj.pos(),
+                    msg: "Invalid index for element section",
+                }
+            );
             let init_expr_op = obj.read::<u32>()?;
             let init_expr_value = obj.read::<u64>()?;
             let offset =
-                AOTConstInstr::from_u64(init_expr_op, init_expr_value).with_context(|| {
+                AOTConstInstr::from_op_u64(init_expr_op, init_expr_value).with_context(|| {
                     LoadSectionFailedSnafu {
                         section_type: AOTSectionType::InitData,
                         pos: obj.pos(),
-                        msg: "Invalid op for init data",
+                        msg: "Invalid opcode for element section's offset",
                     }
                 })?;
+            check!(
+                match &offset {
+                    AOTConstInstr::Const(i) => {
+                        i.get_type() == WasmType::I32
+                    }
+                    _ => true,
+                },
+                LoadSectionFailedSnafu {
+                    section_type: AOTSectionType::InitData,
+                    pos: obj.pos(),
+                    msg: "Invalid type for element section's offset",
+                }
+            );
             let func_index_count = obj.read::<u32>()?;
             let mut func_indexes = Vec::with_capacity(func_index_count as usize);
             for _ in 0..func_index_count {
@@ -420,13 +502,13 @@ impl AOTModule {
             let is_mutable_u8 = obj.read::<u8>()?;
             let init_expr_op = obj.read::<u16>()? as u32;
             let init_expr_value = obj.read::<u64>()?;
-            let mut init_expr = AOTConstInstr::from_u64(init_expr_op, init_expr_value)
+            let mut init_expr = AOTConstInstr::from_op_u64(init_expr_op, init_expr_value)
                 .with_context(|| LoadSectionFailedSnafu {
                     section_type: AOTSectionType::InitData,
                     pos: obj.pos(),
                     msg: "Invalid op for init data",
                 })?;
-            if let AOTConstInstr::V128Const(_) = init_expr {
+            if let AOTConstInstr::Const(WasmValue::V128(_)) = init_expr {
                 let hi = obj.read()?;
                 init_expr = init_expr.v128_add_hi(hi).unwrap();
             }
@@ -444,6 +526,7 @@ impl AOTModule {
             });
             data_offset += val_type.size();
         }
+        self.global_data_size = data_offset;
 
         let import_func_count = obj.read::<u32>()?;
         self.import_funcs.reserve_exact(import_func_count as usize);
@@ -477,17 +560,11 @@ impl AOTModule {
                 || (self.start_func_index <= import_func_count + self.func_count),
             LoadSectionFailedSnafu {
                 section_type: AOTSectionType::InitData,
-                pos: current_pos,
+                pos: obj.pos(),
                 msg: "invalid start_func_index",
             }
         );
-        self.aux_data_end_global_index = obj.read::<u32>()?;
-        self.aux_data_end = obj.read::<u32>()?;
-        self.aux_heap_base_global_index = obj.read::<u32>()?;
-        self.aux_heap_base = obj.read::<u32>()?;
-        self.aux_stack_top_global_index = obj.read::<u32>()?;
-        self.aux_stack_bottom = obj.read::<u32>()?;
-        self.aux_stack_size = obj.read::<u32>()?;
+        obj.skip(size_of::<u32>() * 7)?;
 
         let data_section_count = obj.read::<u32>()?;
         self.data_sections
@@ -497,7 +574,12 @@ impl AOTModule {
             let name = obj.read_string()?;
             obj.align::<u32>()?;
             let len = obj.read::<u32>()?;
-            let data = obj.read_to_mmap(len as usize)?;
+            let len = NonZeroUsize::new(len as usize).with_context(|| LoadSectionFailedSnafu {
+                section_type: AOTSectionType::InitData,
+                pos: obj.pos(),
+                msg: "0 size section",
+            })?;
+            let data = obj.read_to_mmap(len, 0, false)?;
             self.data_sections.push(AOTObjectData { name, data })
         }
 
@@ -524,7 +606,13 @@ impl AOTModule {
             }
         );
         let code_size = len - literal_size - size_of::<u32>();
-        self.text.code = obj.read_to_mmap(code_size)?;
+        let code_size =
+            NonZeroUsize::new(code_size as usize).with_context(|| LoadSectionFailedSnafu {
+                section_type: AOTSectionType::Text,
+                pos: obj.pos(),
+                msg: "0 size section",
+            })?;
+        self.text.code = obj.read_to_mmap(code_size, obj.plt_table_size(), true)?;
         self.init_plt_table(obj)?;
         Ok(())
     }
@@ -626,7 +714,6 @@ impl AOTModule {
             obj.align::<u16>()?;
             self.reloc.symbols.push(symbol);
         }
-        obj.align::<u32>()?;
         check!(
             obj.pos() == symbol_pos + total_string_len,
             LoadSectionFailedSnafu {
@@ -635,6 +722,7 @@ impl AOTModule {
                 msg: "invalid length of symbol strings"
             }
         );
+        obj.align::<u32>()?;
         let group_count = obj.read::<u32>()?;
         self.reloc.groups.reserve_exact(group_count as usize);
         for _ in 0..group_count {
@@ -654,7 +742,7 @@ impl AOTModule {
             let mut relocations = Vec::with_capacity(relocation_count as usize);
             for _ in 0..relocation_count {
                 let offset = obj.read::<usize>()?;
-                let addend = obj.read::<usize>()?;
+                let addend = obj.read::<isize>()?;
                 let relocation_type = obj.read::<u32>()?;
                 let index = obj.read::<u32>()?;
                 check!(
@@ -687,6 +775,10 @@ impl AOTModule {
                 relocations,
             });
         }
+        self.text.code.map_rx()?;
+        for d in &mut self.data_sections {
+            d.data.map_ro()?;
+        }
         check!(
             begin_pos + len == obj.pos(),
             LoadSectionFailedSnafu {
@@ -703,59 +795,61 @@ impl AOTModule {
         obj: &mut PAL<R>,
         reloc: &AOTRelocation,
     ) -> Result<()> {
-        let symbol = self.reloc.symbols[reloc.index as usize].as_str();
-        let addr = match symbol {
-            s if s.starts_with(AOT_FUNC_PREFIX) => {
-                check!(
-                    s.len() > AOT_FUNC_PREFIX.len(),
-                    RelocationSnafu {
-                        msg: "index is missing in symbol name",
-                        symbol: symbol.to_owned()
-                    }
-                );
-                let func_index: usize =
-                    str::parse(&symbol[AOT_FUNC_PREFIX.len()..]).map_err(|_| {
-                        Error::RelocationError {
-                            msg: "do_text_relocation failed",
-                            symbol: symbol.to_owned(),
-                        }
-                    })?;
-                check!(
-                    func_index < self.funcs.offset.len(),
-                    RelocationSnafu {
-                        msg: "index is invalid in symbol name",
-                        symbol: symbol.to_owned()
-                    }
-                );
-                RelocTargetAddr::AotSym(
-                    self.text.code[self.funcs.offset[func_index]..].as_ptr() as _
-                )
-            }
-            ".text" => RelocTargetAddr::AotSym(self.text.code.as_ptr() as _),
-            s @ ".data" | s @ ".sdata" | s @ ".rdata" | s @ ".rodata" | s
-                if s.starts_with(".rodata.cst") || s.starts_with(".rodata.str") =>
-            {
-                if let Some(data) = self.data_sections.iter().find(|d| d.name.as_str() == s) {
-                    RelocTargetAddr::AotSym(data.data.as_ptr() as _)
-                } else {
-                    return Err(Error::RelocationError {
-                        msg: "can't find symbol in aot object data",
-                        symbol: symbol.to_owned(),
-                    });
+        let s = self.reloc.symbols[reloc.index as usize].as_str();
+        let addr = if s.starts_with(AOT_FUNC_PREFIX) {
+            check!(
+                s.len() > AOT_FUNC_PREFIX.len(),
+                RelocationSnafu {
+                    msg: "index is missing in symbol name",
+                    symbol: s.to_owned()
                 }
-            }
-            _ => {
-                if let Some(idx) = obj.native_symbol_table().get_index(symbol) {
-                    RelocTargetAddr::NativeSym(idx)
-                } else {
-                    return Err(Error::RelocationError {
-                        msg: "can't find symbol in native symbols",
-                        symbol: symbol.to_owned(),
-                    });
+            );
+            let func_index: usize =
+                str::parse(&s[AOT_FUNC_PREFIX.len()..]).map_err(|_| Error::RelocationError {
+                    msg: "do_text_relocation failed",
+                    symbol: s.to_owned(),
+                })?;
+            check!(
+                func_index < self.funcs.offset.len(),
+                RelocationSnafu {
+                    msg: "index is invalid in symbol name",
+                    symbol: s.to_owned()
                 }
+            );
+            RelocTargetAddr::AotSym(self.text.code[self.funcs.offset[func_index]..].as_ptr() as _)
+        } else if s == ".text" {
+            RelocTargetAddr::AotSym(self.text.code.as_ptr() as _)
+        } else if s == ".data"
+            || s == ".sdata"
+            || s == ".rdata"
+            || s == ".rodata"
+            || s.starts_with(".rodata.cst")
+            || s.starts_with(".rodata.str")
+        {
+            if let Some(data) = self.data_sections.iter().find(|d| d.name.as_str() == s) {
+                RelocTargetAddr::AotSym(data.data.as_ptr() as _)
+            } else {
+                return Err(Error::RelocationError {
+                    msg: "can't find symbol in aot object data",
+                    symbol: s.to_owned(),
+                });
+            }
+        } else {
+            if let Some(idx) = obj.get_native_symbol_index(s) {
+                RelocTargetAddr::NativeSym(idx)
+            } else {
+                return Err(Error::RelocationError {
+                    msg: "can't find symbol in native symbols",
+                    symbol: s.to_owned(),
+                });
             }
         };
-        obj.apply_relocation(&mut self.text.code, reloc, addr)
+        println!(
+            "code relocation: reloc {:x?} sym {}",
+            reloc,
+            s
+        );
+        obj.apply_relocation(&mut self.text.code, reloc, addr, s)
     }
 
     fn get_relocation_data_addr(&self, index: usize) -> Result<usize> {
@@ -793,7 +887,7 @@ impl AOTModule {
         reloc: &AOTRelocation,
         target: usize,
     ) -> Result<()> {
-        ensure!(
+        check!(
             self.reloc.symbols[reloc.index as usize].as_str() == ".text",
             RelocationSnafu {
                 msg: "invalid symbol name",
@@ -801,7 +895,18 @@ impl AOTModule {
             }
         );
         let addr = RelocTargetAddr::AotSym(self.text.code.as_ptr() as _);
-        obj.apply_relocation(&mut self.data_sections[target].data, reloc, addr)
+        println!(
+            "data relocation: target section {} reloc {:x?} sym {}",
+            self.data_sections[target].name,
+            reloc,
+            self.reloc.symbols[reloc.index as usize].as_str()
+        );
+        obj.apply_relocation(
+            &mut self.data_sections[target].data,
+            reloc,
+            addr,
+            self.reloc.symbols[reloc.index as usize].as_str(),
+        )
     }
 
     fn load_custom_section<R: AOTRead>(&mut self, obj: &mut PAL<R>, len: usize) -> Result<()> {
@@ -873,14 +978,49 @@ impl AOTModule {
 
 #[test]
 fn test2() {
-    let file = std::fs::File::open(
-        "/home/han/Project/wasm-micro-runtime/wamr-compiler/build/coremark2.aot",
-    )
-    .unwrap();
+    const HELLO: &'static str = "/home/han/Project/runtime/hello.amd64.aot";
+    const ADD: &'static str = "/home/han/Project/runtime/add.amd64.aot";
+    const CORE: &'static str = "/home/han/Project/runtime/coremark.aot";
+    const CORE_NOPIC: &'static str = "/home/han/Project/runtime/coremark.nopic.aot";
+
+    let file = std::fs::File::open(CORE_NOPIC).unwrap();
     let reader = StdReader::new(file).unwrap();
     let mut pal = PAL::new(reader);
 
     let module = AOTModule::load_module(&mut pal).unwrap();
+
+    for t in module.func_type {
+        println!("func type {:?} -> {:?}", t.param, t.result);
+    }
+
+    for g in module.import_globals {
+        println!(
+            "import global {} {}, type: {:?}",
+            g.module, g.name, g.val_type
+        )
+    }
+
+    for g in module.globals {
+        println!(
+            "defined global, type {:?}, value {:?}",
+            g.val_type, g.init_expr
+        );
+    }
+
+    for t in module.table {
+        println!(
+            "defined table, type {:x?}, size {}..{}, mut: {}",
+            t.elem_type, t.init_size, t.max_size, t.possible_grow
+        );
+    }
+
+    for t in module.table_init_data {
+        println!(
+            "defined element section type {} {:?}",
+            t.elem_type, t.func_indexes
+        )
+    }
+
     for d in module.data_sections {
         println!("{}", d.name)
     }
@@ -896,9 +1036,12 @@ fn test2() {
             g.relocations.len(),
             module.reloc.symbols[g.index as usize]
         );
-        for reloc in &g.relocations {
-            println!("{:x?}", reloc)
-        }
+        /*for r in g.relocations {
+            println!(
+                ">>> {} {} {:x?} {}",
+                r.index, r.addend, r.offset, r.relocation_type
+            )
+        }*/
     }
     println!("{:?}", module.reloc.symbols);
 }

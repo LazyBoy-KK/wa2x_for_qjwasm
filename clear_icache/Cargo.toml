@@ -1,0 +1,25 @@
+[package]
+name = "clear_icache"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 WITH LLVM-exception"
+
+[features]
+c = []
+
+[dependencies]
+cfg-if = '1.0'
+
+[target."cfg(unix)".dependencies.libc]
+version = '0.2'
+
+[target."cfg(windows)".dependencies.windows-sys]
+version = '0.42'
+features = [
+    'Win32_Foundation',
+    'Win32_System_Diagnostics_Debug',
+    'Win32_System_Threading'
+]
+
+[build-dependencies]
+cc = "1.0"
