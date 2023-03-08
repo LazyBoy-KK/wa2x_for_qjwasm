@@ -64,9 +64,9 @@ impl MemMap {
 
     pub fn map_rw(&mut self) -> Result<()> {
         #[cfg(target_vendor = "apple")]
-        if self.code {
+        if self.state == MmapState::Rx {
             unsafe { libc::pthread_jit_write_protect_np(0) };
-            self.state = MmapState::Rw;
+            self.state = MmapState::RwNx;
             return Ok(());
         }
         unsafe {
@@ -77,7 +77,11 @@ impl MemMap {
             )
         }
         .context(ErrnoSnafu)?;
-        self.state = MmapState::Rw;
+        if self.state == MmapState::Rx {
+            self.state = MmapState::RwNx;
+        } else {
+            self.state = MmapState::Rw;
+        }
         Ok(())
     }
 

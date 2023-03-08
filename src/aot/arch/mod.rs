@@ -8,6 +8,7 @@ macro_rules! asm_bytes{
             $($code)*
         );
 
+        #[cfg(not(target_vendor = "apple"))]
         paste::paste! {pub fn [<get_ $name _slice>]() -> &'static [$num] {
             extern "C" {
                 paste::paste! {fn [<__asm_ $name _begin >]();}
@@ -15,6 +16,18 @@ macro_rules! asm_bytes{
             }
             let begin = paste::paste! {[<__asm_ $name _begin >]} as *const $num;
             let end = paste::paste! {[<__asm_ $name _end >]} as *const $num;
+            let len = (end as usize - begin as usize)/core::mem::size_of::<$num>();
+            unsafe { ::core::slice::from_raw_parts(begin, len) }
+        }}
+
+        #[cfg(target_vendor = "apple")]
+        paste::paste! {pub fn [<get_ $name _slice>]() -> &'static [$num] {
+            extern "C" {
+                paste::paste! {fn [<_asm_ $name _begin >]();}
+                paste::paste! {fn [<_asm_ $name _end >]();}
+            }
+            let begin = paste::paste! {[<_asm_ $name _begin >]} as *const $num;
+            let end = paste::paste! {[<_asm_ $name _end >]} as *const $num;
             let len = (end as usize - begin as usize)/core::mem::size_of::<$num>();
             unsafe { ::core::slice::from_raw_parts(begin, len) }
         }

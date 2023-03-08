@@ -245,7 +245,7 @@ impl AOTModule {
                 msg: "Invalid length of section",
             }
         );
-        //self.target_info.check()
+        self.target_info.check();
         Ok(())
     }
 
@@ -266,16 +266,7 @@ impl AOTModule {
         self.memory.reserve_exact(memory_count as usize);
         for _ in 0..memory_count {
             let memory_flags = obj.read::<u32>()?;
-            let num_bytes_per_page = obj.read::<u32>()?;
-            println!("{}", num_bytes_per_page);
-            check!(
-                num_bytes_per_page as usize == super::WASM_PAGESIZE,
-                LoadSectionFailedSnafu {
-                    section_type: AOTSectionType::InitData,
-                    msg: "invalid page size",
-                    pos: obj.pos(),
-                }
-            );
+            let _num_bytes_per_page = obj.read::<u32>()?;
             let mem_init_page_count = obj.read::<u32>()?;
             let mem_max_page_count = obj.read::<u32>()?;
             self.memory.push(AOTMemory {
@@ -343,7 +334,7 @@ impl AOTModule {
                     possible_grow,
                 },
             });
-            // FIXME:
+            // FIXME: wamr don't support import table
             todo!("WAMR: module & name is not emited.");
         }
 
@@ -553,17 +544,21 @@ impl AOTModule {
 
         obj.align::<u32>()?;
         self.func_count = obj.read::<u32>()?;
-        self.start_func_index = obj.read::<u32>()?;
+        let start_func_index = obj.read::<u32>()?;
 
-        check!(
-            self.start_func_index == u32::MAX
-                || (self.start_func_index <= import_func_count + self.func_count),
-            LoadSectionFailedSnafu {
-                section_type: AOTSectionType::InitData,
-                pos: obj.pos(),
-                msg: "invalid start_func_index",
-            }
-        );
+        if start_func_index == u32::MAX {
+            self.start_func_index = None
+        } else {
+            check!(
+                start_func_index <= import_func_count + self.func_count,
+                LoadSectionFailedSnafu {
+                    section_type: AOTSectionType::InitData,
+                    pos: obj.pos(),
+                    msg: "invalid start_func_index",
+                }
+            );
+            self.start_func_index = Some(start_func_index);
+        }
         obj.skip(size_of::<u32>() * 7)?;
 
         let data_section_count = obj.read::<u32>()?;

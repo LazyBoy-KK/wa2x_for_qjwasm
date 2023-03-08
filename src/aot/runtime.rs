@@ -145,7 +145,7 @@ impl AOTModule {
 
 impl AOTInstance {
     /// wamr: aot_instantiate
-    pub fn new(module: Arc<AOTModule>) -> Result<Self> {
+    pub fn new(module: Arc<AOTModule>) -> Result<*mut AOTInstance> {
         let inst_struct_size = size_of::<AOTInstance>();
         let mem_inst_size = module.memory.len() * size_of::<AOTMemoryInstance>();
         let global_data_size = module.global_data_size;
@@ -167,7 +167,7 @@ impl AOTInstance {
 
         let align = align_of::<AOTInstance>();
         let layout = alloc::alloc::Layout::from_size_align(total_size, align).unwrap();
-        unsafe {
+        let inst = unsafe {
             let ptr = alloc::alloc::alloc(layout);
             let inst: &mut MaybeUninit<AOTInstance> = &mut *(ptr as *mut _);
             let ptr = inst.as_mut_ptr();
@@ -182,7 +182,9 @@ impl AOTInstance {
             addr_of_mut!((*ptr).tables).write(AOTPointer(tables as _));
             Self::init_tables(&module, tables)?;
             let func_ptrs = Self::init_funcs(&module)?;
+            let func_type_indexes = Self::init_func_type_indexes(&module)?;
             addr_of_mut!((*ptr).func_ptrs).write(AOTPointer(func_ptrs));
+            addr_of_mut!((*ptr).func_type_indexes).write(AOTPointer(func_type_indexes));
 
             addr_of_mut!((*ptr).cur_exception).write([0; 128]);
             addr_of_mut!((*ptr).__padding1).write(AOTPointer(0));
@@ -193,15 +195,15 @@ impl AOTInstance {
             addr_of_mut!((*ptr).__padding6).write(Vec::new());
             addr_of_mut!((*ptr).__padding7).write(AOTPointer(0));
             addr_of_mut!((*ptr).__padding8).write(AOTPointer(0));
-        }
-        todo!()
+            ptr as *mut AOTInstance
+        };
+        Ok(inst)
     }
 
     unsafe fn init_memory(
         module: &AOTModule,
         base: *mut u8,
     ) -> Result<AOTPointer<*const AOTPointer<*const AOTMemoryInstance>>> {
-        // FIXME: import memory?
         let mem_insts = core::slice::from_raw_parts_mut(
             base as *mut MaybeUninit<AOTMemoryInstance>,
             module.memory.len(),
@@ -321,7 +323,6 @@ impl AOTInstance {
             addr = addr.offset(
                 (size_of::<AOTTableInstance>() + size_of::<u32>() * t.table.max_size as usize) as _,
             );
-            // FIXME: import table
             todo!("import table is not supported")
         }
         for t in &module.table {

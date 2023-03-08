@@ -8,15 +8,23 @@
 mod windows {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-flushinstructioncache
+    // 
     // available at least since xp/2003.
     #[inline]
     pub unsafe fn clear_icache(start: *const u8, len: usize) -> Result<(), ()> {
-        FlushInstructionCache(GetCurrentProcess(), self.addr as _, self.size)
+        let ret = FlushInstructionCache(GetCurrentProcess(), self.addr as _, self.size);
+        if ret == 0 {
+            Err(())
+        } else {
+            Ok(())
+        }
     }
 }
 
 #[cfg(target_vendor = "apple")]
 mod apple {
+    use core::ffi::c_void;
     // available since macOS 10.5, iOS 2.0 and all watchOS, tcOS, ipadOS
     // libkern/OSCacheControl.h
     extern "C" {
@@ -25,6 +33,7 @@ mod apple {
     #[inline]
     pub unsafe fn clear_icache(start: *const u8, len: usize) -> Result<(), ()> {
         sys_icache_invalidate(start as _, len);
+        Ok(())
     }
 }
 

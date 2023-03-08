@@ -7,10 +7,11 @@ mod runtime;
 mod sys;
 
 pub use arch::*;
+pub use exec::*;
 pub use pal::*;
 pub use parse::*;
-pub use sys::*;
 pub use runtime::*;
+pub use sys::*;
 
 use sys::MemMap;
 
@@ -130,7 +131,7 @@ pub struct AOTModule {
     import_funcs: Vec<AOTImportFunc>,
     data_sections: Vec<AOTObjectData>,
     func_count: u32,
-    start_func_index: u32,
+    start_func_index: Option<u32>,
     text: AOTTextSection,
     funcs: AOTFunctionSection,
     export: Vec<AOTExport>,
@@ -302,9 +303,6 @@ struct AOTImportGlobal {
     data_offset: usize,
 }
 
-// TODO: lookup AOTImportGlobal from WASI
-// wasm_native_lookup_libc_builtin_global
-
 #[derive(Debug)]
 struct AOTGlobal {
     val_type: WasmType,
@@ -333,19 +331,9 @@ struct AOTImportFunc {
 #[derive(Debug)]
 struct AOTObjectData {
     name: String,
-    // FIXME: mmap to rw => ro page
-    // see aot_loader.c:2346
-    // Why x86 & rv need MMAP_MAP_32BIT?
-    // flush d cache
     data: MemMap,
 }
 
-// FIXME: mmap to rw => rx page
-// flush i cache
-// Why x86 & rv need MMAP_MAP_32BIT?
-// WAMR say aot code and data in x86_64 must
-// be in range 0 to 2G due to relocation for
-// R_X86_64_32/32S/PC32 */
 #[derive(Debug, Default)]
 struct AOTTextSection {
     code: MemMap,
@@ -354,6 +342,7 @@ struct AOTTextSection {
 #[derive(Debug, Default)]
 struct AOTFunctionSection {
     offset: Vec<usize>,
+    /// type index
     index: Vec<u32>,
 }
 
@@ -392,4 +381,33 @@ enum AOTCustomSectionType {
     Raw = 0,
     NativeSymbol = 1,
     Name = 3,
+}
+
+#[test]
+fn test2() {
+    const HELLO: &'static str = "./tests/hello.amd64.aot";
+    const ADD: &'static str = "./tests/add.amd64.aot";
+    const CORE: &'static str = "./tests/coremark.aot";
+    const CORE_NOPIC: &'static str = "./tests/coremark.nopic.aot";
+
+    let file = std::fs::File::open(ADD).unwrap();
+    let reader = StdReader::new(file).unwrap();
+    let mut pal = PAL::new(reader);
+
+    let module = AOTModule::load_module(&mut pal).unwrap();
+    let module = alloc::sync::Arc::new(module);
+    let inst = AOTInstance::new(module.clone()).unwrap();
+    let env = WasmExecEnv::new(inst, 16384).unwrap();
+    println!("{:#?}", module.export);
+    let func0 = module.funcs.offset[0];
+    println!("{:?}", module.func_type[module.funcs.index[0] as usize]);
+    let offset: fn() =
+        unsafe { core::mem::transmute(module.text.code.addr.offset(func0 as isize)) };
+    offset();
+    let func1 = module.funcs.offset[1];
+    println!("{:?}", module.func_type[module.funcs.index[1] as usize]);
+    let add: fn(*mut WasmExecEnv, i32, i32)-> i32 =
+        unsafe { core::mem::transmute(module.text.code.addr.offset(func1 as isize)) };
+    let res = add(env, 2, 5);
+    println!("result of add: {}", res)
 }

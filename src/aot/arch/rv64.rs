@@ -24,9 +24,11 @@ fn print_reloc_asm_bytes() {
 macros::register_function! {
     SYMBOL_MAP = [
         aot_set_exception_with_id,
+        aot_invoke_native,
+        aot_call_indirect,
         aot_enlarge_memory,
-        aot_check_app_addr_and_convert,
-        aot_call_indirect
+        aot_set_exception,
+        aot_check_app_addr_and_convert
     ]
 }
 
