@@ -1,15 +1,14 @@
-use core::{mem::align_of, ptr::null};
-use core::ptr::addr_of_mut;
 use core::mem::MaybeUninit;
+use core::ptr::addr_of_mut;
+use core::{mem::align_of, ptr::null};
 
 use super::*;
-
 
 #[repr(C)]
 pub struct WasmExecEnv {
     next: *const WasmExecEnv,
     prev: *const WasmExecEnv,
-    module_inst: *const AOTInstance,
+    pub module_inst: *const AOTInstance,
     argv_buf: *const u32,
     native_stack_boundary: *const u8,
     suspend_flags: usize,
@@ -23,8 +22,7 @@ pub struct WasmExecEnv {
     jmpbuf_stack_top: usize,
     wasm_stack_size: u32,
     top_boundary: *const u8,
-    top: *const u8
-    // wasm stack
+    top: *const u8, // wasm stack
 }
 
 impl WasmExecEnv {
@@ -34,13 +32,15 @@ impl WasmExecEnv {
         let layout = alloc::alloc::Layout::from_size_align(total_size, align).unwrap();
         let ptr = unsafe {
             let ptr = alloc::alloc::alloc(layout);
-            ptr.offset(size_of::<WasmExecEnv>() as isize).write_bytes(0, stack_size);
+            ptr.offset(size_of::<WasmExecEnv>() as isize)
+                .write_bytes(0, stack_size);
             let env: &mut MaybeUninit<WasmExecEnv> = &mut *(ptr as *mut _);
             let ptr = env.as_mut_ptr();
             addr_of_mut!((*ptr).next).write(null());
             addr_of_mut!((*ptr).prev).write(null());
             addr_of_mut!((*ptr).module_inst).write(inst);
-            addr_of_mut!((*ptr).argv_buf).write(null());
+            let argv_buf = Box::leak(Box::new([0; size_of::<u32>() * 64]));
+            addr_of_mut!((*ptr).argv_buf).write(argv_buf.as_ptr());
             addr_of_mut!((*ptr).native_stack_boundary).write(null());
             addr_of_mut!((*ptr).suspend_flags).write(0);
             addr_of_mut!((*ptr).aux_stack_boundary).write(0);
@@ -52,14 +52,29 @@ impl WasmExecEnv {
 
 #[test]
 fn test_offset() {
-    use memoffset::offset_of;
     use core::mem::size_of;
+    use memoffset::offset_of;
     assert_eq!(offset_of!(WasmExecEnv, module_inst), 2 * size_of::<usize>());
     assert_eq!(offset_of!(WasmExecEnv, argv_buf), 3 * size_of::<usize>());
-    assert_eq!(offset_of!(WasmExecEnv, native_stack_boundary), 4 * size_of::<usize>());
-    assert_eq!(offset_of!(WasmExecEnv, suspend_flags), 5 * size_of::<usize>());
-    assert_eq!(offset_of!(WasmExecEnv, aux_stack_boundary), 6 * size_of::<usize>());
-    assert_eq!(offset_of!(WasmExecEnv, aux_stack_bottom), 7 * size_of::<usize>());
-    assert_eq!(offset_of!(WasmExecEnv, native_symbol), 8 * size_of::<usize>());
+    assert_eq!(
+        offset_of!(WasmExecEnv, native_stack_boundary),
+        4 * size_of::<usize>()
+    );
+    assert_eq!(
+        offset_of!(WasmExecEnv, suspend_flags),
+        5 * size_of::<usize>()
+    );
+    assert_eq!(
+        offset_of!(WasmExecEnv, aux_stack_boundary),
+        6 * size_of::<usize>()
+    );
+    assert_eq!(
+        offset_of!(WasmExecEnv, aux_stack_bottom),
+        7 * size_of::<usize>()
+    );
+    assert_eq!(
+        offset_of!(WasmExecEnv, native_symbol),
+        8 * size_of::<usize>()
+    );
     assert_eq!(size_of::<WasmExecEnv>(), 136);
 }

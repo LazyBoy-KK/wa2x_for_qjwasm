@@ -1,15 +1,16 @@
 //! Clear instruction cache
-//! 
-//! Reference: 
+//!
+//! Reference:
 //! - llvm-project/compiler-rt/lib/builtins/clear_cache.c
 //! - v8/src/codegen: CpuFeatures::FlushICache
+#![cfg_attr(not(feature = "c"), no_std)]
 
 #[cfg(windows)]
 mod windows {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-flushinstructioncache
-    // 
+    //
     // available at least since xp/2003.
     #[inline]
     pub unsafe fn clear_icache(start: *const u8, len: usize) -> Result<(), ()> {
@@ -37,17 +38,11 @@ mod apple {
     }
 }
 
-mod arm {
+mod arm {}
 
-}
+mod aarch64 {}
 
-mod aarch64 {
-
-}
-
-mod riscv {
-
-}
+mod riscv {}
 
 mod noop {
     #[inline]

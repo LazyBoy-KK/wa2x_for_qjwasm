@@ -266,9 +266,12 @@ impl AOTModule {
         self.memory.reserve_exact(memory_count as usize);
         for _ in 0..memory_count {
             let memory_flags = obj.read::<u32>()?;
-            let _num_bytes_per_page = obj.read::<u32>()?;
-            let mem_init_page_count = obj.read::<u32>()?;
+            let initial_pagesize = obj.read::<u32>()?;
+            let mut mem_init_page_count = obj.read::<u32>()?;
             let mem_max_page_count = obj.read::<u32>()?;
+            if initial_pagesize as usize / WASM_PAGESIZE > mem_init_page_count as usize {
+                mem_init_page_count = (initial_pagesize as usize / WASM_PAGESIZE) as u32;
+            }
             self.memory.push(AOTMemory {
                 memory_flags,
                 mem_init_page_count,
@@ -535,10 +538,23 @@ impl AOTModule {
             obj.align::<u16>()?;
             let name = obj.read_string()?;
             obj.align::<u16>()?;
+            let ptr =
+                lookup_builtin_function(&module, &name, &self.func_type[func_type_index as usize]);
+            let ptr = match ptr {
+                Some(p) => p,
+                None => {
+                    return Err(Error::UnknownImportError {
+                        module,
+                        name,
+                        ty: self.func_type[func_type_index as usize].to_string(),
+                    })
+                }
+            };
             self.import_funcs.push(AOTImportFunc {
                 module,
                 name,
                 func_type_index,
+                func_ptr_linked: ptr,
             })
         }
 
@@ -897,6 +913,7 @@ impl AOTModule {
         let begin_pos = obj.pos();
         let sub_section_type = obj.read::<u32>()?;
         return Ok(());
+        /*
         match sub_section_type {
             t if t == AOTCustomSectionType::NativeSymbol as u32 => {
                 todo!()
@@ -917,7 +934,6 @@ impl AOTModule {
                     }
                 );
                 let name_type = obj.read::<u32>()?;
-                //FIXME:
                 check!(
                     name_type == 1,
                     LoadSectionFailedSnafu {
@@ -956,6 +972,6 @@ impl AOTModule {
                 msg: "Invalid length of section",
             }
         );
-        Ok(())
+        Ok(())*/
     }
 }

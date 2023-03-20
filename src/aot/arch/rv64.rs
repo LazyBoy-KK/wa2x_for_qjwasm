@@ -1,5 +1,5 @@
-use core::mem::size_of;
 use alloc::vec::Vec;
+use core::mem::size_of;
 
 use crate::aot::native::*;
 use crate::aot::AOTReloc;

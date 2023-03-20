@@ -4,8 +4,8 @@ use syn::{parse::Parse, punctuated::Punctuated, token::Bracket, *};
 
 struct Input {
     ident: Ident,
-    equal: Token![=],
-    bracket_token: Bracket,
+    _equal: Token![=],
+    _bracket_token: Bracket,
     inner: Punctuated<Ident, Token![,]>,
 }
 
@@ -14,13 +14,13 @@ impl Parse for Input {
         let content;
         Ok(Input {
             ident: input.parse()?,
-            equal: input.parse()?,
-            bracket_token: bracketed!(content in input),
+            _equal: input.parse()?,
+            _bracket_token: bracketed!(content in input),
             inner: content.parse_terminated(Ident::parse)?,
         })
     }
 }
-
+/*
 #[proc_macro]
 pub fn register_function(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as Input);
@@ -43,9 +43,9 @@ pub fn register_function(input: TokenStream) -> TokenStream {
     };
     output.into()
 }
-/*
+*/
 #[proc_macro]
-pub fn register_function2(input: TokenStream) -> TokenStream {
+pub fn register_function(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as Input);
     let literals: Vec<_> = input.inner.iter().map(|ident| ident.to_string()).collect();
     let func_pointers: Vec<_> = input
@@ -59,4 +59,3 @@ pub fn register_function2(input: TokenStream) -> TokenStream {
     };
     output.into()
 }
-*/

@@ -9,13 +9,13 @@ use super::*;
 
 #[repr(C)]
 pub struct AOTInstance {
-    module: AOTPointer<Arc<AOTModule>>,
+    pub module: AOTPointer<Arc<AOTModule>>,
     /// address to array of AOTMemoryInstance
-    memories: AOTPointer<*const AOTPointer<*const AOTMemoryInstance>>,
+    pub memories: AOTPointer<*const AOTPointer<*const AOTMemoryInstance>>,
     /// address to first global
-    globals: AOTPointer<*const u8>,
+    pub globals: AOTPointer<*const u8>,
     /// address to first AOTTableInstance
-    tables: AOTPointer<*const AOTTableInstance>,
+    pub tables: AOTPointer<*const AOTTableInstance>,
     __padding1: AOTPointer<usize>,
 
     // address to imported or defined function
@@ -44,14 +44,14 @@ pub struct AOTInstance {
 }
 
 #[repr(C)]
-struct AOTMemoryInstance {
+pub struct AOTMemoryInstance {
     is_shared: bool,
     __padding1: u32,
     max_page_count: u32,
     cur_page_count: u32,
     __padding2: u32,
     cur_size: u32,
-    map: MemMap,
+    pub map: MemMap,
 
     __padding3: u32,
     __padding4: u32,
@@ -64,7 +64,7 @@ struct AOTMemoryInstance {
 
 // data will place after this struct
 #[repr(C)]
-struct AOTTableInstance {
+pub struct AOTTableInstance {
     current_size: u32,
     max_size: u32,
     /*
@@ -75,7 +75,8 @@ struct AOTTableInstance {
 }
 
 #[repr(align(8))]
-struct AOTPointer<T>(T);
+#[derive(Debug, Clone, Copy)]
+pub struct AOTPointer<T>(T);
 
 impl<T> core::ops::Deref for AOTPointer<T> {
     type Target = T;
@@ -275,7 +276,7 @@ impl AOTInstance {
             let len = d.data.len();
             if offset + len > target_mem.valid_size {
                 return Err(Error::InstanceError {
-                    msg: format!("Can't init memory {index}, offset overflow"),
+                    msg: format!("Can't init memory {index}, offset overflow: offset: [{}..{}], max address:{}",  offset, offset + len, target_mem.valid_size),
                 });
             }
             let target = &mut mem_insts[index].map[offset..offset + len];
@@ -375,10 +376,10 @@ impl AOTInstance {
         let layout = alloc::alloc::Layout::from_size_align(size, align_of::<*const u8>()).unwrap();
         let ptr = alloc::alloc::alloc(layout) as *mut usize;
         let funcs = core::slice::from_raw_parts_mut(ptr, count);
-        if module.import_funcs.len() > 0 {
-            todo!("import function is not supported")
+        for i in 0..module.import_funcs.len() {
+            funcs[i] = module.import_funcs[i].func_ptr_linked as usize;
         }
-        funcs.copy_from_slice(&module.funcs.offset);
+        (&mut funcs[module.import_funcs.len()..]).copy_from_slice(&module.funcs.offset);
         Ok(ptr)
     }
 
@@ -388,10 +389,10 @@ impl AOTInstance {
         let layout = alloc::alloc::Layout::from_size_align(size, align_of::<u32>()).unwrap();
         let ptr = alloc::alloc::alloc(layout) as *mut u32;
         let indexes = core::slice::from_raw_parts_mut(ptr, count);
-        if module.import_funcs.len() > 0 {
-            todo!("import function is not supported")
+        for i in 0..module.import_funcs.len() {
+            indexes[i] = module.import_funcs[i].func_type_index;
         }
-        indexes.copy_from_slice(&module.funcs.index);
+        (&mut indexes[module.import_funcs.len()..]).copy_from_slice(&module.funcs.index);
         Ok(ptr)
     }
 }

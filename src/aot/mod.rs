@@ -1,5 +1,6 @@
 mod arch;
 mod exec;
+mod import;
 mod native;
 mod pal;
 mod parse;
@@ -8,6 +9,7 @@ mod sys;
 
 pub use arch::*;
 pub use exec::*;
+pub use import::*;
 pub use pal::*;
 pub use parse::*;
 pub use runtime::*;
@@ -17,9 +19,10 @@ use sys::MemMap;
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::{mem::size_of, result::Result as StdResult};
+use core::{fmt::Display, mem::size_of, result::Result as StdResult};
 
 use snafu::prelude::*;
 
@@ -49,6 +52,12 @@ pub enum Error {
         pos: usize,
         len: usize,
         source: alloc::string::FromUtf8Error,
+    },
+    #[snafu(display("Unknown import: {module}::{name}"))]
+    UnknownImportError {
+        module: String,
+        name: String,
+        ty: String,
     },
     #[snafu(display("Can't do relocation on {symbol}"))]
     RelocationError { msg: &'static str, symbol: String },
@@ -132,8 +141,8 @@ pub struct AOTModule {
     data_sections: Vec<AOTObjectData>,
     func_count: u32,
     start_func_index: Option<u32>,
-    text: AOTTextSection,
-    funcs: AOTFunctionSection,
+    pub text: AOTTextSection,
+    pub funcs: AOTFunctionSection,
     export: Vec<AOTExport>,
     reloc: AOTRelocationSection,
 }
@@ -224,11 +233,36 @@ impl AOTTableInitData {
 }
 
 #[derive(Debug, Default)]
-struct AOTFuncType {
+pub struct AOTFuncType {
     param: Vec<WasmType>,
     result: Vec<WasmType>,
     param_cell_num: usize,
     ret_cell_num: usize,
+}
+
+impl Display for AOTFuncType {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "(func")?;
+        if !self.param.is_empty() {
+            write!(f, " (param")?;
+        }
+        for p in &self.param {
+            write!(f, " {}", p)?;
+        }
+        if !self.param.is_empty() {
+            write!(f, ")")?;
+        }
+        if !self.param.is_empty() {
+            write!(f, " (result")?;
+        }
+        for p in &self.param {
+            write!(f, " {}", p)?;
+        }
+        if !self.param.is_empty() {
+            write!(f, ")")?;
+        }
+        write!(f, ")")
+    }
 }
 
 /// spec: https://www.w3.org/TR/wasm-core-2/binary/types.html#types
@@ -242,6 +276,20 @@ enum WasmType {
     V128 = 0x7B,
     FuncRef = 0x70,
     ExternRef = 0x6F,
+}
+
+impl Display for WasmType {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            WasmType::I32 => write!(f, "i32"),
+            WasmType::I64 => write!(f, "i64"),
+            WasmType::F32 => write!(f, "f32"),
+            WasmType::F64 => write!(f, "f32"),
+            WasmType::V128 => write!(f, "v128"),
+            WasmType::FuncRef => write!(f, "funcref"),
+            WasmType::ExternRef => write!(f, "externref"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -316,17 +364,8 @@ struct AOTImportFunc {
     module: String,
     name: String,
     func_type_index: u32,
-    // FIXME: resolve native symbol
-    //func_ptr_linked: *const u8,
-    //signature: &'static str,
-    //attachment: *const u8,
-    //call_conv_raw: bool,
-    //call_conv_wasm_c_api: bool,
-    //wasm_c_api_with_env: bool
+    func_ptr_linked: *const u8,
 }
-
-// TODO: resolve AOTImportFunc
-// wasm_native_resolve_symbol
 
 #[derive(Debug)]
 struct AOTObjectData {
@@ -336,12 +375,12 @@ struct AOTObjectData {
 
 #[derive(Debug, Default)]
 struct AOTTextSection {
-    code: MemMap,
+    pub code: MemMap,
 }
 
 #[derive(Debug, Default)]
 struct AOTFunctionSection {
-    offset: Vec<usize>,
+    pub offset: Vec<usize>,
     /// type index
     index: Vec<u32>,
 }
@@ -381,33 +420,4 @@ enum AOTCustomSectionType {
     Raw = 0,
     NativeSymbol = 1,
     Name = 3,
-}
-
-#[test]
-fn test2() {
-    const HELLO: &'static str = "./tests/hello.amd64.aot";
-    const ADD: &'static str = "./tests/add.amd64.aot";
-    const CORE: &'static str = "./tests/coremark.aot";
-    const CORE_NOPIC: &'static str = "./tests/coremark.nopic.aot";
-
-    let file = std::fs::File::open(ADD).unwrap();
-    let reader = StdReader::new(file).unwrap();
-    let mut pal = PAL::new(reader);
-
-    let module = AOTModule::load_module(&mut pal).unwrap();
-    let module = alloc::sync::Arc::new(module);
-    let inst = AOTInstance::new(module.clone()).unwrap();
-    let env = WasmExecEnv::new(inst, 16384).unwrap();
-    println!("{:#?}", module.export);
-    let func0 = module.funcs.offset[0];
-    println!("{:?}", module.func_type[module.funcs.index[0] as usize]);
-    let offset: fn() =
-        unsafe { core::mem::transmute(module.text.code.addr.offset(func0 as isize)) };
-    offset();
-    let func1 = module.funcs.offset[1];
-    println!("{:?}", module.func_type[module.funcs.index[1] as usize]);
-    let add: fn(*mut WasmExecEnv, i32, i32)-> i32 =
-        unsafe { core::mem::transmute(module.text.code.addr.offset(func1 as isize)) };
-    let res = add(env, 2, 5);
-    println!("result of add: {}", res)
 }

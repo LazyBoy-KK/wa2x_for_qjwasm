@@ -1,5 +1,4 @@
 use alloc::borrow::ToOwned;
-use alloc::vec::Vec;
 use core::mem::size_of;
 
 use crate::aot::native::*;
@@ -32,6 +31,8 @@ const R_X86_64_32S: u32 = 11;
 #[test]
 fn print_reloc_asm_bytes() {
     assert_eq!(get_reloc_slice().len(), PLT_ITEM_SIZE);
+    println!("{:0x?}", get_reloc_slice());
+    // should be 48, b8, ef, cd, ab, 89, 67, 45, 23, 1, ff, e0
 }
 
 macros::register_function! {
@@ -48,16 +49,12 @@ macros::register_function! {
 
 pub struct Amd64Reloc {
     plt_asm_bytes: &'static [u8],
-    symbol_maps: Vec<usize>,
 }
 
 impl Amd64Reloc {
     pub fn new() -> Self {
         let plt_asm_bytes = get_reloc_slice();
-        Amd64Reloc {
-            plt_asm_bytes,
-            symbol_maps: get_symbol_map(),
-        }
+        Amd64Reloc { plt_asm_bytes }
     }
 }
 
@@ -66,12 +63,12 @@ impl AOTReloc for Amd64Reloc {
         PLT_ITEM_SIZE * SYMBOL_MAP.len()
     }
     fn init_plt_table(&self, mut plt: &mut [u8]) -> crate::aot::Result<()> {
-        for i in 0..SYMBOL_MAP.len() {
+        for (i, (_, addr)) in SYMBOL_MAP.entries().enumerate() {
             let (item, remain) = plt.split_at_mut(PLT_ITEM_SIZE);
             plt = remain;
-            let addr_bytes = self.symbol_maps[i].to_le_bytes();
+            let addr_bytes = (*addr as usize).to_le_bytes();
             item[0] = self.plt_asm_bytes[0];
-            item[1] = self.plt_asm_bytes[0];
+            item[1] = self.plt_asm_bytes[1];
             item[2..10].copy_from_slice(&addr_bytes);
             item[10] = self.plt_asm_bytes[10];
             item[11] = self.plt_asm_bytes[11];
@@ -116,7 +113,7 @@ impl AOTReloc for Amd64Reloc {
                             code.as_ptr() as usize + code.len() - self.plt_table_size()
                                 + idx * PLT_ITEM_SIZE
                         } else {
-                            self.symbol_maps[idx]
+                            *SYMBOL_MAP.index(idx).unwrap().1 as usize
                         }
                     }
                 };

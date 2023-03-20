@@ -11,5 +11,7 @@ fn main() {
     if is_windows || target_vendor == "apple" {
         return;
     }
-    cc::Build::new().file("clear_cache.c").compile("clear_cache")
+    cc::Build::new()
+        .file("clear_cache.c")
+        .compile("clear_cache")
 }

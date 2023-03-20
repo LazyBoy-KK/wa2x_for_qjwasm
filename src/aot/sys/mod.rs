@@ -43,7 +43,7 @@ cfg_if::cfg_if! {
     } else if #[cfg(windows)] {
         mod windows;
     } else {
-        compile_error!("unsupported")
+        compile_error!("unsupported");
     }
 }
 

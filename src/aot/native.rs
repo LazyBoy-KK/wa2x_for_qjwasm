@@ -1,4 +1,7 @@
-use core::ffi::{c_int, c_void};
+use core::{
+    ffi::{c_int, c_void},
+    ops::Deref,
+};
 
 use crate::AOTInstance;
 
@@ -11,7 +14,7 @@ pub extern "C" fn aot_invoke_native(
     exec_env: *mut WasmExecEnv,
     func_idx: u32,
     argc: u32,
-    argv: *const u32
+    argv: *const u32,
 ) {
     todo!()
 }
@@ -20,7 +23,7 @@ pub extern "C" fn aot_call_indirect(
     table_idx: u32,
     table_elem_idx: u32,
     argc: u32,
-    argv: *const u32
+    argv: *const u32,
 ) {
     todo!()
 }
@@ -35,9 +38,17 @@ pub extern "C" fn aot_check_app_addr_and_convert(
     is_str: bool,
     app_buf_addr: u32,
     app_buf_size: u32,
-    native_addr: *const ()
-) {
-    todo!()
+    native_addr: *mut *const u8,
+) -> bool {
+    let instance = unsafe { &mut *inst };
+    let mems_ptr = instance.memories;
+    let mems = unsafe { core::slice::from_raw_parts(*mems_ptr, instance.module.memory.len()) };
+    let mem = *mems[0] as *mut crate::AOTMemoryInstance;
+    let mem = unsafe { &mut *mem };
+    let mem = mem.map.deref();
+    let addr = &mem[app_buf_addr as usize];
+    unsafe { native_addr.write(addr as *const u8) };
+    true
 }
 
 extern "C" {
