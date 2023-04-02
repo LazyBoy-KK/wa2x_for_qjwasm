@@ -31,8 +31,10 @@ const R_X86_64_32S: u32 = 11;
 #[test]
 fn print_reloc_asm_bytes() {
     assert_eq!(get_reloc_slice().len(), PLT_ITEM_SIZE);
-    println!("{:0x?}", get_reloc_slice());
-    // should be 48, b8, ef, cd, ab, 89, 67, 45, 23, 1, ff, e0
+    assert_eq!(
+        [0x48, 0xb8, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01, 0xff, 0xe0],
+        get_reloc_slice()
+    );
 }
 
 macros::register_function! {
@@ -63,7 +65,7 @@ impl AOTReloc for Amd64Reloc {
         PLT_ITEM_SIZE * SYMBOL_MAP.len()
     }
     fn init_plt_table(&self, mut plt: &mut [u8]) -> crate::aot::Result<()> {
-        for (i, (_, addr)) in SYMBOL_MAP.entries().enumerate() {
+        for (_, addr) in SYMBOL_MAP.entries() {
             let (item, remain) = plt.split_at_mut(PLT_ITEM_SIZE);
             plt = remain;
             let addr_bytes = (*addr as usize).to_le_bytes();
@@ -76,7 +78,7 @@ impl AOTReloc for Amd64Reloc {
         Ok(())
     }
     fn apply_relocation(
-        &self,
+        &mut self,
         code: &mut [u8],
         reloc: &crate::aot::AOTRelocation,
         addr: crate::aot::RelocTargetAddr,

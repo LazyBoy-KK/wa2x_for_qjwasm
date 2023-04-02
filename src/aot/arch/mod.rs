@@ -36,11 +36,21 @@ macro_rules! asm_bytes{
 
 #[cfg(target_arch = "x86_64")]
 mod amd64;
+
 #[cfg(target_arch = "riscv64")]
 mod rv64;
+
+#[cfg(target_arch = "riscv32")]
+mod rv32;
+
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
+mod riscv;
 
 #[cfg(target_arch = "x86_64")]
 pub use amd64::Amd64Reloc as Reloc;
 
 #[cfg(target_arch = "riscv64")]
 pub use rv64::Riscv64Reloc as Reloc;
+
+#[cfg(target_arch = "riscv32")]
+pub use rv32::Riscv32Reloc as Reloc;
