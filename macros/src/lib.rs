@@ -1,5 +1,5 @@
 use proc_macro::TokenStream;
-use quote::{format_ident, quote};
+use quote::quote;
 use syn::{parse::Parse, punctuated::Punctuated, token::Bracket, *};
 
 struct Input {
