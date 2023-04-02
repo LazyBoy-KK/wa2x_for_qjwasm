@@ -66,7 +66,7 @@ impl AOTTargetInfo {
             "armv7"
         } else if cfg!(target_arch = "aarch64") {
             "aarch64v8"
-        } else if cfg!(target_arch = "riscv") {
+        } else if cfg!(target_arch = "riscv64") {
             "riscv"
         } else {
             unreachable!("unsupported target_arch")
@@ -103,7 +103,7 @@ impl WasmType {
             I32 | F32 | FuncRef | ExternRef => size_of::<u32>(),
             I64 | F64 => size_of::<u64>(),
             V128 => 16,
-            Void => 0,
+            void => 0,
         }
     }
 }
@@ -167,6 +167,7 @@ impl AOTModule {
         let mut section_count = 0;
         let mut module = AOTModule::default();
         while !p.is_empty()? {
+            p.align::<u32>()?;
             let section_type = p.read::<u32>()?;
             let section_size = p.read::<u32>()? as usize;
             match section_type {
@@ -199,7 +200,6 @@ impl AOTModule {
                     })
                 }
             }
-            p.align::<u32>()?;
             check!(
                 section_type as usize == section_count
                     || section_type == AOTSectionType::Custom as u32
@@ -245,7 +245,7 @@ impl AOTModule {
                 msg: "Invalid length of section",
             }
         );
-        self.target_info.check();
+        self.target_info.check()?;
         Ok(())
     }
 
@@ -442,7 +442,7 @@ impl AOTModule {
                     })?,
                 );
             }
-            for &t in &raw_types[result_count as _..] {
+            for &t in &raw_types[param_count as _..] {
                 result.push(
                     WasmType::from_code(t).with_context(|| LoadSectionFailedSnafu {
                         section_type: AOTSectionType::InitData,
@@ -864,7 +864,7 @@ impl AOTModule {
             &symbol[".rela".len()..]
         } else if symbol.starts_with(".rel.") {
             &symbol[".rel".len()..]
-        } else if symbol.starts_with(".rdata") {
+        } else if symbol.starts_with(".rdata") || symbol.starts_with(".rodata") {
             symbol
         } else {
             return Err(Error::RelocationError {
@@ -893,14 +893,29 @@ impl AOTModule {
         reloc: &AOTRelocation,
         target: usize,
     ) -> Result<()> {
-        check!(
-            self.reloc.symbols[reloc.index as usize].as_str() == ".text",
-            RelocationSnafu {
-                msg: "invalid symbol name",
-                symbol: self.reloc.symbols[reloc.index as usize].clone()
+        let addr = match self.reloc.symbols[reloc.index as usize].as_str() {
+            ".text" => RelocTargetAddr::AotSym(self.text.code.as_ptr() as _),
+            ".rodata" => {
+                if let Some(data) = self
+                    .data_sections
+                    .iter()
+                    .find(|d| d.name.as_str() == ".rodata")
+                {
+                    RelocTargetAddr::AotSym(data.data.as_ptr() as _)
+                } else {
+                    return Err(Error::RelocationError {
+                        msg: "can't find symbol in aot object data",
+                        symbol: ".rodata".to_owned(),
+                    });
+                }
             }
-        );
-        let addr = RelocTargetAddr::AotSym(self.text.code.as_ptr() as _);
+            symbol @ _ => {
+                return Err(Error::RelocationError {
+                    msg: "can't find data section in aot object data",
+                    symbol: symbol.to_owned(),
+                })
+            }
+        };
         obj.apply_relocation(
             &mut self.data_sections[target].data,
             reloc,
@@ -912,11 +927,14 @@ impl AOTModule {
     fn load_custom_section<R: AOTRead>(&mut self, obj: &mut PAL<R>, len: usize) -> Result<()> {
         let begin_pos = obj.pos();
         let sub_section_type = obj.read::<u32>()?;
-        return Ok(());
-        /*
         match sub_section_type {
             t if t == AOTCustomSectionType::NativeSymbol as u32 => {
-                todo!()
+                let native_symbols_count = obj.read::<u32>()?;
+                for _ in 0..native_symbols_count {
+                    obj.align::<u16>()?;
+                    let _name_buf = obj.read_string()?;
+                    // println!("{}", name_buf);
+                }
             }
             t if t == AOTCustomSectionType::Name as u32 => {
                 let name_len = obj.read::<u32>()?;
@@ -972,6 +990,6 @@ impl AOTModule {
                 msg: "Invalid length of section",
             }
         );
-        Ok(())*/
+        Ok(())
     }
 }

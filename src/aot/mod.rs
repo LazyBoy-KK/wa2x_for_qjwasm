@@ -68,8 +68,8 @@ pub enum Error {
     #[cfg(all(feature = "std", unix))]
     Errno { source: nix::Error },
     #[cfg(all(feature = "std", windows))]
-    #[snafu(display("WIN32 Error {source:x?}"))]
-    Errno { source: u32 },
+    #[snafu(display("WIN32 Error {code:x?}"))]
+    Errno { code: u32 },
 }
 
 // ====== Type define from WAMR ======
@@ -252,13 +252,13 @@ impl Display for AOTFuncType {
         if !self.param.is_empty() {
             write!(f, ")")?;
         }
-        if !self.param.is_empty() {
+        if !self.result.is_empty() {
             write!(f, " (result")?;
         }
-        for p in &self.param {
+        for p in &self.result {
             write!(f, " {}", p)?;
         }
-        if !self.param.is_empty() {
+        if !self.result.is_empty() {
             write!(f, ")")?;
         }
         write!(f, ")")
@@ -374,12 +374,12 @@ struct AOTObjectData {
 }
 
 #[derive(Debug, Default)]
-struct AOTTextSection {
+pub struct AOTTextSection {
     pub code: MemMap,
 }
 
 #[derive(Debug, Default)]
-struct AOTFunctionSection {
+pub struct AOTFunctionSection {
     pub offset: Vec<usize>,
     /// type index
     index: Vec<u32>,

@@ -23,6 +23,7 @@ pub struct WasmExecEnv {
     wasm_stack_size: u32,
     top_boundary: *const u8,
     top: *const u8, // wasm stack
+    pub state: Box<WasiState>,
 }
 
 impl WasmExecEnv {
@@ -44,9 +45,20 @@ impl WasmExecEnv {
             addr_of_mut!((*ptr).native_stack_boundary).write(null());
             addr_of_mut!((*ptr).suspend_flags).write(0);
             addr_of_mut!((*ptr).aux_stack_boundary).write(0);
+            addr_of_mut!((*ptr).state).write(Box::new(WasiState::new()));
             ptr
         };
         Ok(ptr as *mut Self)
+    }
+
+    pub fn get_memory(&mut self) -> &mut [u8] {
+        use std::ops::DerefMut;
+        let instance = unsafe { &*self.module_inst };
+        let mems_ptr = instance.memories;
+        let mems = unsafe { core::slice::from_raw_parts(*mems_ptr, instance.module.memory.len()) };
+        let mem = *mems[0] as *mut AOTMemoryInstance;
+        let mem = unsafe { &mut *mem };
+        mem.map.deref_mut()
     }
 }
 
@@ -76,5 +88,5 @@ fn test_offset() {
         offset_of!(WasmExecEnv, native_symbol),
         8 * size_of::<usize>()
     );
-    assert_eq!(size_of::<WasmExecEnv>(), 136);
+    assert_eq!(size_of::<WasmExecEnv>(), 144);
 }

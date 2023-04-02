@@ -8,8 +8,10 @@ use crate::AOTInstance;
 use super::exec::WasmExecEnv;
 
 pub extern "C" fn aot_set_exception_with_id(inst: *mut AOTInstance, id: u32) {
-    todo!()
+    unsafe { core::intrinsics::breakpoint() };
+    panic!("exception: {}", id)
 }
+
 pub extern "C" fn aot_invoke_native(
     exec_env: *mut WasmExecEnv,
     func_idx: u32,

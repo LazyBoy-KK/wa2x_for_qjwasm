@@ -18,7 +18,7 @@ pub trait AOTReloc {
     fn get_native_symbol_index(&self, name: &str) -> Option<usize>;
     fn init_plt_table(&self, plt: &mut [u8]) -> Result<()>;
     fn apply_relocation(
-        &self,
+        &mut self,
         code: &mut [u8],
         reloc: &AOTRelocation,
         addr: RelocTargetAddr,
@@ -161,7 +161,7 @@ impl<R: AOTRead> PAL<R> {
             pub fn get_native_symbol_index(&self, name: &str) -> Option<usize>;
             pub fn init_plt_table(&self, plt: &mut [u8]) -> Result<()>;
             pub fn apply_relocation(
-                &self,
+                &mut self,
                 code: &mut [u8],
                 reloc: &AOTRelocation,
                 addr: RelocTargetAddr,
