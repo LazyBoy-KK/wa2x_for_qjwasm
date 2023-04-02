@@ -360,12 +360,12 @@ impl AOTInstance {
                     msg: "offset of element section out of range".to_owned(),
                 });
             }
-            let addr = (table as *mut u8).offset(offset as isize * size_of::<u32>() as isize);
-            let src_addr = ele.func_indexes.as_ptr() as *const u8;
-            let src_len = ele.func_indexes.len() * size_of::<u32>();
-            let src = core::slice::from_raw_parts(src_addr, src_len);
-            let target = core::slice::from_raw_parts_mut(addr, src_len);
-            target.copy_from_slice(src);
+            let addr = (table as *mut u8).offset(
+                size_of::<AOTTableInstance>() as isize
+                    + offset as isize * size_of::<u32>() as isize,
+            ) as *mut u32;
+            let target = core::slice::from_raw_parts_mut(addr, ele.func_indexes.len());
+            target.copy_from_slice(&ele.func_indexes);
         }
         Ok(())
     }
@@ -379,7 +379,10 @@ impl AOTInstance {
         for i in 0..module.import_funcs.len() {
             funcs[i] = module.import_funcs[i].func_ptr_linked as usize;
         }
-        (&mut funcs[module.import_funcs.len()..]).copy_from_slice(&module.funcs.offset);
+        for i in 0..module.funcs.offset.len() {
+            let idx = i + module.import_funcs.len();
+            funcs[idx] = module.text.code.addr as usize + module.funcs.offset[i];
+        }
         Ok(ptr)
     }
 
