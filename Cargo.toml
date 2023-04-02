@@ -14,6 +14,7 @@ delegate = '0.9.0'
 paste = '1.0.9'
 memoffset = '0.8'
 cfg-if = '1.0'
+getrandom = "0.2"
 
 [dependencies.snafu]
 version = '0.7.3'

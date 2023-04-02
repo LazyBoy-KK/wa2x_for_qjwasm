@@ -1,0 +1,8 @@
+*.o
+*.so
+*.a
+*.s
+*.wasm
+*.wat
+*.ll
+*.aot
