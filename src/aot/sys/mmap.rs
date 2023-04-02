@@ -5,8 +5,6 @@ use crate::aot::*;
 
 use nix::sys::mman;
 
-const WASM_MEM_GUARD_SIZE: NonZeroUsize = NonZeroUsize::new(2 * 2usize.pow(32)).unwrap();
-
 impl MemMap {
     pub fn new(size: NonZeroUsize, code: bool) -> Result<Self> {
         let prot_flags = mman::ProtFlags::PROT_READ | mman::ProtFlags::PROT_WRITE;
