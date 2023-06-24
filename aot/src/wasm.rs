@@ -24,7 +24,6 @@ pub struct CoreWasmContext<'wasm> {
     elems: Vec<Element<'wasm>>,
     datas: Vec<Data<'wasm>>,
     custom: HashMap<&'wasm str, &'wasm [u8]>,
-    current_func: usize,
 }
 
 impl<'wasm> CoreWasmContext<'wasm> {
@@ -39,7 +38,6 @@ impl<'wasm> CoreWasmContext<'wasm> {
             elems: vec![],
             datas: vec![],
             custom: HashMap::new(),
-            current_func: 0,
         }
     }
 
@@ -48,37 +46,40 @@ impl<'wasm> CoreWasmContext<'wasm> {
             self.parse_core_wasm_section(payload?)?
         }
         println!("{}", self.module.module.to_string());
+        if let Err(e) = self.module.module.verify() {
+            eprintln!("Error: {}", e.to_string())
+        }
         Ok(())
     }
 
     fn parse_core_wasm_section(&mut self, payload: Payload<'wasm>) -> Result<()> {
         match payload {
             Payload::Version { num, encoding, .. } => match encoding {
-                Encoding::Module => println!("> WebAswembly core module version {}", num),
+                Encoding::Module => eprintln!("> WebAswembly core module version {}", num),
                 Encoding::Component => panic!("WebAssembly component version {}", num),
             },
             Payload::TypeSection(tys) => {
-                println!("Type section:");
+                eprintln!("Type section:");
                 for ty in tys.into_iter() {
                     let ty = ty?;
                     match ty {
                         wasmparser::Type::Func(fty) => {
-                            print!("  (func");
+                            eprint!("  (func");
                             if !fty.params().is_empty() {
-                                print!(" (param");
+                                eprint!(" (param");
                                 for p in fty.params() {
-                                    print!(" {:?}", p.to_string().to_ascii_lowercase())
+                                    eprint!(" {:?}", p.to_string().to_ascii_lowercase())
                                 }
-                                print!(")");
+                                eprint!(")");
                             }
                             if !fty.results().is_empty() {
-                                print!(" (result");
+                                eprint!(" (result");
                                 for r in fty.results() {
-                                    print!(" {}", r.to_string().to_ascii_lowercase())
+                                    eprint!(" {}", r.to_string().to_ascii_lowercase())
                                 }
-                                print!(")");
+                                eprint!(")");
                             }
-                            println!(")");
+                            eprintln!(")");
                             self.module.types.push(fty);
                         }
                         wasmparser::Type::Array(aty) => todo!("unimplemented phase 3 proposal: GC"),
@@ -86,14 +87,14 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 }
             }
             Payload::ImportSection(imports) => {
-                println!("Import section:");
+                eprintln!("Import section:");
                 for import in imports.into_iter() {
                     let import = import?;
                     let idx = match import.ty {
                         TypeRef::Func(idx) => idx,
                         _ => todo!("unimplemented import type"),
                     };
-                    println!(
+                    eprintln!(
                         "  (import \"{}\" \"{}\" (type {}))",
                         import.module, import.name, idx
                     );
@@ -118,21 +119,21 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     let ty = self.module.types[func].clone();
                     self.module.create_next_function(ty)?;
                 }
-                println!("Function section parsed");
+                eprintln!("Function section parsed");
             }
             Payload::TableSection(tables) => {
-                println!("Table section:");
+                eprintln!("Table section:");
                 for table in tables.into_iter() {
                     let table = table?;
-                    println!("  table: {:?}", table);
+                    eprintln!("  table: {:?}", table);
                     self.tables.push(table);
                 }
             }
             Payload::MemorySection(memories) => {
-                println!("Memory section:");
+                eprintln!("Memory section:");
                 for mem in memories.into_iter() {
                     let mem = mem?;
-                    println!("  memory: {:?}", mem);
+                    eprintln!("  memory: {:?}", mem);
                     if self.memories.len() >= 1 {
                         todo!("unimplemented phase 1 proposal: multi memory")
                     }
@@ -144,60 +145,60 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 todo!("WebAssembly Tag is not supported")
             }
             Payload::GlobalSection(globals) => {
-                println!("Global section:");
+                eprintln!("Global section:");
                 for global in globals.into_iter() {
                     let global = global?;
-                    println!("  global: {:?}", global);
+                    eprintln!("  global: {:?}", global);
                     self.globals.push(global);
                 }
                 self.module.create_globals(&self.globals)?;
             }
             Payload::ExportSection(exports) => {
-                println!("Export section:");
+                eprintln!("Export section:");
                 for export in exports.into_iter() {
                     let export = export?;
-                    println!("  export: {:?}", export);
+                    eprintln!("  export: {:?}", export);
                     self.exports.push(export);
                 }
             }
             Payload::StartSection { func, .. } => {
-                println!("Start section:");
-                println!("  start function: {}", func);
+                eprintln!("Start section:");
+                eprintln!("  start function: {}", func);
                 self.start = Some(func as usize);
             }
             Payload::ElementSection(elems) => {
-                println!("Element section:");
+                eprintln!("Element section:");
                 for elem in elems.into_iter() {
                     let elem = elem?;
-                    println!("  elem: {:?} {:?}", elem.ty, elem.range);
+                    eprintln!("  elem: {:?} {:?}", elem.ty, elem.range);
                     self.elems.push(elem);
                 }
             }
             Payload::DataCountSection { count, .. } => {
-                println!("Number of data sections: {count}");
+                eprintln!("Number of data sections: {count}");
             }
             Payload::CodeSectionStart { count, size, .. } => {
-                println!("Number of function: {count}");
-                println!("Size of code section: {size}")
+                eprintln!("Number of function: {count}");
+                eprintln!("Size of code section: {size}")
             }
             Payload::CodeSectionEntry(code) => {
                 let locals = code.get_locals_reader()?;
                 let ops = code.get_operators_reader()?;
                 self.module.compile_function(locals, ops)?;
-                println!("CodeSection parsed");
+                eprintln!("CodeSection parsed: func{}", self.module.import_funcs.len() + self.module.current - 1);
             }
             Payload::DataSection(datas) => {
                 for data in datas.into_iter() {
                     self.datas.push(data?);
                 }
-                println!("DataSection parsed")
+                eprintln!("DataSection parsed")
             }
             Payload::CustomSection(custom) => {
-                println!("CustomSection: {}", custom.name());
+                eprintln!("CustomSection: {}", custom.name());
                 self.custom.insert(custom.name(), custom.data());
             }
             Payload::End(..) => {
-                println!("> Parsing WebAssembly core module completed")
+                eprintln!("> Parsing WebAssembly core module completed")
             }
             p @ _ => todo!("unknown section: {:?}", p),
         }
@@ -230,7 +231,7 @@ impl<'wasm> ParserContext<'wasm> {
             if self.parsing_core_wasm.is_some() {
                 let payload = payload?;
                 if let Payload::End(..) = payload {
-                    println!("> Parsing WebAssembly core module completed")
+                    eprintln!("> Parsing WebAssembly core module completed")
                 } else {
                     self.parsing_core_wasm
                         .as_mut()
@@ -241,28 +242,28 @@ impl<'wasm> ParserContext<'wasm> {
                 match payload? {
                     Payload::Version { num, encoding, .. } => match encoding {
                         Encoding::Module => panic!("WebAswembly core module version {}", num),
-                        Encoding::Component => println!("WebAssembly component version {}", num),
+                        Encoding::Component => eprintln!("WebAssembly component version {}", num),
                     },
                     Payload::ComponentTypeSection(i) => {
-                        println!("ComponentTypeSection")
+                        eprintln!("ComponentTypeSection")
                     }
                     Payload::ComponentImportSection(i) => {
-                        println!("ComponentImportSection")
+                        eprintln!("ComponentImportSection")
                     }
                     Payload::ComponentAliasSection(i) => {
-                        println!("ComponentAliasSection")
+                        eprintln!("ComponentAliasSection")
                     }
                     Payload::InstanceSection(i) => {
-                        println!("InstanceSection")
+                        eprintln!("InstanceSection")
                     }
                     Payload::ComponentCanonicalSection(i) => {
-                        println!("ComponentCanonicalSection")
+                        eprintln!("ComponentCanonicalSection")
                     }
                     Payload::CustomSection(i) => {
-                        println!("CustomSection")
+                        eprintln!("CustomSection")
                     }
                     Payload::ComponentExportSection(i) => {
-                        println!("CustomSection")
+                        eprintln!("CustomSection")
                     }
                     Payload::ModuleSection { .. } => {
                         self.parsing_core_wasm = Some(CoreWasmContext::new(
