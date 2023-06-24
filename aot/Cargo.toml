@@ -1,0 +1,11 @@
+[package]
+name = "wasm-llvm"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+inkwell = { version = "0.2.0", features = ["llvm16-0-no-llvm-linking"] }
+color-eyre = "0.6"
+wasmparser = "0.107"
+tracing = "0.1.37"
+tracing-subscriber = "0.3.17"

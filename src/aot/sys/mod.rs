@@ -2,6 +2,7 @@ use core::{
     num::NonZeroUsize,
     ops::{Deref, DerefMut},
 };
+use super::*;
 
 const WASM_MEM_GUARD_SIZE: NonZeroUsize = NonZeroUsize::new(2 * 2usize.pow(32)).unwrap();
 
@@ -91,4 +92,21 @@ impl DerefMut for MemMap {
             panic!("Try to write read only page")
         }
     }
+}
+
+pub trait PageAllocator {
+    /// Allocate pages for AOT data or code
+    fn new(&mut self, size: NonZeroUsize, code: bool) -> Result<MemMap>;
+    /// Allocate pages for WebAssembly Memory
+    fn new_mem(&mut self, size: NonZeroUsize) -> Result<MemMap>;
+    /// Grow WebAssembly Memory
+    fn grow(&mut self, map: &mut MemMap, size: NonZeroUsize) -> Result<()>;
+    /// Map memory to read only
+    fn map_ro(&mut self, map: &mut MemMap) -> Result<()>;
+    /// Map memory to read & write
+    fn map_rw(&mut self, map: &mut MemMap) -> Result<()>;
+    /// Map memory to read & executable
+    fn map_rx(&mut self, map: &mut MemMap) -> Result<()>;
+    /// Free pages
+    fn free(&mut self, map: MemMap);
 }

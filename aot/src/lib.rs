@@ -1,0 +1,1905 @@
+#![allow(unused_variables)]
+
+use color_eyre::eyre::{ensure, ContextCompat, Result};
+
+mod function;
+mod wasm;
+
+use function::{BlockInstType, FrameValue, FunctionContext};
+use inkwell::{
+    basic_block::BasicBlock,
+    builder::Builder,
+    context::Context as LLVMContext,
+    module::Module,
+    types::{BasicTypeEnum, FunctionType},
+    values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, GlobalValue, PointerValue},
+    IntPredicate,
+};
+
+pub use wasm::{CoreWasmContext, ParserContext};
+use wasmparser::{
+    BlockType, BrTable, FuncType, Global, HeapType, Ieee32, Ieee64, LocalsReader, MemArg,
+    MemoryType, OperatorsReader, ValType, VisitOperator, V128,
+};
+
+#[derive(Debug, Clone)]
+pub struct ImportFunc<'ctx> {
+    module: &'ctx str,
+    name: &'ctx str,
+    ty: FuncType,
+    ptr: FunctionValue<'ctx>,
+}
+
+pub struct ModuleContext<'ctx> {
+    pub(crate) llvm_ctx: &'ctx LLVMContext,
+    pub(crate) module: Module<'ctx>,
+    pub(crate) builder: Builder<'ctx>,
+    pub(crate) types: Vec<FuncType>,
+    pub(crate) import_funcs: Vec<ImportFunc<'ctx>>,
+    pub(crate) funcs: Vec<FunctionContext<'ctx>>,
+    pub(crate) global: Vec<(GlobalValue<'ctx>, ValType)>,
+    pub(crate) memory_base: Option<GlobalValue<'ctx>>,
+    pub(crate) memory_size: Option<GlobalValue<'ctx>>,
+    pub(crate) current: usize,
+}
+
+impl<'a, 'ctx> ModuleContext<'ctx> {
+    fn current(&'a self) -> &'a FunctionContext<'ctx> {
+        &self.funcs[self.current]
+    }
+    fn current_mut(&'a mut self) -> &'a mut FunctionContext<'ctx> {
+        &mut self.funcs[self.current]
+    }
+    fn frame(&'a self) -> &'a Vec<FrameValue<'ctx>> {
+        &self.current().frame
+    }
+    fn frame_mut(&'a mut self) -> &'a mut Vec<FrameValue<'ctx>> {
+        &mut self.current_mut().frame
+    }
+    fn frame_pop(&'a mut self) -> Option<FrameValue<'ctx>> {
+        self.frame_mut().pop()
+    }
+    fn frame_push(&'a mut self, val: FrameValue<'ctx>) {
+        self.frame_mut().push(val)
+    }
+}
+
+impl<'ctx> ModuleContext<'ctx> {
+    fn new(llvm_ctx: &'ctx LLVMContext, module_name: String) -> Self {
+        let module = llvm_ctx.create_module(&module_name);
+        let builder = llvm_ctx.create_builder();
+        Self {
+            llvm_ctx,
+            module,
+            builder,
+            types: vec![],
+            import_funcs: vec![],
+            funcs: vec![],
+            global: vec![],
+            memory_base: None,
+            memory_size: None,
+            current: 0,
+        }
+    }
+    fn map_wasm_type(&self, wasm_type: wasmparser::ValType) -> BasicTypeEnum<'ctx> {
+        use wasmparser::ValType::*;
+        match wasm_type {
+            I32 => self.llvm_ctx.i32_type().into(),
+            I64 => self.llvm_ctx.i16_type().into(),
+            F32 => self.llvm_ctx.f32_type().into(),
+            F64 => self.llvm_ctx.f64_type().into(),
+            V128 => todo!("v128"),
+            Ref(_) => self.llvm_ctx.i32_type().into(),
+        }
+    }
+    pub(crate) fn create_globals<'module>(&mut self, globals: &[Global<'module>]) -> Result<()> {
+        for (index, global) in globals.into_iter().enumerate() {
+            self.create_global(index, global)?;
+        }
+        Ok(())
+    }
+    // global
+    fn create_global<'module>(&mut self, index: usize, global: &Global<'module>) -> Result<()> {
+        let ty = global.ty.content_type;
+        let llvm_ty = self.map_wasm_type(ty);
+        let val = self
+            .module
+            .add_global(llvm_ty, None, &format!("global{}", index));
+        val.set_constant(!global.ty.mutable);
+        val.set_alignment(8);
+        self.global.push((val, ty));
+        Ok(())
+    }
+    fn get_global(&self, index: u32) -> Option<(PointerValue<'ctx>, ValType)> {
+        let (global, ty) = self.global.get(index as usize)?.to_owned();
+        Some((global.as_pointer_value(), ty))
+    }
+    fn create_memory(&mut self, mem: MemoryType) -> Result<()> {
+        if mem.memory64 {
+            todo!("unimplemented phase 1 proposal: memory64")
+        }
+        let ty = self.llvm_ctx.i64_type();
+        let base = self.module.add_global(ty, None, "memory_base");
+        let size = self.module.add_global(ty, None, "memory_size");
+        self.memory_base = Some(base);
+        self.memory_size = Some(size);
+        Ok(())
+    }
+    fn get_memory_base(&self) -> Option<PointerValue<'ctx>> {
+        self.memory_base.clone().map(|m| m.as_pointer_value())
+    }
+    fn map_func_ty_to_llvm(&self, ty: &FuncType) -> FunctionType<'ctx> {
+        use wasmparser::ValType::*;
+        let params: Vec<_> = ty
+            .params()
+            .into_iter()
+            .map(|t| self.map_wasm_type(*t).into())
+            .collect();
+        match ty.results().len() {
+            0 => self.llvm_ctx.void_type().fn_type(&params, false),
+            1 => match ty.results()[0] {
+                I32 => self.llvm_ctx.i32_type().fn_type(&params, false),
+                I64 => self.llvm_ctx.i64_type().fn_type(&params, false),
+                F32 => self.llvm_ctx.f32_type().fn_type(&params, false),
+                F64 => self.llvm_ctx.f64_type().fn_type(&params, false),
+                _ => todo!("ref or v128"),
+            },
+            _ => todo!("multi-value"),
+        }
+    }
+    fn create_next_function(&mut self, ty: FuncType) -> Result<()> {
+        let func_ty = self.map_func_ty_to_llvm(&ty);
+        let ptr = self.module.add_function(
+            &format!("func{}", self.funcs.len()),
+            func_ty,
+            Some(inkwell::module::Linkage::External),
+        );
+        let basic_block = self.llvm_ctx.append_basic_block(ptr, "entry");
+
+        self.funcs.push(FunctionContext {
+            local: vec![],
+            frame: Vec::new(),
+            blocks: vec![basic_block],
+            block_stack: vec![(0, BlockInstType::Root)],
+            ptr,
+            ty,
+        });
+        Ok(())
+    }
+    fn compile_function(
+        &mut self,
+        locals: LocalsReader<'ctx>,
+        mut ops: OperatorsReader<'ctx>,
+    ) -> Result<()> {
+        let block = self.current().blocks[0];
+        self.builder.position_at_end(block);
+
+        // TODO: set name of param
+        for (i, param) in self.current().ptr.get_params().into_iter().enumerate() {
+            let local_var = self
+                .builder
+                .build_alloca(param.get_type(), &format!("local_{i}"));
+            self.builder.build_store(local_var, param);
+            let ty = self.current().ty.params()[i];
+            self.current_mut().local.push((local_var, ty))
+        }
+        let mut i = self.current().ptr.count_params() as usize;
+        for l in locals.into_iter() {
+            let (count, local_ty) = l?;
+            for j in 0..(count as usize) {
+                let i = i + j;
+                let local_llty = self.map_wasm_type(local_ty);
+                let local_var = self.builder.build_alloca(local_llty, &format!("local_{i}"));
+                self.builder.build_store(local_var, local_llty.const_zero());
+                self.current_mut().local.push((local_var, local_ty))
+            }
+            i += count as usize;
+        }
+        while !ops.eof() {
+            ops.visit_operator(self)??;
+        }
+        println!("{}", self.module.to_string());
+        self.current += 1;
+        Ok(())
+    }
+
+    pub(crate) fn build_trap(&mut self) -> Result<()> {
+        Ok(())
+    }
+    pub(crate) fn build_return(&mut self) -> Result<()> {
+        if self.current().ty.results().len() == 0 {
+            self.builder.build_return(None);
+        } else {
+            let results_ty = self.current().ty.results();
+            ensure!(
+                results_ty.len() == self.frame().len(),
+                "frame is not balanced"
+            );
+            if results_ty.len() > 1 {
+                todo!("unimplemented: multi value")
+            }
+            let val = self.frame_pop().context("return")?.into_val();
+            self.builder.build_return(Some(&val));
+        }
+        Ok(())
+    }
+    pub(crate) fn basic_value_to_frame(
+        val: BasicValueEnum<'ctx>,
+        ty: ValType,
+    ) -> Result<FrameValue<'ctx>> {
+        let val = match val {
+            BasicValueEnum::IntValue(int) if ty == ValType::I32 => FrameValue::I32(int),
+            BasicValueEnum::IntValue(int) if ty == ValType::I64 => FrameValue::I64(int),
+            BasicValueEnum::FloatValue(float) if ty == ValType::F32 => FrameValue::F32(float),
+            BasicValueEnum::FloatValue(float) if ty == ValType::F64 => FrameValue::F64(float),
+            _ => todo!(),
+        };
+        Ok(val)
+    }
+
+    pub(crate) fn get_local_ty(&mut self, index: u32) -> Result<(PointerValue<'ctx>, ValType)> {
+        Ok(self
+            .current_mut()
+            .local
+            .get_mut(index as usize)
+            .context("get_local")?
+            .to_owned())
+    }
+    pub(crate) fn get_local(&mut self, index: u32, ty: ValType) -> Result<PointerValue<'ctx>> {
+        let (local, local_ty) = self.get_local_ty(index)?;
+        ensure!(ty == local_ty, "mismatch type");
+        Ok(local)
+    }
+
+    pub(crate) fn get_basic_block(&mut self, depth: u32) -> Option<BasicBlock<'ctx>> {
+        let ctx = self.current();
+        if (depth as usize) > ctx.block_stack.len() {
+            return None;
+        }
+        Some(ctx.blocks[ctx.block_stack[ctx.block_stack.len() - (depth as usize)].0])
+    }
+    pub(crate) fn get_block_ty(&mut self, depth: u32) -> Option<BlockInstType> {
+        let ctx = self.current();
+        if (depth as usize) >= ctx.block_stack.len() {
+            return None;
+        }
+        Some(ctx.block_stack[ctx.block_stack.len() - (depth as usize)].1)
+    }
+
+    pub(crate) fn get_memory_ptr(
+        &mut self,
+        memarg: &MemArg,
+        name: &str,
+    ) -> Result<PointerValue<'ctx>> {
+        let base = self.get_memory_base().context("get memory")?;
+        let mut offset = self
+            .frame_mut()
+            .pop()
+            .context("get memory offset")?
+            .get_i32()?;
+        if memarg.offset != 0 {
+            let rhs = self.llvm_ctx.i32_type().const_int(memarg.offset, true);
+            offset = self.builder.build_int_add(offset, rhs, "add_offset");
+        }
+        let val = unsafe {
+            self.builder
+                .build_gep(self.llvm_ctx.i8_type(), base, &[offset], name)
+        };
+        Ok(val)
+    }
+    pub(crate) fn build_i32_binop(&mut self, name: &'static str, op: IntPredicate) -> Result<()> {
+        let rhs = self.frame_pop().context(name)?.get_i32()?;
+        let lhs = self.frame_pop().context(name)?.get_i32()?;
+        let val = self.builder.build_int_compare(op, lhs, rhs, name);
+        let val = self
+            .builder
+            .build_int_z_extend(val, self.llvm_ctx.i32_type(), "i1toi32");
+        self.frame_mut().push(FrameValue::I32(val));
+        Ok(())
+    }
+}
+
+macro_rules! visit_proposal_threads_self {
+    ($op: ident) => {
+        fn $op(&mut self) -> Self::Output {
+            todo!(
+                "unimplemented phase 3 proposal: threads. op: {}",
+                stringify!($op)
+            )
+        }
+    };
+}
+macro_rules! visit_proposal_threads_memarg {
+    ($op: ident) => {
+        fn $op(&mut self, memarg: MemArg) -> Self::Output {
+            todo!(
+                "unimplemented phase 3 proposal: threads. op: {}",
+                stringify!($op)
+            )
+        }
+    };
+}
+macro_rules! visit_proposal_threads {
+    () => {
+        visit_proposal_threads_memarg!(visit_memory_atomic_notify);
+        visit_proposal_threads_memarg!(visit_memory_atomic_wait32);
+        visit_proposal_threads_memarg!(visit_memory_atomic_wait64);
+        visit_proposal_threads_self!(visit_atomic_fence);
+        visit_proposal_threads_memarg!(visit_i32_atomic_load);
+        visit_proposal_threads_memarg!(visit_i64_atomic_load);
+        visit_proposal_threads_memarg!(visit_i32_atomic_load8_u);
+        visit_proposal_threads_memarg!(visit_i32_atomic_load16_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_load8_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_load16_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_load32_u);
+        visit_proposal_threads_memarg!(visit_i32_atomic_store);
+        visit_proposal_threads_memarg!(visit_i64_atomic_store);
+        visit_proposal_threads_memarg!(visit_i32_atomic_store8);
+        visit_proposal_threads_memarg!(visit_i32_atomic_store16);
+        visit_proposal_threads_memarg!(visit_i64_atomic_store8);
+        visit_proposal_threads_memarg!(visit_i64_atomic_store16);
+        visit_proposal_threads_memarg!(visit_i64_atomic_store32);
+        visit_proposal_threads_memarg!(visit_i32_atomic_rmw_add);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw_add);
+        visit_proposal_threads_memarg!(visit_i32_atomic_rmw8_add_u);
+        visit_proposal_threads_memarg!(visit_i32_atomic_rmw16_add_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw8_add_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw16_add_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw32_add_u);
+        visit_proposal_threads_memarg!(visit_i32_atomic_rmw_sub);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw_sub);
+        visit_proposal_threads_memarg!(visit_i32_atomic_rmw8_sub_u);
+        visit_proposal_threads_memarg!(visit_i32_atomic_rmw16_sub_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw8_sub_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw16_sub_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw32_sub_u);
+        visit_proposal_threads_memarg!(visit_i32_atomic_rmw_and);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw_and);
+        visit_proposal_threads_memarg!(visit_i32_atomic_rmw8_and_u);
+        visit_proposal_threads_memarg!(visit_i32_atomic_rmw16_and_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw8_and_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw16_and_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw32_and_u);
+        visit_proposal_threads_memarg!(visit_i32_atomic_rmw_or);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw_or);
+        visit_proposal_threads_memarg!(visit_i32_atomic_rmw8_or_u);
+        visit_proposal_threads_memarg!(visit_i32_atomic_rmw16_or_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw8_or_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw16_or_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw32_or_u);
+        visit_proposal_threads_memarg!(visit_i32_atomic_rmw_xor);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw_xor);
+        visit_proposal_threads_memarg!(visit_i32_atomic_rmw8_xor_u);
+        visit_proposal_threads_memarg!(visit_i32_atomic_rmw16_xor_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw8_xor_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw16_xor_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw32_xor_u);
+        visit_proposal_threads_memarg!(visit_i32_atomic_rmw_xchg);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw_xchg);
+        visit_proposal_threads_memarg!(visit_i32_atomic_rmw8_xchg_u);
+        visit_proposal_threads_memarg!(visit_i32_atomic_rmw16_xchg_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw8_xchg_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw16_xchg_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw32_xchg_u);
+        visit_proposal_threads_memarg!(visit_i32_atomic_rmw_cmpxchg);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw_cmpxchg);
+        visit_proposal_threads_memarg!(visit_i32_atomic_rmw8_cmpxchg_u);
+        visit_proposal_threads_memarg!(visit_i32_atomic_rmw16_cmpxchg_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw8_cmpxchg_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw16_cmpxchg_u);
+        visit_proposal_threads_memarg!(visit_i64_atomic_rmw32_cmpxchg_u);
+    };
+}
+macro_rules! visit_simd_self {
+    ($op: ident) => {
+        fn $op(&mut self) -> Self::Output {
+            todo!(
+                "unimplemented wasm 2.0 features: simd. op: {}",
+                stringify!($op)
+            )
+        }
+    };
+}
+macro_rules! visit_simd_memarg {
+    ($op: ident) => {
+        fn $op(&mut self, memarg: MemArg) -> Self::Output {
+            todo!(
+                "unimplemented wasm 2.0 features: simd. op: {}",
+                stringify!($op)
+            )
+        }
+    };
+}
+macro_rules! visit_simd_memarg_lane {
+    ($op: ident) => {
+        fn $op(&mut self, memarg: MemArg, lane: u8) -> Self::Output {
+            todo!(
+                "unimplemented wasm 2.0 features: simd. op: {}",
+                stringify!($op)
+            )
+        }
+    };
+}
+macro_rules! visit_simd_lane {
+    ($op: ident) => {
+        fn $op(&mut self, lane: u8) -> Self::Output {
+            todo!(
+                "unimplemented wasm 2.0 features: simd. op: {}",
+                stringify!($op)
+            )
+        }
+    };
+}
+macro_rules! visit_simd {
+    () => {
+        visit_simd_memarg!(visit_v128_load);
+        visit_simd_memarg!(visit_v128_load8x8_s);
+        visit_simd_memarg!(visit_v128_load8x8_u);
+        visit_simd_memarg!(visit_v128_load16x4_s);
+        visit_simd_memarg!(visit_v128_load16x4_u);
+        visit_simd_memarg!(visit_v128_load32x2_s);
+        visit_simd_memarg!(visit_v128_load32x2_u);
+        visit_simd_memarg!(visit_v128_load8_splat);
+        visit_simd_memarg!(visit_v128_load16_splat);
+        visit_simd_memarg!(visit_v128_load32_splat);
+        visit_simd_memarg!(visit_v128_load64_splat);
+        visit_simd_memarg!(visit_v128_load32_zero);
+        visit_simd_memarg!(visit_v128_load64_zero);
+        visit_simd_memarg!(visit_v128_store);
+        visit_simd_memarg_lane!(visit_v128_load8_lane);
+        visit_simd_memarg_lane!(visit_v128_load16_lane);
+        visit_simd_memarg_lane!(visit_v128_load32_lane);
+        visit_simd_memarg_lane!(visit_v128_load64_lane);
+        visit_simd_memarg_lane!(visit_v128_store8_lane);
+        visit_simd_memarg_lane!(visit_v128_store16_lane);
+        visit_simd_memarg_lane!(visit_v128_store32_lane);
+        visit_simd_memarg_lane!(visit_v128_store64_lane);
+        fn visit_v128_const(&mut self, value: V128) -> Self::Output {
+            todo!("unimplemented wasm 2.0 features: simd. op: v128.const")
+        }
+
+        fn visit_i8x16_shuffle(&mut self, lanes: [u8; 16]) -> Self::Output {
+            todo!("unimplemented wasm 2.0 proposal: simd. op: i8x16.shuffle")
+        }
+        visit_simd_lane!(visit_i8x16_extract_lane_s);
+        visit_simd_lane!(visit_i8x16_extract_lane_u);
+        visit_simd_lane!(visit_i8x16_replace_lane);
+        visit_simd_lane!(visit_i16x8_extract_lane_s);
+        visit_simd_lane!(visit_i16x8_extract_lane_u);
+        visit_simd_lane!(visit_i16x8_replace_lane);
+        visit_simd_lane!(visit_i32x4_extract_lane);
+        visit_simd_lane!(visit_i32x4_replace_lane);
+        visit_simd_lane!(visit_i64x2_extract_lane);
+        visit_simd_lane!(visit_i64x2_replace_lane);
+        visit_simd_lane!(visit_f32x4_extract_lane);
+        visit_simd_lane!(visit_f32x4_replace_lane);
+        visit_simd_lane!(visit_f64x2_extract_lane);
+        visit_simd_lane!(visit_f64x2_replace_lane);
+        visit_simd_self!(visit_i8x16_swizzle);
+        visit_simd_self!(visit_i8x16_splat);
+        visit_simd_self!(visit_i16x8_splat);
+        visit_simd_self!(visit_i32x4_splat);
+        visit_simd_self!(visit_i64x2_splat);
+        visit_simd_self!(visit_f32x4_splat);
+        visit_simd_self!(visit_f64x2_splat);
+        visit_simd_self!(visit_i8x16_eq);
+        visit_simd_self!(visit_i8x16_ne);
+        visit_simd_self!(visit_i8x16_lt_s);
+        visit_simd_self!(visit_i8x16_lt_u);
+        visit_simd_self!(visit_i8x16_gt_s);
+        visit_simd_self!(visit_i8x16_gt_u);
+        visit_simd_self!(visit_i8x16_le_s);
+        visit_simd_self!(visit_i8x16_le_u);
+        visit_simd_self!(visit_i8x16_ge_s);
+        visit_simd_self!(visit_i8x16_ge_u);
+        visit_simd_self!(visit_i16x8_eq);
+        visit_simd_self!(visit_i16x8_ne);
+        visit_simd_self!(visit_i16x8_lt_s);
+        visit_simd_self!(visit_i16x8_lt_u);
+        visit_simd_self!(visit_i16x8_gt_s);
+        visit_simd_self!(visit_i16x8_gt_u);
+        visit_simd_self!(visit_i16x8_le_s);
+        visit_simd_self!(visit_i16x8_le_u);
+        visit_simd_self!(visit_i16x8_ge_s);
+        visit_simd_self!(visit_i16x8_ge_u);
+        visit_simd_self!(visit_i32x4_eq);
+        visit_simd_self!(visit_i32x4_ne);
+        visit_simd_self!(visit_i32x4_lt_s);
+        visit_simd_self!(visit_i32x4_lt_u);
+        visit_simd_self!(visit_i32x4_gt_s);
+        visit_simd_self!(visit_i32x4_gt_u);
+        visit_simd_self!(visit_i32x4_le_s);
+        visit_simd_self!(visit_i32x4_le_u);
+        visit_simd_self!(visit_i32x4_ge_s);
+        visit_simd_self!(visit_i32x4_ge_u);
+        visit_simd_self!(visit_i64x2_eq);
+        visit_simd_self!(visit_i64x2_ne);
+        visit_simd_self!(visit_i64x2_lt_s);
+        visit_simd_self!(visit_i64x2_gt_s);
+        visit_simd_self!(visit_i64x2_le_s);
+        visit_simd_self!(visit_i64x2_ge_s);
+        visit_simd_self!(visit_f32x4_eq);
+        visit_simd_self!(visit_f32x4_ne);
+        visit_simd_self!(visit_f32x4_lt);
+        visit_simd_self!(visit_f32x4_gt);
+        visit_simd_self!(visit_f32x4_le);
+        visit_simd_self!(visit_f32x4_ge);
+        visit_simd_self!(visit_f64x2_eq);
+        visit_simd_self!(visit_f64x2_ne);
+        visit_simd_self!(visit_f64x2_lt);
+        visit_simd_self!(visit_f64x2_gt);
+        visit_simd_self!(visit_f64x2_le);
+        visit_simd_self!(visit_f64x2_ge);
+        visit_simd_self!(visit_v128_not);
+        visit_simd_self!(visit_v128_and);
+        visit_simd_self!(visit_v128_andnot);
+        visit_simd_self!(visit_v128_or);
+        visit_simd_self!(visit_v128_xor);
+        visit_simd_self!(visit_v128_bitselect);
+        visit_simd_self!(visit_v128_any_true);
+        visit_simd_self!(visit_i8x16_abs);
+        visit_simd_self!(visit_i8x16_neg);
+        visit_simd_self!(visit_i8x16_popcnt);
+        visit_simd_self!(visit_i8x16_all_true);
+        visit_simd_self!(visit_i8x16_bitmask);
+        visit_simd_self!(visit_i8x16_narrow_i16x8_s);
+        visit_simd_self!(visit_i8x16_narrow_i16x8_u);
+        visit_simd_self!(visit_i8x16_shl);
+        visit_simd_self!(visit_i8x16_shr_s);
+        visit_simd_self!(visit_i8x16_shr_u);
+        visit_simd_self!(visit_i8x16_add);
+        visit_simd_self!(visit_i8x16_add_sat_s);
+        visit_simd_self!(visit_i8x16_add_sat_u);
+        visit_simd_self!(visit_i8x16_sub);
+        visit_simd_self!(visit_i8x16_sub_sat_s);
+        visit_simd_self!(visit_i8x16_sub_sat_u);
+        visit_simd_self!(visit_i8x16_min_s);
+        visit_simd_self!(visit_i8x16_min_u);
+        visit_simd_self!(visit_i8x16_max_s);
+        visit_simd_self!(visit_i8x16_max_u);
+        visit_simd_self!(visit_i8x16_avgr_u);
+        visit_simd_self!(visit_i16x8_extadd_pairwise_i8x16_s);
+        visit_simd_self!(visit_i16x8_extadd_pairwise_i8x16_u);
+        visit_simd_self!(visit_i16x8_abs);
+        visit_simd_self!(visit_i16x8_neg);
+        visit_simd_self!(visit_i16x8_q15mulr_sat_s);
+        visit_simd_self!(visit_i16x8_all_true);
+        visit_simd_self!(visit_i16x8_bitmask);
+        visit_simd_self!(visit_i16x8_narrow_i32x4_s);
+        visit_simd_self!(visit_i16x8_narrow_i32x4_u);
+        visit_simd_self!(visit_i16x8_extend_low_i8x16_s);
+        visit_simd_self!(visit_i16x8_extend_high_i8x16_s);
+        visit_simd_self!(visit_i16x8_extend_low_i8x16_u);
+        visit_simd_self!(visit_i16x8_extend_high_i8x16_u);
+        visit_simd_self!(visit_i16x8_shl);
+        visit_simd_self!(visit_i16x8_shr_s);
+        visit_simd_self!(visit_i16x8_shr_u);
+        visit_simd_self!(visit_i16x8_add);
+        visit_simd_self!(visit_i16x8_add_sat_s);
+        visit_simd_self!(visit_i16x8_add_sat_u);
+        visit_simd_self!(visit_i16x8_sub);
+        visit_simd_self!(visit_i16x8_sub_sat_s);
+        visit_simd_self!(visit_i16x8_sub_sat_u);
+        visit_simd_self!(visit_i16x8_mul);
+        visit_simd_self!(visit_i16x8_min_s);
+        visit_simd_self!(visit_i16x8_min_u);
+        visit_simd_self!(visit_i16x8_max_s);
+        visit_simd_self!(visit_i16x8_max_u);
+        visit_simd_self!(visit_i16x8_avgr_u);
+        visit_simd_self!(visit_i16x8_extmul_low_i8x16_s);
+        visit_simd_self!(visit_i16x8_extmul_high_i8x16_s);
+        visit_simd_self!(visit_i16x8_extmul_low_i8x16_u);
+        visit_simd_self!(visit_i16x8_extmul_high_i8x16_u);
+        visit_simd_self!(visit_i32x4_extadd_pairwise_i16x8_s);
+        visit_simd_self!(visit_i32x4_extadd_pairwise_i16x8_u);
+        visit_simd_self!(visit_i32x4_abs);
+        visit_simd_self!(visit_i32x4_neg);
+        visit_simd_self!(visit_i32x4_all_true);
+        visit_simd_self!(visit_i32x4_bitmask);
+        visit_simd_self!(visit_i32x4_extend_low_i16x8_s);
+        visit_simd_self!(visit_i32x4_extend_high_i16x8_s);
+        visit_simd_self!(visit_i32x4_extend_low_i16x8_u);
+        visit_simd_self!(visit_i32x4_extend_high_i16x8_u);
+        visit_simd_self!(visit_i32x4_shl);
+        visit_simd_self!(visit_i32x4_shr_s);
+        visit_simd_self!(visit_i32x4_shr_u);
+        visit_simd_self!(visit_i32x4_add);
+        visit_simd_self!(visit_i32x4_sub);
+        visit_simd_self!(visit_i32x4_mul);
+        visit_simd_self!(visit_i32x4_min_s);
+        visit_simd_self!(visit_i32x4_min_u);
+        visit_simd_self!(visit_i32x4_max_s);
+        visit_simd_self!(visit_i32x4_max_u);
+        visit_simd_self!(visit_i32x4_dot_i16x8_s);
+        visit_simd_self!(visit_i32x4_extmul_low_i16x8_s);
+        visit_simd_self!(visit_i32x4_extmul_high_i16x8_s);
+        visit_simd_self!(visit_i32x4_extmul_low_i16x8_u);
+        visit_simd_self!(visit_i32x4_extmul_high_i16x8_u);
+        visit_simd_self!(visit_i64x2_abs);
+        visit_simd_self!(visit_i64x2_neg);
+        visit_simd_self!(visit_i64x2_all_true);
+        visit_simd_self!(visit_i64x2_bitmask);
+        visit_simd_self!(visit_i64x2_extend_low_i32x4_s);
+        visit_simd_self!(visit_i64x2_extend_high_i32x4_s);
+        visit_simd_self!(visit_i64x2_extend_low_i32x4_u);
+        visit_simd_self!(visit_i64x2_extend_high_i32x4_u);
+        visit_simd_self!(visit_i64x2_shl);
+        visit_simd_self!(visit_i64x2_shr_s);
+        visit_simd_self!(visit_i64x2_shr_u);
+        visit_simd_self!(visit_i64x2_add);
+        visit_simd_self!(visit_i64x2_sub);
+        visit_simd_self!(visit_i64x2_mul);
+        visit_simd_self!(visit_i64x2_extmul_low_i32x4_s);
+        visit_simd_self!(visit_i64x2_extmul_high_i32x4_s);
+        visit_simd_self!(visit_i64x2_extmul_low_i32x4_u);
+        visit_simd_self!(visit_i64x2_extmul_high_i32x4_u);
+        visit_simd_self!(visit_f32x4_ceil);
+        visit_simd_self!(visit_f32x4_floor);
+        visit_simd_self!(visit_f32x4_trunc);
+        visit_simd_self!(visit_f32x4_nearest);
+        visit_simd_self!(visit_f32x4_abs);
+        visit_simd_self!(visit_f32x4_neg);
+        visit_simd_self!(visit_f32x4_sqrt);
+        visit_simd_self!(visit_f32x4_add);
+        visit_simd_self!(visit_f32x4_sub);
+        visit_simd_self!(visit_f32x4_mul);
+        visit_simd_self!(visit_f32x4_div);
+        visit_simd_self!(visit_f32x4_min);
+        visit_simd_self!(visit_f32x4_max);
+        visit_simd_self!(visit_f32x4_pmin);
+        visit_simd_self!(visit_f32x4_pmax);
+        visit_simd_self!(visit_f64x2_ceil);
+        visit_simd_self!(visit_f64x2_floor);
+        visit_simd_self!(visit_f64x2_trunc);
+        visit_simd_self!(visit_f64x2_nearest);
+        visit_simd_self!(visit_f64x2_abs);
+        visit_simd_self!(visit_f64x2_neg);
+        visit_simd_self!(visit_f64x2_sqrt);
+        visit_simd_self!(visit_f64x2_add);
+        visit_simd_self!(visit_f64x2_sub);
+        visit_simd_self!(visit_f64x2_mul);
+        visit_simd_self!(visit_f64x2_div);
+        visit_simd_self!(visit_f64x2_min);
+        visit_simd_self!(visit_f64x2_max);
+        visit_simd_self!(visit_f64x2_pmin);
+        visit_simd_self!(visit_f64x2_pmax);
+        visit_simd_self!(visit_i32x4_trunc_sat_f32x4_s);
+        visit_simd_self!(visit_i32x4_trunc_sat_f32x4_u);
+        visit_simd_self!(visit_f32x4_convert_i32x4_s);
+        visit_simd_self!(visit_f32x4_convert_i32x4_u);
+        visit_simd_self!(visit_i32x4_trunc_sat_f64x2_s_zero);
+        visit_simd_self!(visit_i32x4_trunc_sat_f64x2_u_zero);
+        visit_simd_self!(visit_f64x2_convert_low_i32x4_s);
+        visit_simd_self!(visit_f64x2_convert_low_i32x4_u);
+        visit_simd_self!(visit_f32x4_demote_f64x2_zero);
+        visit_simd_self!(visit_f64x2_promote_low_f32x4);
+        visit_simd_self!(visit_i8x16_relaxed_swizzle);
+        visit_simd_self!(visit_i32x4_relaxed_trunc_f32x4_s);
+        visit_simd_self!(visit_i32x4_relaxed_trunc_f32x4_u);
+        visit_simd_self!(visit_i32x4_relaxed_trunc_f64x2_s_zero);
+        visit_simd_self!(visit_i32x4_relaxed_trunc_f64x2_u_zero);
+        visit_simd_self!(visit_f32x4_relaxed_madd);
+        visit_simd_self!(visit_f32x4_relaxed_nmadd);
+        visit_simd_self!(visit_f64x2_relaxed_madd);
+        visit_simd_self!(visit_f64x2_relaxed_nmadd);
+        visit_simd_self!(visit_i8x16_relaxed_laneselect);
+        visit_simd_self!(visit_i16x8_relaxed_laneselect);
+        visit_simd_self!(visit_i32x4_relaxed_laneselect);
+        visit_simd_self!(visit_i64x2_relaxed_laneselect);
+        visit_simd_self!(visit_f32x4_relaxed_min);
+        visit_simd_self!(visit_f32x4_relaxed_max);
+        visit_simd_self!(visit_f64x2_relaxed_min);
+        visit_simd_self!(visit_f64x2_relaxed_max);
+        visit_simd_self!(visit_i16x8_relaxed_q15mulr_s);
+        visit_simd_self!(visit_i16x8_relaxed_dot_i8x16_i7x16_s);
+        visit_simd_self!(visit_i32x4_relaxed_dot_i8x16_i7x16_add_s);
+    };
+}
+
+impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
+    type Output = Result<()>;
+
+    // 2.4.8. Control Instructions
+
+    fn visit_unreachable(&mut self) -> Self::Output {
+        // FIXME: throw
+        self.builder.build_unreachable();
+        Ok(())
+    }
+
+    fn visit_nop(&mut self) -> Self::Output {
+        Ok(())
+    }
+
+    fn visit_block(&mut self, blockty: BlockType) -> Self::Output {
+        let basic_block = self.llvm_ctx.insert_basic_block_after(
+            self.get_basic_block(1).context("block")?,
+            &format!(
+                "block{}_label{}",
+                self.current().blocks.len(),
+                self.current().block_stack.len()
+            ),
+        );
+        let next_block = self.llvm_ctx.insert_basic_block_after(
+            basic_block,
+            &format!(
+                "block{}_next_label{}",
+                self.current().blocks.len(),
+                self.current().block_stack.len() - 1
+            ),
+        );
+        let current = self.current().blocks.len();
+        self.current_mut().block_stack.last_mut().unwrap().0 = current + 1;
+        self.current_mut()
+            .block_stack
+            .push((current, BlockInstType::Block));
+        self.current_mut().blocks.push(basic_block);
+        self.current_mut().blocks.push(next_block);
+        self.builder.position_at_end(basic_block);
+        Ok(())
+    }
+
+    fn visit_loop(&mut self, blockty: BlockType) -> Self::Output {
+        let loop_block = self.llvm_ctx.insert_basic_block_after(
+            self.get_basic_block(1).context("loop")?,
+            &format!(
+                "loop{}_label{}",
+                self.current().blocks.len(),
+                self.current().block_stack.len()
+            ),
+        );
+        let next_block = self.llvm_ctx.insert_basic_block_after(
+            loop_block,
+            &format!(
+                "loop{}_next_label{}",
+                self.current().blocks.len(),
+                self.current().block_stack.len() - 1
+            ),
+        );
+        let current = self.current().blocks.len();
+        self.current_mut().block_stack.last_mut().unwrap().0 = current + 1;
+        self.current_mut()
+            .block_stack
+            .push((current, BlockInstType::Loop));
+        self.current_mut().blocks.push(loop_block);
+        self.current_mut().blocks.push(next_block);
+        self.builder.position_at_end(loop_block);
+        Ok(())
+    }
+
+    fn visit_if(&mut self, blockty: BlockType) -> Self::Output {
+        // TODO: check blockty
+        let then_block = self.llvm_ctx.insert_basic_block_after(
+            self.get_basic_block(1).context("if")?,
+            &format!(
+                "if{}_label{}",
+                self.current().blocks.len(),
+                self.current().block_stack.len()
+            ),
+        );
+        let else_block = self.llvm_ctx.insert_basic_block_after(
+            then_block,
+            &format!(
+                "if{}_label{}",
+                self.current().blocks.len(),
+                self.current().block_stack.len()
+            ),
+        );
+        let then = self.current().blocks.len();
+        self.current_mut().blocks.push(then_block);
+        let el = self.current().blocks.len();
+        self.current_mut().blocks.push(else_block);
+        self.current_mut().block_stack.last_mut().unwrap().0 = el;
+        self.current_mut()
+            .block_stack
+            .push((then, BlockInstType::If));
+        let val = self.frame_pop().context("if")?.get_i32()?;
+        let cond =
+            self.builder
+                .build_int_truncate(val, self.llvm_ctx.custom_width_int_type(1), "i32toi1");
+        self.builder
+            .build_conditional_branch(cond, then_block, else_block);
+        self.builder.position_at_end(then_block);
+        Ok(())
+    }
+
+    fn visit_else(&mut self) -> Self::Output {
+        println!("TODO: else");
+        Ok(())
+    }
+
+    fn visit_try(&mut self, blockty: BlockType) -> Self::Output {
+        todo!("unimplemented phase 3 proposal: exception-handling")
+    }
+
+    fn visit_catch(&mut self, tag_index: u32) -> Self::Output {
+        todo!("unimplemented phase 3 proposal: exception-handling")
+    }
+
+    fn visit_throw(&mut self, tag_index: u32) -> Self::Output {
+        todo!("unimplemented phase 3 proposal: exception-handling")
+    }
+
+    fn visit_rethrow(&mut self, relative_depth: u32) -> Self::Output {
+        todo!("unimplemented phase 3 proposal: exception-handling")
+    }
+
+    fn visit_end(&mut self) -> Self::Output {
+        if self.current().block_stack.len() == 1 {
+            // end of function
+            self.build_return()
+        } else {
+            self.current_mut().block_stack.pop();
+            let next = self.get_basic_block(1).context("end")?;
+            self.builder.position_at_end(next);
+            Ok(())
+        }
+    }
+
+    fn visit_br(&mut self, relative_depth: u32) -> Self::Output {
+        println!("TODO: br {:?}", relative_depth);
+        Ok(())
+    }
+
+    fn visit_br_if(&mut self, relative_depth: u32) -> Self::Output {
+        println!("TODO: br_if {:?}", relative_depth);
+        /*
+        let val = self.frame_pop().context("br_if")?.get_i32()?;
+        let (then, el) = match self.last_block_ty() {
+            BlockInstType::Block => {
+
+            }
+            BlockInstType::Loop => {
+
+            }
+            _ => unreachable!("br_if to wrong level")
+        };
+        let cond = self.builder.build_int_truncate(
+            val,
+            self.llvm_ctx.custom_width_int_type(1),
+            "i32toi1",
+        );
+        self.builder
+            .build_conditional_branch(cond, self.current().blocks[self.current_block], else_block);*/
+        Ok(())
+    }
+
+    fn visit_br_table(&mut self, targets: BrTable<'ctx>) -> Self::Output {
+        println!("TODO: br_table {:?}", targets);
+        Ok(())
+    }
+
+    fn visit_return(&mut self) -> Self::Output {
+        println!("TODO: return");
+        Ok(())
+    }
+
+    fn visit_call(&mut self, function_index: u32) -> Self::Output {
+        if (function_index as usize) < self.import_funcs.len() {
+            let func = self.import_funcs[function_index as usize].clone();
+            let mut args = vec![];
+            for param in func.ty.params() {
+                let val = self.frame_pop().context("call")?;
+                let val = match val {
+                    FrameValue::I32(int) => BasicMetadataValueEnum::IntValue(int),
+                    FrameValue::I64(int) => BasicMetadataValueEnum::IntValue(int),
+                    FrameValue::F32(float) => BasicMetadataValueEnum::FloatValue(float),
+                    FrameValue::F64(float) => BasicMetadataValueEnum::FloatValue(float),
+                };
+                args.push(val)
+            }
+            args.reverse();
+            let val = self.builder.build_call(func.ptr, &args, "call");
+        } else {
+            println!("TODO: call")
+        }
+        Ok(())
+    }
+
+    fn visit_call_indirect(
+        &mut self,
+        type_index: u32,
+        table_index: u32,
+        table_byte: u8,
+    ) -> Self::Output {
+        println!("TODO: call_indirect");
+        Ok(())
+    }
+
+    fn visit_return_call(&mut self, function_index: u32) -> Self::Output {
+        todo!("unimplemented phase 4 proposal: tail-call")
+    }
+
+    fn visit_return_call_indirect(&mut self, type_index: u32, table_index: u32) -> Self::Output {
+        todo!("unimplemented phase 4 proposal: tail-call")
+    }
+
+    fn visit_delegate(&mut self, relative_depth: u32) -> Self::Output {
+        todo!("unimplemented phase 3 proposal: exception-handling")
+    }
+
+    fn visit_catch_all(&mut self) -> Self::Output {
+        todo!("unimplemented phase 3 proposal: exception-handling")
+    }
+
+    // 2.4.4. Parametric Instructions
+
+    fn visit_drop(&mut self) -> Self::Output {
+        self.frame_pop().context("drop").map(|_| ())
+    }
+
+    fn visit_select(&mut self) -> Self::Output {
+        let val0 = self.frame_pop().context("select")?;
+        let val1 = self.frame_pop().context("select")?;
+        ensure!(val1.ty() == val0.ty(), "mismatch type on select");
+        let cond = self.frame_pop().context("select")?.get_i32()?;
+        let cond = self.builder.build_int_truncate(
+            cond,
+            self.llvm_ctx.custom_width_int_type(1),
+            "i32toi1",
+        );
+        let val = self
+            .builder
+            .build_select(cond, val1.into_val(), val0.into_val(), "select");
+        self.frame_push(Self::basic_value_to_frame(val, val1.ty())?);
+        Ok(())
+    }
+
+    // wasm 2.0: reference-types
+    fn visit_typed_select(&mut self, ty: ValType) -> Self::Output {
+        todo!()
+    }
+
+    // 2.4.5. Variable Instructions
+
+    fn visit_local_get(&mut self, local_index: u32) -> Self::Output {
+        let (ptr, ty) = self.get_local_ty(local_index)?;
+        let val = self.builder.build_load(
+            self.map_wasm_type(ty),
+            ptr,
+            &format!("local_{}", local_index),
+        );
+        self.frame_push(Self::basic_value_to_frame(val, ty)?);
+        Ok(())
+    }
+
+    fn visit_local_set(&mut self, local_index: u32) -> Self::Output {
+        let val = self.frame_pop().context("local.set")?;
+        let local = self.get_local(local_index, val.ty())?;
+        self.builder.build_store(local, val.into_val());
+        Ok(())
+    }
+
+    fn visit_local_tee(&mut self, local_index: u32) -> Self::Output {
+        let val = self.frame().last().context("local.tee")?.to_owned();
+        let local = self.get_local(local_index, val.ty())?;
+        self.builder.build_store(local, val.into_val());
+        Ok(())
+    }
+
+    fn visit_global_get(&mut self, index: u32) -> Self::Output {
+        let (global, ty) = self.get_global(index).context("global.get")?;
+        let val = self
+            .builder
+            .build_load(self.map_wasm_type(ty), global, "global.get");
+        self.frame_push(Self::basic_value_to_frame(val, ty)?);
+        Ok(())
+    }
+
+    fn visit_global_set(&mut self, index: u32) -> Self::Output {
+        let val = self.frame_pop().context("global.set")?;
+        let (global, global_ty) = self.get_global(index).context("global.set")?;
+        ensure!(val.ty() == global_ty, "mismatch type");
+        self.builder.build_store(global, val.into_val());
+        Ok(())
+    }
+
+    //    2.4.7. Memory Instructions
+
+    fn visit_i32_load(&mut self, memarg: MemArg) -> Self::Output {
+        let ptr = self.get_memory_ptr(&memarg, "i32.load.ptr")?;
+        let val = self
+            .builder
+            .build_load(self.llvm_ctx.i32_type(), ptr, "i32.load");
+        let val = Self::basic_value_to_frame(val, ValType::I32)?;
+        self.frame_push(val);
+        Ok(())
+    }
+
+    fn visit_i64_load(&mut self, memarg: MemArg) -> Self::Output {
+        let ptr = self.get_memory_ptr(&memarg, "i64.load.ptr")?;
+        let val = self
+            .builder
+            .build_load(self.llvm_ctx.i64_type(), ptr, "i64.load");
+        let val = Self::basic_value_to_frame(val, ValType::I64)?;
+        self.frame_push(val);
+        Ok(())
+    }
+
+    fn visit_f32_load(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_load(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_load8_s(&mut self, memarg: MemArg) -> Self::Output {
+        let ptr = self.get_memory_ptr(&memarg, "i32.load.ptr")?;
+        let val = self
+            .builder
+            .build_load(self.llvm_ctx.i8_type(), ptr, "load8");
+        let val = self.builder.build_int_s_extend(
+            val.into_int_value(),
+            self.llvm_ctx.i32_type(),
+            "i32.load8_s",
+        );
+        self.frame_push(FrameValue::I32(val));
+        Ok(())
+    }
+
+    fn visit_i32_load8_u(&mut self, memarg: MemArg) -> Self::Output {
+        let ptr = self.get_memory_ptr(&memarg, "i32.load.ptr")?;
+        let val = self
+            .builder
+            .build_load(self.llvm_ctx.i8_type(), ptr, "load8");
+        let val = self.builder.build_int_z_extend(
+            val.into_int_value(),
+            self.llvm_ctx.i32_type(),
+            "i32.load8_u",
+        );
+        self.frame_push(FrameValue::I32(val));
+        Ok(())
+    }
+
+    fn visit_i32_load16_s(&mut self, memarg: MemArg) -> Self::Output {
+        let ptr = self.get_memory_ptr(&memarg, "i32.load.ptr")?;
+        let val = self
+            .builder
+            .build_load(self.llvm_ctx.i16_type(), ptr, "load16");
+        let val = self.builder.build_int_s_extend(
+            val.into_int_value(),
+            self.llvm_ctx.i32_type(),
+            "i32.load16_s",
+        );
+        self.frame_push(FrameValue::I32(val));
+        Ok(())
+    }
+
+    fn visit_i32_load16_u(&mut self, memarg: MemArg) -> Self::Output {
+        let ptr = self.get_memory_ptr(&memarg, "i32.load.ptr")?;
+        let val = self
+            .builder
+            .build_load(self.llvm_ctx.i16_type(), ptr, "load16");
+        let val = self.builder.build_int_z_extend(
+            val.into_int_value(),
+            self.llvm_ctx.i32_type(),
+            "i32.load16_u",
+        );
+        self.frame_push(FrameValue::I32(val));
+        Ok(())
+    }
+
+    fn visit_i64_load8_s(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_load8_u(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_load16_s(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_load16_u(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_load32_s(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_load32_u(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_store(&mut self, memarg: MemArg) -> Self::Output {
+        let val = self.frame_pop().context("i32.store")?.get_i32()?;
+        let ptr = self.get_memory_ptr(&memarg, "i32.store.ptr")?;
+        self.builder.build_store(ptr, val);
+        Ok(())
+    }
+
+    fn visit_i64_store(&mut self, memarg: MemArg) -> Self::Output {
+        let val = self.frame_pop().context("i64.store")?.get_i64()?;
+        let ptr = self.get_memory_ptr(&memarg, "i64.store.ptr")?;
+        self.builder.build_store(ptr, val);
+        Ok(())
+    }
+
+    fn visit_f32_store(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_store(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_store8(&mut self, memarg: MemArg) -> Self::Output {
+        let val = self.frame_pop().context("i32.store8")?.get_i32()?;
+        let val = self
+            .builder
+            .build_int_cast(val, self.llvm_ctx.i8_type(), "i32.store8");
+        let ptr = self.get_memory_ptr(&memarg, "i32.store8.ptr")?;
+        self.builder.build_store(ptr, val);
+        Ok(())
+    }
+
+    fn visit_i32_store16(&mut self, memarg: MemArg) -> Self::Output {
+        let val = self.frame_pop().context("i32.store16")?.get_i32()?;
+        let val = self
+            .builder
+            .build_int_cast(val, self.llvm_ctx.i16_type(), "i32.store16");
+        let ptr = self.get_memory_ptr(&memarg, "i32.store16.ptr")?;
+        self.builder.build_store(ptr, val);
+        Ok(())
+    }
+
+    fn visit_i64_store8(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_store16(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_store32(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_memory_size(&mut self, mem: u32, mem_byte: u8) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_memory_grow(&mut self, mem: u32, mem_byte: u8) -> Self::Output {
+        todo!()
+    }
+
+    // 2.4.1. Numeric Instructions
+
+    fn visit_i32_const(&mut self, value: i32) -> Self::Output {
+        let val = self.llvm_ctx.i32_type().const_int(value as u64, false);
+        self.frame_push(FrameValue::I32(val));
+        Ok(())
+    }
+
+    fn visit_i64_const(&mut self, value: i64) -> Self::Output {
+        let val = self.llvm_ctx.i64_type().const_int(value as u64, false);
+        self.frame_push(FrameValue::I64(val));
+        Ok(())
+    }
+
+    fn visit_f32_const(&mut self, value: Ieee32) -> Self::Output {
+        let val = self
+            .llvm_ctx
+            .f32_type()
+            .const_float(f32::from_bits(value.bits()) as f64);
+        self.frame_push(FrameValue::F32(val));
+        Ok(())
+    }
+
+    fn visit_f64_const(&mut self, value: Ieee64) -> Self::Output {
+        let val = self
+            .llvm_ctx
+            .f64_type()
+            .const_float(f64::from_bits(value.bits()));
+        self.frame_push(FrameValue::F64(val));
+        Ok(())
+    }
+
+    // 4.4.2. Reference Instructions
+
+    fn visit_ref_null(&mut self, hty: HeapType) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_ref_is_null(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_ref_func(&mut self, function_index: u32) -> Self::Output {
+        todo!()
+    }
+
+    // 2.4.1. Numeric Instructions
+
+    fn visit_i32_eqz(&mut self) -> Self::Output {
+        let val = self.frame_pop().context("i32.eqz")?.get_i32()?;
+        let zero = self.llvm_ctx.i32_type().const_zero();
+        let val = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, val, zero, "i32.eqz");
+        let val = self
+            .builder
+            .build_int_z_extend(val, self.llvm_ctx.i32_type(), "i1toi32");
+        self.frame_push(FrameValue::I32(val));
+        Ok(())
+    }
+
+    fn visit_i32_eq(&mut self) -> Self::Output {
+        self.build_i32_binop("i32.eq", IntPredicate::EQ)
+    }
+
+    fn visit_i32_ne(&mut self) -> Self::Output {
+        self.build_i32_binop("i32.ne", IntPredicate::NE)
+    }
+
+    fn visit_i32_lt_s(&mut self) -> Self::Output {
+        self.build_i32_binop("i32.lt_s", IntPredicate::SLT)
+    }
+
+    fn visit_i32_lt_u(&mut self) -> Self::Output {
+        self.build_i32_binop("i32.lt_u", IntPredicate::ULT)
+    }
+
+    fn visit_i32_gt_s(&mut self) -> Self::Output {
+        self.build_i32_binop("i32.gt_s", IntPredicate::SGT)
+    }
+
+    fn visit_i32_gt_u(&mut self) -> Self::Output {
+        self.build_i32_binop("i32.gt_u", IntPredicate::UGT)
+    }
+
+    fn visit_i32_le_s(&mut self) -> Self::Output {
+        self.build_i32_binop("i32.le_s", IntPredicate::SLE)
+    }
+
+    fn visit_i32_le_u(&mut self) -> Self::Output {
+        self.build_i32_binop("i32.le_u", IntPredicate::ULE)
+    }
+
+    fn visit_i32_ge_s(&mut self) -> Self::Output {
+        self.build_i32_binop("i32.ge_s", IntPredicate::SGE)
+    }
+
+    fn visit_i32_ge_u(&mut self) -> Self::Output {
+        self.build_i32_binop("i32.ge_u", IntPredicate::UGE)
+    }
+
+    fn visit_i64_eqz(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_eq(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_ne(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_lt_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_lt_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_gt_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_gt_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_le_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_le_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_ge_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_ge_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_eq(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_ne(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_lt(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_gt(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_le(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_ge(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_eq(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_ne(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_lt(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_gt(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_le(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_ge(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_clz(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_ctz(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_popcnt(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_add(&mut self) -> Self::Output {
+        let val2 = self.frame_pop().context("i32.add")?.get_i32()?;
+        let val1 = self.frame_pop().context("i32.add")?.get_i32()?;
+        let val = self.builder.build_int_add(val1, val2, "i32.add");
+        self.frame_push(FrameValue::I32(val));
+        Ok(())
+    }
+
+    fn visit_i32_sub(&mut self) -> Self::Output {
+        let val2 = self.frame_pop().context("i32.sub")?.get_i32()?;
+        let val1 = self.frame_pop().context("i32.sub")?.get_i32()?;
+        let val = self.builder.build_int_sub(val1, val2, "i32.sub");
+        self.frame_push(FrameValue::I32(val));
+        Ok(())
+    }
+
+    fn visit_i32_mul(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_div_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_div_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_rem_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_rem_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_and(&mut self) -> Self::Output {
+        let val2 = self.frame_pop().context("i32.and")?.get_i32()?;
+        let val1 = self.frame_pop().context("i32.and")?.get_i32()?;
+        let val = self.builder.build_and(val1, val2, "i32.and");
+        self.frame_push(FrameValue::I32(val));
+        Ok(())
+    }
+
+    fn visit_i32_or(&mut self) -> Self::Output {
+        let val2 = self.frame_pop().context("i32.and")?.get_i32()?;
+        let val1 = self.frame_pop().context("i32.and")?.get_i32()?;
+        let val = self.builder.build_or(val1, val2, "i32.or");
+        self.frame_push(FrameValue::I32(val));
+        Ok(())
+    }
+
+    fn visit_i32_xor(&mut self) -> Self::Output {
+        let val2 = self.frame_pop().context("i32.xor")?.get_i32()?;
+        let val1 = self.frame_pop().context("i32.xor")?.get_i32()?;
+        let val = self.builder.build_xor(val1, val2, "i32.xor");
+        self.frame_push(FrameValue::I32(val));
+        Ok(())
+    }
+
+    fn visit_i32_shl(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_shr_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_shr_u(&mut self) -> Self::Output {
+        let val2 = self.frame_pop().context("i32.xor")?.get_i32()?;
+        let val1 = self.frame_pop().context("i32.xor")?.get_i32()?;
+        let val = self.builder.build_xor(val1, val2, "i32.xor");
+        self.frame_push(FrameValue::I32(val));
+        Ok(())
+    }
+
+    fn visit_i32_rotl(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_rotr(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_clz(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_ctz(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_popcnt(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_add(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_sub(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_mul(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_div_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_div_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_rem_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_rem_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_and(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_or(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_xor(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_shl(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_shr_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_shr_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_rotl(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_rotr(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_abs(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_neg(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_ceil(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_floor(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_trunc(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_nearest(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_sqrt(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_add(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_sub(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_mul(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_div(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_min(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_max(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_copysign(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_abs(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_neg(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_ceil(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_floor(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_trunc(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_nearest(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_sqrt(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_add(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_sub(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_mul(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_div(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_min(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_max(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_copysign(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_wrap_i64(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_trunc_f32_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_trunc_f32_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_trunc_f64_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_trunc_f64_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_extend_i32_s(&mut self) -> Self::Output {
+        let val = self.frame_pop().context("i64.extend_i32_s")?.get_i32()?;
+        let val =
+            self.builder
+                .build_int_s_extend(val, self.llvm_ctx.i64_type(), "i64.extend_i32_s");
+        self.frame_push(FrameValue::I64(val));
+        Ok(())
+    }
+
+    fn visit_i64_extend_i32_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_trunc_f32_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_trunc_f32_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_trunc_f64_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_trunc_f64_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_convert_i32_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_convert_i32_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_convert_i64_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_convert_i64_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_demote_f64(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_convert_i32_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_convert_i32_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_convert_i64_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_convert_i64_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_promote_f32(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_reinterpret_f32(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_reinterpret_f64(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32_reinterpret_i32(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64_reinterpret_i64(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_extend8_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_extend16_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_extend8_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_extend16_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_extend32_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i31_new(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i31_get_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i31_get_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_trunc_sat_f32_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_trunc_sat_f32_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_trunc_sat_f64_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32_trunc_sat_f64_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_trunc_sat_f32_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_trunc_sat_f32_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_trunc_sat_f64_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64_trunc_sat_f64_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    // 2.4.7. Memory Instructions
+
+    fn visit_memory_init(&mut self, data_index: u32, mem: u32) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_data_drop(&mut self, data_index: u32) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_memory_copy(&mut self, dst_mem: u32, src_mem: u32) -> Self::Output {
+        let size = self.frame_pop().context("memory.copy.size")?.get_i32()?;
+        let src = self.frame_pop().context("memory.src")?.get_i32()?;
+        let dst = self.frame_pop().context("memory.copy.dst")?.get_i32()?;
+        let base = self.get_memory_base().context("get memory")?;
+        let src_ptr = unsafe {
+            self.builder
+                .build_gep(self.llvm_ctx.i8_type(), base, &[src], "memory.copy.src")
+        };
+        let dst_ptr = unsafe {
+            self.builder
+                .build_gep(self.llvm_ctx.i8_type(), base, &[dst], "memory.copy.dst")
+        };
+        self.builder
+            .build_memcpy(dst_ptr, 1, src_ptr, 1, size)
+            .unwrap();
+        Ok(())
+    }
+
+    fn visit_memory_fill(&mut self, mem: u32) -> Self::Output {
+        todo!()
+    }
+
+    // 2.4.6. Table Instructions
+
+    fn visit_table_init(&mut self, elem_index: u32, table: u32) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_elem_drop(&mut self, elem_index: u32) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_table_copy(&mut self, dst_table: u32, src_table: u32) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_table_fill(&mut self, table: u32) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_table_get(&mut self, table: u32) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_table_set(&mut self, table: u32) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_table_grow(&mut self, table: u32) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_table_size(&mut self, table: u32) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_memory_discard(&mut self, mem: u32) -> Self::Output {
+        todo!("unimplemented phase 1 proposal: memory-control")
+    }
+
+    visit_proposal_threads!();
+
+    visit_simd!();
+
+    fn visit_call_ref(&mut self, hty: u32) -> Self::Output {
+        todo!("unimplemented stage 3 proposal: function-references")
+    }
+
+    fn visit_return_call_ref(&mut self, hty: u32) -> Self::Output {
+        todo!("unimplemented stage 3 proposal: function-references")
+    }
+
+    fn visit_ref_as_non_null(&mut self) -> Self::Output {
+        todo!("unimplemented stage 3 proposal: function-references")
+    }
+
+    fn visit_br_on_null(&mut self, relative_depth: u32) -> Self::Output {
+        todo!("unimplemented stage 3 proposal: function-references")
+    }
+
+    fn visit_br_on_non_null(&mut self, relative_depth: u32) -> Self::Output {
+        todo!("unimplemented stage 3 proposal: function-references")
+    }
+}
