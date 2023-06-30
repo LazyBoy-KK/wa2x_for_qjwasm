@@ -4,8 +4,11 @@ use std::{cell::OnceCell, collections::HashMap};
 
 use color_eyre::eyre::{anyhow, bail, ensure, ContextCompat, Result};
 
+mod driver;
 mod function;
+mod utils;
 mod wasm;
+mod store;
 
 use function::{BlockFrameItem, BlockInstType, FrameValue, FunctionContext};
 use inkwell::{
@@ -22,13 +25,12 @@ use inkwell::{
     AddressSpace, FloatPredicate, IntPredicate,
 };
 
+pub use driver::{CodeGenContext, CompileOptions, EnvOs, Format};
 pub use wasm::{CoreWasmContext, ParserContext};
 use wasmparser::{
     BlockType, BrTable, FuncType, Global, HeapType, Ieee32, Ieee64, LocalsReader, MemArg,
     MemoryType, OperatorsReader, ValType, VisitOperator, V128,
 };
-
-const UNCONDITIONAL_BRANCH: &str = "br_unconditional_branch";
 
 #[derive(Debug, Clone)]
 pub struct ImportFunc<'ctx> {
@@ -46,7 +48,7 @@ pub struct Builtin<'ctx> {
 
 pub struct ModuleContext<'ctx> {
     pub(crate) llvm_ctx: &'ctx LLVMContext,
-    pub(crate) module: Module<'ctx>,
+    pub module: Module<'ctx>,
     pub(crate) builder: Builder<'ctx>,
     pub(crate) types: Vec<FuncType>,
     pub(crate) import_funcs: Vec<ImportFunc<'ctx>>,
@@ -117,7 +119,7 @@ impl<'ctx> ModuleContext<'ctx> {
             F32 => self.llvm_ctx.f32_type().into(),
             F64 => self.llvm_ctx.f64_type().into(),
             V128 => todo!("v128"),
-            Ref(_) => self.llvm_ctx.i32_type().into(),
+            Ref(_) => todo!("ref"),
         }
     }
     pub(crate) fn create_globals<'module>(&mut self, globals: &[Global<'module>]) -> Result<()> {
@@ -205,6 +207,7 @@ impl<'ctx> ModuleContext<'ctx> {
             inst: BlockInstType::Func,
             frame_ty: ty.clone(),
             block,
+            unreachable: false,
         };
         self.funcs.push(FunctionContext {
             locals: vec![],
@@ -277,7 +280,7 @@ impl<'ctx> ModuleContext<'ctx> {
             BasicValueEnum::IntValue(int) if ty == ValType::I64 => FrameValue::I64(int),
             BasicValueEnum::FloatValue(float) if ty == ValType::F32 => FrameValue::F32(float),
             BasicValueEnum::FloatValue(float) if ty == ValType::F64 => FrameValue::F64(float),
-            _ => todo!(),
+            _ => todo!("ref or v128"),
         };
         Ok(val)
     }
@@ -329,7 +332,12 @@ impl<'ctx> ModuleContext<'ctx> {
             BlockInstType::Loop { label, .. } => *label = this_block,
             _ => {}
         }
-        let then_name = format!("b{}{}_after_{}", current_depth - 1, self.get_block_frame(0)?.inst, inst);
+        let then_name = format!(
+            "b{}{}_after_{}",
+            current_depth - 1,
+            self.get_block_frame(0)?.inst,
+            inst
+        );
         let then_block = self.llvm_ctx.insert_basic_block_after(after, &then_name);
         self.get_block_frame_mut(0)?.block = then_block;
         let current_frame = self.frame().len();
@@ -340,6 +348,7 @@ impl<'ctx> ModuleContext<'ctx> {
                 inst,
                 frame_ty,
                 block: this_block,
+                unreachable: false,
             })),
         );
         self.current_mut().block_stack.push(current_frame);
@@ -364,6 +373,10 @@ impl<'ctx> ModuleContext<'ctx> {
         Ok(())
     }
     pub(crate) fn create_br_target(&self, relative_depth: u32) -> Result<BasicBlock> {
+        ensure!(
+            !self.get_block_frame(relative_depth)?.unreachable,
+            "br to unreachable block"
+        );
         let target_block = match &self.get_block_frame(relative_depth)?.inst {
             BlockInstType::Func => {
                 let current_block = self.get_basic_block(0)?;
@@ -389,7 +402,6 @@ impl<'ctx> ModuleContext<'ctx> {
                 self.br_add_phi_incoming(&params, ty.params(), incoming_block)?;
                 *label
             }
-            BlockInstType::Unreachable { .. } => bail!("br to unreachable block"),
         };
         Ok(target_block)
     }
@@ -400,10 +412,7 @@ impl<'ctx> ModuleContext<'ctx> {
             .insert_basic_block_after(current_block, "unreachable_block");
         self.builder.position_at_end(tmp_block);
         self.get_block_frame_mut(0)?.block = tmp_block;
-        let inst = std::mem::replace(&mut self.get_block_frame_mut(0)?.inst, BlockInstType::Func);
-        self.get_block_frame_mut(0)?.inst = BlockInstType::Unreachable {
-            last_inst: Box::new(inst),
-        };
+        self.get_block_frame_mut(0)?.unreachable = true;
         Ok(())
     }
     pub(crate) fn block_to_func_ty(&self, blockty: BlockType) -> FuncType {
@@ -418,6 +427,7 @@ impl<'ctx> ModuleContext<'ctx> {
         memarg: &MemArg,
         name: &str,
     ) -> Result<PointerValue<'ctx>> {
+        ensure!(memarg.memory == 0, "don't support multi-memory");
         let base = self.get_memory_base()?;
         let mut offset = self
             .frame_mut()
@@ -448,6 +458,16 @@ impl<'ctx> ModuleContext<'ctx> {
         let rhs = self.frame_pop().context(name)?.get_i64()?;
         let lhs = self.frame_pop().context(name)?.get_i64()?;
         let val = self.builder.build_int_compare(op, lhs, rhs, name);
+        let val = self
+            .builder
+            .build_int_z_extend(val, self.llvm_ctx.i32_type(), "i1toi32");
+        self.frame_mut().push(FrameValue::I32(val));
+        Ok(())
+    }
+    pub(crate) fn build_f32_binop(&mut self, name: &'static str, op: FloatPredicate) -> Result<()> {
+        let rhs = self.frame_pop().context(name)?.get_f32()?;
+        let lhs = self.frame_pop().context(name)?.get_f32()?;
+        let val = self.builder.build_float_compare(op, lhs, rhs, name);
         let val = self
             .builder
             .build_int_z_extend(val, self.llvm_ctx.i32_type(), "i1toi32");
@@ -1023,6 +1043,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_else(&mut self) -> Self::Output {
         let if_block = self.get_basic_block(0)?;
         let end_block = self.get_basic_block(1)?;
+        let is_unreachable = self.get_block_frame(0)?.unreachable;
         let inst = std::mem::replace(
             &mut self.get_block_frame_mut(0)?.inst,
             BlockInstType::Else { result: vec![] },
@@ -1039,12 +1060,15 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let ty = self.get_block_frame_mut(0)?.frame_ty.clone();
         if !ty.results().is_empty() {
             let frame_base = self.frame().len() - result.len();
-            for i in 0..result.len() {
-                let phi = result[i];
-                let val = self.frame()[frame_base + i].clone().into_val();
-                phi.add_incoming(&[(&val, if_block)]);
+            if !is_unreachable {
+                for i in 0..result.len() {
+                    let phi = result[i];
+                    let val = self.frame()[frame_base + i].clone().into_val();
+                    phi.add_incoming(&[(&val, if_block)]);
+                }
             }
-            self.frame_mut().truncate(frame_base);
+            let frame = *self.current().block_stack.last().unwrap();
+            self.frame_mut().truncate(frame + 1);
             match &mut self.get_block_frame_mut(0)?.inst {
                 BlockInstType::Else {
                     result: else_result,
@@ -1055,7 +1079,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         if !ty.params().is_empty() {
             self.frame_mut().extend_from_slice(&params);
         }
-        self.builder.build_unconditional_branch(end_block);
+        if is_unreachable {
+            if_block.remove_from_function().unwrap();
+            self.get_block_frame_mut(0)?.unreachable = false;
+        } else {
+            self.builder.build_unconditional_branch(end_block);
+        }
         self.builder.position_at_end(else_block);
         Ok(())
     }
@@ -1077,12 +1106,8 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_end(&mut self) -> Self::Output {
-        let (is_unreachable, inst) = match self.get_block_frame(0)?.inst.clone() {
-            BlockInstType::Unreachable {
-                last_inst: last_block,
-            } => (true, *last_block),
-            b @ _ => (false, b),
-        };
+        let inst = self.get_block_frame(0)?.inst.clone();
+        let is_unreachable = self.get_block_frame(0)?.unreachable;
         if is_unreachable {
             let block = self.get_basic_block(0)?;
             block
@@ -1096,22 +1121,20 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                 }
             }
             BlockInstType::Loop { params, label } => {
+                let target = self.get_basic_block(1)?;
                 if !is_unreachable {
-                    let target = self.get_basic_block(1)?;
                     self.builder.build_unconditional_branch(target);
-                    self.builder.position_at_end(target);
+                    let result_len = self.get_block_frame(0)?.frame_ty.results().len();
+                    let frame_base = self.frame().len() - result_len;
+                    let frame = self.current_mut().block_stack.pop().context("end")?;
+                    ensure!(frame == frame_base - 1, "frame is not balanced");
+                    self.frame_mut().remove(frame);
                 } else {
-                    ensure!(
-                        self.get_block_frame(0)?.frame_ty.results().is_empty(),
-                        "unreachable block return value on stack"
-                    );
-                    eprintln!("FIXME: {:?}", self.get_block_frame(0)?);
+                    self.get_block_frame_mut(1)?.unreachable = true;
+                    let frame = self.current_mut().block_stack.pop().context("end")?;
+                    self.frame_mut().truncate(frame);
                 }
-                let result_len = self.get_block_frame(0)?.frame_ty.results().len();
-                let frame_base = self.frame().len() - result_len;
-                let frame = self.current_mut().block_stack.pop().context("end")?;
-                ensure!(frame == frame_base - 1, "frame is not balanced");
-                self.frame_mut().remove(frame);
+                self.builder.position_at_end(target);
             }
             BlockInstType::Block { result } | BlockInstType::Else { result } => {
                 let target = self.get_basic_block(1)?;
@@ -1165,7 +1188,6 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                 );
                 self.frame_mut().truncate(frame);
             }
-            BlockInstType::Unreachable { .. } => unreachable!(),
         }
         Ok(())
     }
@@ -1248,7 +1270,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                 FrameValue::I64(int) => BasicMetadataValueEnum::IntValue(int),
                 FrameValue::F32(float) => BasicMetadataValueEnum::FloatValue(float),
                 FrameValue::F64(float) => BasicMetadataValueEnum::FloatValue(float),
-                _ => todo!(),
+                _ => todo!("v128 or ref"),
             };
             args.push(val)
         }
@@ -1297,7 +1319,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                 FrameValue::I64(int) => BasicMetadataValueEnum::IntValue(int),
                 FrameValue::F32(float) => BasicMetadataValueEnum::FloatValue(float),
                 FrameValue::F64(float) => BasicMetadataValueEnum::FloatValue(float),
-                _ => todo!(),
+                _ => todo!("unimplement: refer"),
             };
             args.push(val)
         }
@@ -1353,7 +1375,16 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // wasm 2.0: reference-types
     fn visit_typed_select(&mut self, ty: ValType) -> Self::Output {
-        todo!()
+        let cond = self.get_i32_to_i1()?;
+        let val0 = self.frame_pop().context("select")?;
+        let val1 = self.frame_pop().context("select")?;
+        ensure!(val1.ty() == val0.ty(), "mismatch type on select");
+        ensure!(val1.ty() == ty, "mismatch type on select");
+        let val1 = val1.into_val();
+        let val0 = val0.into_val();
+        let val = self.builder.build_select(cond, val1, val0, "typed_select");
+        self.frame_push(Self::basic_value_to_frame(val, ty)?);
+        Ok(())
     }
 
     // 2.4.5. Variable Instructions
@@ -1407,32 +1438,60 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self
             .builder
             .build_load(self.llvm_ctx.i32_type(), ptr, "i32.load");
+        self.get_block_frame(0)?
+            .block
+            .get_last_instruction()
+            .context("last inst")?
+            .set_alignment(2u32.pow(memarg.align as u32))
+            .unwrap();
         let val = Self::basic_value_to_frame(val, ValType::I32)?;
         self.frame_push(val);
         Ok(())
     }
 
     fn visit_i64_load(&mut self, memarg: MemArg) -> Self::Output {
-        // FIXME: i64.load align
         let ptr = self.get_memory_ptr(&memarg, "i64.load.ptr")?;
         let val = self
             .builder
             .build_load(self.llvm_ctx.i64_type(), ptr, "i64.load");
+        self.get_block_frame(0)?
+            .block
+            .get_last_instruction()
+            .context("last inst")?
+            .set_alignment(2u32.pow(memarg.align as u32))
+            .unwrap();
         let val = Self::basic_value_to_frame(val, ValType::I64)?;
         self.frame_push(val);
         Ok(())
     }
 
     fn visit_f32_load(&mut self, memarg: MemArg) -> Self::Output {
-        todo!()
+        let ptr = self.get_memory_ptr(&memarg, "f32.load.ptr")?;
+        let val = self
+            .builder
+            .build_load(self.llvm_ctx.f32_type(), ptr, "f32.load");
+        self.get_block_frame(0)?
+            .block
+            .get_last_instruction()
+            .context("last inst")?
+            .set_alignment(2u32.pow(memarg.align as u32))
+            .unwrap();
+        let val = Self::basic_value_to_frame(val, ValType::F32)?;
+        self.frame_push(val);
+        Ok(())
     }
 
     fn visit_f64_load(&mut self, memarg: MemArg) -> Self::Output {
-        // FIXME: i64.load align
         let ptr = self.get_memory_ptr(&memarg, "f64.load.ptr")?;
         let val = self
             .builder
             .build_load(self.llvm_ctx.f64_type(), ptr, "f64.load");
+        self.get_block_frame(0)?
+            .block
+            .get_last_instruction()
+            .context("last inst")?
+            .set_alignment(2u32.pow(memarg.align as u32))
+            .unwrap();
         let val = Self::basic_value_to_frame(val, ValType::F64)?;
         self.frame_push(val);
         Ok(())
@@ -1443,6 +1502,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self
             .builder
             .build_load(self.llvm_ctx.i8_type(), ptr, "load8");
+        self.get_block_frame(0)?
+            .block
+            .get_last_instruction()
+            .context("last inst")?
+            .set_alignment(2u32.pow(memarg.align as u32))
+            .unwrap();
         let val = self.builder.build_int_s_extend(
             val.into_int_value(),
             self.llvm_ctx.i32_type(),
@@ -1457,6 +1522,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self
             .builder
             .build_load(self.llvm_ctx.i8_type(), ptr, "load8");
+        self.get_block_frame(0)?
+            .block
+            .get_last_instruction()
+            .context("last inst")?
+            .set_alignment(2u32.pow(memarg.align as u32))
+            .unwrap();
         let val = self.builder.build_int_z_extend(
             val.into_int_value(),
             self.llvm_ctx.i32_type(),
@@ -1471,6 +1542,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self
             .builder
             .build_load(self.llvm_ctx.i16_type(), ptr, "load16");
+        self.get_block_frame(0)?
+            .block
+            .get_last_instruction()
+            .context("last inst")?
+            .set_alignment(2u32.pow(memarg.align as u32))
+            .unwrap();
         let val = self.builder.build_int_s_extend(
             val.into_int_value(),
             self.llvm_ctx.i32_type(),
@@ -1485,6 +1562,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self
             .builder
             .build_load(self.llvm_ctx.i16_type(), ptr, "load16");
+        self.get_block_frame(0)?
+            .block
+            .get_last_instruction()
+            .context("last inst")?
+            .set_alignment(2u32.pow(memarg.align as u32))
+            .unwrap();
         let val = self.builder.build_int_z_extend(
             val.into_int_value(),
             self.llvm_ctx.i32_type(),
@@ -1499,6 +1582,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self
             .builder
             .build_load(self.llvm_ctx.i8_type(), ptr, "load8");
+        self.get_block_frame(0)?
+            .block
+            .get_last_instruction()
+            .context("last inst")?
+            .set_alignment(2u32.pow(memarg.align as u32))
+            .unwrap();
         let val = self.builder.build_int_s_extend(
             val.into_int_value(),
             self.llvm_ctx.i64_type(),
@@ -1513,6 +1602,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self
             .builder
             .build_load(self.llvm_ctx.i8_type(), ptr, "load8");
+        self.get_block_frame(0)?
+            .block
+            .get_last_instruction()
+            .context("last inst")?
+            .set_alignment(2u32.pow(memarg.align as u32))
+            .unwrap();
         let val = self.builder.build_int_z_extend(
             val.into_int_value(),
             self.llvm_ctx.i64_type(),
@@ -1527,6 +1622,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self
             .builder
             .build_load(self.llvm_ctx.i16_type(), ptr, "load16");
+        self.get_block_frame(0)?
+            .block
+            .get_last_instruction()
+            .context("last inst")?
+            .set_alignment(2u32.pow(memarg.align as u32))
+            .unwrap();
         let val = self.builder.build_int_s_extend(
             val.into_int_value(),
             self.llvm_ctx.i64_type(),
@@ -1541,6 +1642,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self
             .builder
             .build_load(self.llvm_ctx.i16_type(), ptr, "load16");
+        self.get_block_frame(0)?
+            .block
+            .get_last_instruction()
+            .context("last inst")?
+            .set_alignment(2u32.pow(memarg.align as u32))
+            .unwrap();
         let val = self.builder.build_int_z_extend(
             val.into_int_value(),
             self.llvm_ctx.i64_type(),
@@ -1555,6 +1662,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self
             .builder
             .build_load(self.llvm_ctx.i32_type(), ptr, "load32");
+        self.get_block_frame(0)?
+            .block
+            .get_last_instruction()
+            .context("last inst")?
+            .set_alignment(2u32.pow(memarg.align as u32))
+            .unwrap();
         let val = self.builder.build_int_s_extend(
             val.into_int_value(),
             self.llvm_ctx.i64_type(),
@@ -1569,6 +1682,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self
             .builder
             .build_load(self.llvm_ctx.i32_type(), ptr, "load32");
+        self.get_block_frame(0)?
+            .block
+            .get_last_instruction()
+            .context("last inst")?
+            .set_alignment(2u32.pow(memarg.align as u32))
+            .unwrap();
         let val = self.builder.build_int_z_extend(
             val.into_int_value(),
             self.llvm_ctx.i64_type(),
@@ -1581,28 +1700,32 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_i32_store(&mut self, memarg: MemArg) -> Self::Output {
         let val = self.frame_pop().context("i32.store")?.get_i32()?;
         let ptr = self.get_memory_ptr(&memarg, "i32.store.ptr")?;
-        self.builder.build_store(ptr, val);
+        let inst = self.builder.build_store(ptr, val);
+        inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
         Ok(())
     }
 
     fn visit_i64_store(&mut self, memarg: MemArg) -> Self::Output {
         let val = self.frame_pop().context("i64.store")?.get_i64()?;
         let ptr = self.get_memory_ptr(&memarg, "i64.store.ptr")?;
-        self.builder.build_store(ptr, val);
+        let inst = self.builder.build_store(ptr, val);
+        inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
         Ok(())
     }
 
     fn visit_f32_store(&mut self, memarg: MemArg) -> Self::Output {
         let val = self.frame_pop().context("f32.store")?.get_f32()?;
         let ptr = self.get_memory_ptr(&memarg, "f32.store.ptr")?;
-        self.builder.build_store(ptr, val);
+        let inst = self.builder.build_store(ptr, val);
+        inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
         Ok(())
     }
 
     fn visit_f64_store(&mut self, memarg: MemArg) -> Self::Output {
         let val = self.frame_pop().context("f64.store")?.get_f64()?;
         let ptr = self.get_memory_ptr(&memarg, "f64.store.ptr")?;
-        self.builder.build_store(ptr, val);
+        let inst = self.builder.build_store(ptr, val);
+        inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
         Ok(())
     }
 
@@ -1612,7 +1735,8 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             .builder
             .build_int_cast(val, self.llvm_ctx.i8_type(), "i32.store8");
         let ptr = self.get_memory_ptr(&memarg, "i32.store8.ptr")?;
-        self.builder.build_store(ptr, val);
+        let inst = self.builder.build_store(ptr, val);
+        inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
         Ok(())
     }
 
@@ -1622,7 +1746,8 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             .builder
             .build_int_cast(val, self.llvm_ctx.i16_type(), "i32.store16");
         let ptr = self.get_memory_ptr(&memarg, "i32.store16.ptr")?;
-        self.builder.build_store(ptr, val);
+        let inst = self.builder.build_store(ptr, val);
+        inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
         Ok(())
     }
 
@@ -1632,12 +1757,20 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             .builder
             .build_int_cast(val, self.llvm_ctx.i8_type(), "i64.store8");
         let ptr = self.get_memory_ptr(&memarg, "i64.store8.ptr")?;
-        self.builder.build_store(ptr, val);
+        let inst = self.builder.build_store(ptr, val);
+        inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
         Ok(())
     }
 
     fn visit_i64_store16(&mut self, memarg: MemArg) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i64.store16")?.get_i64()?;
+        let val = self
+            .builder
+            .build_int_cast(val, self.llvm_ctx.i16_type(), "i64.store16");
+        let ptr = self.get_memory_ptr(&memarg, "i64.store16.ptr")?;
+        let inst = self.builder.build_store(ptr, val);
+        inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
+        Ok(())
     }
 
     fn visit_i64_store32(&mut self, memarg: MemArg) -> Self::Output {
@@ -1646,7 +1779,8 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             .builder
             .build_int_cast(val, self.llvm_ctx.i32_type(), "i64.store32");
         let ptr = self.get_memory_ptr(&memarg, "i64.store32.ptr")?;
-        self.builder.build_store(ptr, val);
+        let inst = self.builder.build_store(ptr, val);
+        inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
         Ok(())
     }
 
@@ -1708,17 +1842,17 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // wasm 2.0 reference_types
     fn visit_ref_null(&mut self, hty: HeapType) -> Self::Output {
-        todo!()
+        todo!("ref")
     }
 
     // wasm 2.0 reference_types
     fn visit_ref_is_null(&mut self) -> Self::Output {
-        todo!()
+        todo!("ref")
     }
 
     // wasm 2.0 reference_types
     fn visit_ref_func(&mut self, function_index: u32) -> Self::Output {
-        todo!()
+        todo!("ref")
     }
 
     // 2.4.1. Numeric Instructions
@@ -1790,7 +1924,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_eq(&mut self) -> Self::Output {
-        todo!()
+        self.build_i64_binop("i64.eq", IntPredicate::EQ)
     }
 
     fn visit_i64_ne(&mut self) -> Self::Output {
@@ -1806,7 +1940,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_gt_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_i64_binop("i64.gt_s", IntPredicate::SGT)
     }
 
     fn visit_i64_gt_u(&mut self) -> Self::Output {
@@ -1814,43 +1948,45 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_le_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_i64_binop("i64.le_s", IntPredicate::SLE)
     }
 
     fn visit_i64_le_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_i64_binop("i64.le_u", IntPredicate::ULE)
     }
 
     fn visit_i64_ge_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_i64_binop("i64.ge_s", IntPredicate::SGE)
     }
 
     fn visit_i64_ge_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_i64_binop("i64.ge_u", IntPredicate::UGE)
     }
 
     fn visit_f32_eq(&mut self) -> Self::Output {
-        todo!()
+        // Returns true if `left` == `right` and neither are NaN
+        self.build_f32_binop("f32.eq", FloatPredicate::OEQ)
     }
 
     fn visit_f32_ne(&mut self) -> Self::Output {
-        todo!()
+        // Returns true if `left` != `right` or either is NaN
+        self.build_f32_binop("f32.ne", FloatPredicate::UNE)
     }
 
     fn visit_f32_lt(&mut self) -> Self::Output {
-        todo!()
+        self.build_f32_binop("f32.lt", FloatPredicate::OLT)
     }
 
     fn visit_f32_gt(&mut self) -> Self::Output {
-        todo!()
+        self.build_f32_binop("f32.gt", FloatPredicate::OGT)
     }
 
     fn visit_f32_le(&mut self) -> Self::Output {
-        todo!()
+        self.build_f32_binop("f32.le", FloatPredicate::OLE)
     }
 
     fn visit_f32_ge(&mut self) -> Self::Output {
-        todo!()
+        self.build_f32_binop("f32.ge", FloatPredicate::OGE)
     }
 
     fn visit_f64_eq(&mut self) -> Self::Output {
@@ -1878,15 +2014,58 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_clz(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i32.clz")?.get_i32()?;
+        let ctlz = Intrinsic::find("llvm.ctlz.i32").context("llvm.ctlz.i32")?;
+        let ctlz = ctlz
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::IntType(self.llvm_ctx.i32_type())],
+            )
+            .context("llvm.ctlz.i32")?;
+        let const_false = self.llvm_ctx.custom_width_int_type(1).const_int(0, false);
+        let val = self.builder.build_call(
+            ctlz,
+            &[val.into(), BasicMetadataValueEnum::IntValue(const_false)],
+            "i32.clz",
+        );
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::I32)?);
+        Ok(())
     }
 
     fn visit_i32_ctz(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i32.ctz")?.get_i32()?;
+        let cttz = Intrinsic::find("llvm.cttz.i32").context("llvm.cttz.i32")?;
+        let cttz = cttz
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::IntType(self.llvm_ctx.i32_type())],
+            )
+            .context("llvm.cttz.i32")?;
+        let const_false = self.llvm_ctx.custom_width_int_type(1).const_int(0, false);
+        let val = self.builder.build_call(
+            cttz,
+            &[val.into(), BasicMetadataValueEnum::IntValue(const_false)],
+            "i32.ctz",
+        );
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::I32)?);
+        Ok(())
     }
 
     fn visit_i32_popcnt(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i32.popcnt")?.get_i32()?;
+        let cttz = Intrinsic::find("llvm.ctpop.i32").context("llvm.ctpop.i32")?;
+        let cttz = cttz
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::IntType(self.llvm_ctx.i32_type())],
+            )
+            .context("llvm.ctpop.i32")?;
+        let val = self.builder.build_call(cttz, &[val.into()], "i32.popcnt");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::I32)?);
+        Ok(())
     }
 
     fn visit_i32_add(&mut self) -> Self::Output {
@@ -2001,30 +2180,83 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let left = self.frame_pop().context("i32.rotl")?.get_i32()?;
         let val = self.frame_pop().context("i32.rotl")?.get_i32()?;
         let const32 = self.llvm_ctx.i32_type().const_int(32, false);
-        let right = self.builder.build_int_sub(const32, left, "i32.rotl.right");
-        let hi = self.builder.build_left_shift(val, left, "i32.rotl.hi");
+        let right = self.builder.build_int_sub(const32, left, "i32.rotl.right"); // 32 - left
+        let hi = self.builder.build_left_shift(val, left, "i32.rotl.hi"); // val << left
         let lo = self
             .builder
-            .build_right_shift(val, right, false, "i32.rotl.lo");
+            .build_right_shift(val, right, false, "i32.rotl.lo"); // val >> (32 - left)
         let val = self.builder.build_or(hi, lo, "i32.rotl");
         self.frame_push(FrameValue::I32(val));
         Ok(())
     }
 
     fn visit_i32_rotr(&mut self) -> Self::Output {
-        todo!()
+        let right = self.frame_pop().context("i32.rotr")?.get_i32()?;
+        let val = self.frame_pop().context("i32.rotr")?.get_i32()?;
+        let const32 = self.llvm_ctx.i32_type().const_int(32, false);
+        let left = self.builder.build_int_sub(const32, right, "i32.rotr.right"); // 32 - right
+        let hi = self.builder.build_left_shift(val, right, "i32.rotr.hi"); // val << right
+        let lo = self
+            .builder
+            .build_right_shift(val, left, false, "i32.rotr.lo"); // val >> (32 - right)
+        let val = self.builder.build_or(hi, lo, "i32.rotr");
+        self.frame_push(FrameValue::I32(val));
+        Ok(())
     }
 
     fn visit_i64_clz(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i64.clz")?.get_i64()?;
+        let ctlz = Intrinsic::find("llvm.ctlz.i64").context("llvm.ctlz.i64")?;
+        let ctlz = ctlz
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::IntType(self.llvm_ctx.i64_type())],
+            )
+            .context("llvm.ctlz.i64")?;
+        let const_false = self.llvm_ctx.custom_width_int_type(1).const_int(0, false);
+        let val = self.builder.build_call(
+            ctlz,
+            &[val.into(), BasicMetadataValueEnum::IntValue(const_false)],
+            "i64.clz",
+        );
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::I64)?);
+        Ok(())
     }
 
     fn visit_i64_ctz(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i64.ctz")?.get_i64()?;
+        let cttz = Intrinsic::find("llvm.cttz.i64").context("llvm.cttz.i64")?;
+        let cttz = cttz
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::IntType(self.llvm_ctx.i64_type())],
+            )
+            .context("llvm.cttz.i32")?;
+        let const_false = self.llvm_ctx.custom_width_int_type(1).const_int(0, false);
+        let val = self.builder.build_call(
+            cttz,
+            &[val.into(), BasicMetadataValueEnum::IntValue(const_false)],
+            "i64.ctz",
+        );
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::I64)?);
+        Ok(())
     }
 
     fn visit_i64_popcnt(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i64.popcnt")?.get_i64()?;
+        let cttz = Intrinsic::find("llvm.ctpop.i64").context("llvm.ctpop.i64")?;
+        let cttz = cttz
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::IntType(self.llvm_ctx.i64_type())],
+            )
+            .context("llvm.ctpop.i64")?;
+        let val = self.builder.build_call(cttz, &[val.into()], "i64.popcnt");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::I64)?);
+        Ok(())
     }
 
     fn visit_i64_add(&mut self) -> Self::Output {
@@ -2052,7 +2284,11 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_div_s(&mut self) -> Self::Output {
-        todo!()
+        let val2 = self.frame_pop().context("i64.div_s")?.get_i64()?;
+        let val1 = self.frame_pop().context("i64.div_s")?.get_i64()?;
+        let val = self.builder.build_int_signed_div(val1, val2, "i64.div_s");
+        self.frame_push(FrameValue::I64(val));
+        Ok(())
     }
 
     fn visit_i64_div_u(&mut self) -> Self::Output {
@@ -2064,11 +2300,19 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_rem_s(&mut self) -> Self::Output {
-        todo!()
+        let val2 = self.frame_pop().context("i64.rem_s")?.get_i64()?;
+        let val1 = self.frame_pop().context("i64.rem_s")?.get_i64()?;
+        let val = self.builder.build_int_signed_rem(val1, val2, "i64.rem_s");
+        self.frame_push(FrameValue::I64(val));
+        Ok(())
     }
 
     fn visit_i64_rem_u(&mut self) -> Self::Output {
-        todo!()
+        let val2 = self.frame_pop().context("i64.rem_u")?.get_i64()?;
+        let val1 = self.frame_pop().context("i64.rem_u")?.get_i64()?;
+        let val = self.builder.build_int_unsigned_rem(val1, val2, "i64.rem_u");
+        self.frame_push(FrameValue::I64(val));
+        Ok(())
     }
 
     fn visit_i64_and(&mut self) -> Self::Output {
@@ -2088,7 +2332,11 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_xor(&mut self) -> Self::Output {
-        todo!()
+        let val2 = self.frame_pop().context("i64.xor")?.get_i64()?;
+        let val1 = self.frame_pop().context("i64.xor")?.get_i64()?;
+        let val = self.builder.build_xor(val1, val2, "i64.xor");
+        self.frame_push(FrameValue::I64(val));
+        Ok(())
     }
 
     fn visit_i64_shl(&mut self) -> Self::Output {
@@ -2120,67 +2368,214 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_rotl(&mut self) -> Self::Output {
-        todo!()
+        let left = self.frame_pop().context("i64.rotl")?.get_i64()?;
+        let val = self.frame_pop().context("i64.rotl")?.get_i64()?;
+        let const64 = self.llvm_ctx.i64_type().const_int(64, false);
+        let right = self.builder.build_int_sub(const64, left, "i64.rotl.right"); // 64 - left
+        let hi = self.builder.build_left_shift(val, left, "i64.rotl.hi"); // val << left
+        let lo = self
+            .builder
+            .build_right_shift(val, right, false, "i64.rotl.lo"); // val >> (64 - left)
+        let val = self.builder.build_or(hi, lo, "i64.rotl");
+        self.frame_push(FrameValue::I64(val));
+        Ok(())
     }
 
     fn visit_i64_rotr(&mut self) -> Self::Output {
-        todo!()
+        let right = self.frame_pop().context("i64.rotr")?.get_i64()?;
+        let val = self.frame_pop().context("i64.rotr")?.get_i64()?;
+        let const32 = self.llvm_ctx.i64_type().const_int(64, false);
+        let left = self.builder.build_int_sub(const32, right, "i64.rotr.right"); // 64 - right
+        let hi = self.builder.build_left_shift(val, right, "i64.rotr.hi"); // val << right
+        let lo = self
+            .builder
+            .build_right_shift(val, left, false, "i64.rotr.lo"); // val >> (64 - right)
+        let val = self.builder.build_or(hi, lo, "i64.rotr");
+        self.frame_push(FrameValue::I64(val));
+        Ok(())
     }
 
     fn visit_f32_abs(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("f32.abs")?.get_f32()?;
+        let fabs = Intrinsic::find("llvm.fabs.f32").context("llvm.fabs.f32")?;
+        let fabs = fabs
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f32_type())],
+            )
+            .context("llvm.fabs.f32")?;
+        let val = self.builder.build_call(fabs, &[val.into()], "f32.abs");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::F32)?);
+        Ok(())
     }
 
     fn visit_f32_neg(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("f32.neg")?.get_f32()?;
+        let val = self.builder.build_float_neg(val, "f32.neg");
+        self.frame_push(FrameValue::F32(val));
+        Ok(())
     }
 
     fn visit_f32_ceil(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("f32.ceil")?.get_f32()?;
+        let ceil = Intrinsic::find("llvm.ceil.f32").context("llvm.ceil.f32")?;
+        let ceil = ceil
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f32_type())],
+            )
+            .context("llvm.ceil.f32")?;
+        let val = self.builder.build_call(ceil, &[val.into()], "f32.ceil");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::F32)?);
+        Ok(())
     }
 
     fn visit_f32_floor(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("f32.floor")?.get_f32()?;
+        let floor = Intrinsic::find("llvm.floor.f32").context("llvm.floor.f32")?;
+        let floor = floor
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f32_type())],
+            )
+            .context("llvm.floor.f32")?;
+        let val = self.builder.build_call(floor, &[val.into()], "f32.floor");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::F32)?);
+        Ok(())
     }
 
     fn visit_f32_trunc(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("f32.trunc")?.get_f32()?;
+        let trunc = Intrinsic::find("llvm.trunc.f32").context("llvm.trunc.f32")?;
+        let trunc = trunc
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f32_type())],
+            )
+            .context("llvm.trunc.f32")?;
+        let val = self.builder.build_call(trunc, &[val.into()], "f32.trunc");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::F32)?);
+        Ok(())
     }
 
     fn visit_f32_nearest(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("f32.nearest")?.get_f32()?;
+        let rint = Intrinsic::find("llvm.rint.f32").context("llvm.rint.f32")?;
+        let rint = rint
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f32_type())],
+            )
+            .context("llvm.rint.f32")?;
+        let val = self.builder.build_call(rint, &[val.into()], "f32.nearest");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::F32)?);
+        Ok(())
     }
 
     fn visit_f32_sqrt(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("f32.sqrt")?.get_f32()?;
+        let sqrt = Intrinsic::find("llvm.sqrt.f32").context("llvm.sqrt.f32")?;
+        let sqrt = sqrt
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f32_type())],
+            )
+            .context("llvm.sqrt.f32")?;
+        let val = self.builder.build_call(sqrt, &[val.into()], "f32.sqrt");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::F32)?);
+        Ok(())
     }
 
     fn visit_f32_add(&mut self) -> Self::Output {
-        todo!()
+        let val2 = self.frame_pop().context("f32.add.rhs")?.get_f32()?;
+        let val1 = self.frame_pop().context("f32.add.lhs")?.get_f32()?;
+        let val = self.builder.build_float_add(val1, val2, "f32.add");
+        self.frame_push(FrameValue::F32(val));
+        Ok(())
     }
 
     fn visit_f32_sub(&mut self) -> Self::Output {
-        todo!()
+        let val2 = self.frame_pop().context("f32.sub.rhs")?.get_f32()?;
+        let val1 = self.frame_pop().context("f32.sub.lhs")?.get_f32()?;
+        let val = self.builder.build_float_sub(val1, val2, "f32.sub");
+        self.frame_push(FrameValue::F32(val));
+        Ok(())
     }
 
     fn visit_f32_mul(&mut self) -> Self::Output {
-        todo!()
+        let val2 = self.frame_pop().context("f32.mul.rhs")?.get_f32()?;
+        let val1 = self.frame_pop().context("f32.mul.lhs")?.get_f32()?;
+        let val = self.builder.build_float_mul(val1, val2, "f32.mul");
+        self.frame_push(FrameValue::F32(val));
+        Ok(())
     }
 
     fn visit_f32_div(&mut self) -> Self::Output {
-        todo!()
+        let val2 = self.frame_pop().context("f32.div.rhs")?.get_f32()?;
+        let val1 = self.frame_pop().context("f32.div.lhs")?.get_f32()?;
+        let val = self.builder.build_float_div(val1, val2, "f32.div");
+        self.frame_push(FrameValue::F32(val));
+        Ok(())
     }
 
     fn visit_f32_min(&mut self) -> Self::Output {
-        todo!()
+        let val2 = self.frame_pop().context("f32.min.rhs")?.get_f32()?;
+        let val1 = self.frame_pop().context("f32.min.lhs")?.get_f32()?;
+        let min = Intrinsic::find("llvm.minnum.f32").context("llvm.minnum.f32")?;
+        let min = min
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f32_type()); 2],
+            )
+            .context("llvm.minnum.f32")?;
+        let val = self
+            .builder
+            .build_call(min, &[val1.into(), val2.into()], "f32.min");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::F32)?);
+        Ok(())
     }
 
     fn visit_f32_max(&mut self) -> Self::Output {
-        todo!()
+        let val2 = self.frame_pop().context("f32.max.rhs")?.get_f32()?;
+        let val1 = self.frame_pop().context("f32.max.lhs")?.get_f32()?;
+        let max = Intrinsic::find("llvm.maxnum.f32").context("llvm.maxnum.f32")?;
+        let max = max
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f32_type()); 2],
+            )
+            .context("llvm.maxnum.f32")?;
+        let val = self
+            .builder
+            .build_call(max, &[val1.into(), val2.into()], "f32.max");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::F32)?);
+        Ok(())
     }
 
     fn visit_f32_copysign(&mut self) -> Self::Output {
-        todo!()
+        let sign = self.frame_pop().context("f32.copysign.sign")?.get_f32()?;
+        let val = self.frame_pop().context("f32.copysign.val")?.get_f32()?;
+        let copysign = Intrinsic::find("llvm.copysign.f32").context("llvm.copysign.f32")?;
+        let copysign = copysign
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f32_type()); 2],
+            )
+            .context("llvm.copysign.f32")?;
+        let val = self
+            .builder
+            .build_call(copysign, &[val.into(), sign.into()], "f32.copysign");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::F32)?);
+        Ok(())
     }
 
     fn visit_f64_abs(&mut self) -> Self::Output {
@@ -2206,23 +2601,78 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_ceil(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("f64.ceil")?.get_f64()?;
+        let ceil = Intrinsic::find("llvm.ceil.f64").context("llvm.ceil.f64")?;
+        let ceil = ceil
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f64_type())],
+            )
+            .context("llvm.ceil.f64")?;
+        let val = self.builder.build_call(ceil, &[val.into()], "f64.ceil");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::F64)?);
+        Ok(())
     }
 
     fn visit_f64_floor(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("f64.floor")?.get_f64()?;
+        let floor = Intrinsic::find("llvm.floor.f64").context("llvm.floor.f64")?;
+        let floor = floor
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f64_type())],
+            )
+            .context("llvm.floor.f64")?;
+        let val = self.builder.build_call(floor, &[val.into()], "f64.floor");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::F64)?);
+        Ok(())
     }
 
     fn visit_f64_trunc(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("f64.trunc")?.get_f64()?;
+        let trunc = Intrinsic::find("llvm.trunc.f64").context("llvm.trunc.f64")?;
+        let trunc = trunc
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f64_type())],
+            )
+            .context("llvm.trunc.f64")?;
+        let val = self.builder.build_call(trunc, &[val.into()], "f64.trunc");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::F64)?);
+        Ok(())
     }
 
     fn visit_f64_nearest(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("f64.nearest")?.get_f32()?;
+        let rint = Intrinsic::find("llvm.rint.f64").context("llvm.rint.f64")?;
+        let rint = rint
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f64_type())],
+            )
+            .context("llvm.rint.f64")?;
+        let val = self.builder.build_call(rint, &[val.into()], "f64.nearest");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::F64)?);
+        Ok(())
     }
 
     fn visit_f64_sqrt(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("f64.sqrt")?.get_f64()?;
+        let sqrt = Intrinsic::find("llvm.sqrt.f64").context("llvm.sqrt.f64")?;
+        let sqrt = sqrt
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f64_type())],
+            )
+            .context("llvm.sqrt.f64")?;
+        let val = self.builder.build_call(sqrt, &[val.into()], "f64.sqrt");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::F64)?);
+        Ok(())
     }
 
     fn visit_f64_add(&mut self) -> Self::Output {
@@ -2258,15 +2708,57 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_min(&mut self) -> Self::Output {
-        todo!()
+        let val2 = self.frame_pop().context("f64.min.rhs")?.get_f64()?;
+        let val1 = self.frame_pop().context("f64.min.lhs")?.get_f64()?;
+        let min = Intrinsic::find("llvm.minnum.f64").context("llvm.minnum.f64")?;
+        let min = min
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f64_type()); 2],
+            )
+            .context("llvm.minnum.f64")?;
+        let val = self
+            .builder
+            .build_call(min, &[val1.into(), val2.into()], "f64.min");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::F64)?);
+        Ok(())
     }
 
     fn visit_f64_max(&mut self) -> Self::Output {
-        todo!()
+        let val2 = self.frame_pop().context("f64.max.rhs")?.get_f64()?;
+        let val1 = self.frame_pop().context("f64.max.lhs")?.get_f64()?;
+        let max = Intrinsic::find("llvm.maxnum.f64").context("llvm.maxnum.f64")?;
+        let max = max
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f64_type()); 2],
+            )
+            .context("llvm.maxnum.f64")?;
+        let val = self
+            .builder
+            .build_call(max, &[val1.into(), val2.into()], "f64.max");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::F64)?);
+        Ok(())
     }
 
     fn visit_f64_copysign(&mut self) -> Self::Output {
-        todo!()
+        let sign = self.frame_pop().context("f64.copysign.sign")?.get_f64()?;
+        let val = self.frame_pop().context("f64.copysign.val")?.get_f64()?;
+        let copysign = Intrinsic::find("llvm.copysign.f64").context("llvm.copysign.f64")?;
+        let copysign = copysign
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f64_type()); 2],
+            )
+            .context("llvm.copysign.f64")?;
+        let val = self
+            .builder
+            .build_call(copysign, &[val.into(), sign.into()], "f64.copysign");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::F64)?);
+        Ok(())
     }
 
     fn visit_i32_wrap_i64(&mut self) -> Self::Output {
@@ -2278,17 +2770,37 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         Ok(())
     }
 
+    // spec: This operator is partial. It is not defined for NaNs, infinities,
+    // or values for which the result is out of range. In that cases, the result is undefined
+    // llvm: If the value cannot fit in ty2, the result is a poison value.
+    // https://github.com/WebAssembly/nontrapping-float-to-int-conversions/blob/main/proposals/nontrapping-float-to-int-conversion/Overview.md\
+    // FIXME: trap on overflow or NaN?
     fn visit_i32_trunc_f32_s(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i32.trunc_f32_s")?.get_f32()?;
+        let val = self.builder.build_float_to_signed_int(
+            val,
+            self.llvm_ctx.i32_type(),
+            "i32.trunc_f32_s",
+        );
+        self.frame_push(FrameValue::I32(val));
+        Ok(())
     }
 
+    // FIXME: trap on overflow or NaN?
     fn visit_i32_trunc_f32_u(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i32.trunc_f32_u")?.get_f32()?;
+        let val = self.builder.build_float_to_unsigned_int(
+            val,
+            self.llvm_ctx.i32_type(),
+            "i32.trunc_f32_u",
+        );
+        self.frame_push(FrameValue::I32(val));
+        Ok(())
     }
 
+    // FIXME: trap on overflow or NaN?
     fn visit_i32_trunc_f64_s(&mut self) -> Self::Output {
-        // FIXME: check overflow
-        let val = self.frame_pop().context("i32.trunc_f64_u")?.get_f64()?;
+        let val = self.frame_pop().context("i32.trunc_f64_s")?.get_f64()?;
         let val = self.builder.build_float_to_signed_int(
             val,
             self.llvm_ctx.i32_type(),
@@ -2298,8 +2810,8 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         Ok(())
     }
 
+    // FIXME: trap on overflow or NaN?
     fn visit_i32_trunc_f64_u(&mut self) -> Self::Output {
-        // FIXME: check overflow
         let val = self.frame_pop().context("i32.trunc_f64_u")?.get_f64()?;
         let val = self.builder.build_float_to_unsigned_int(
             val,
@@ -2328,40 +2840,105 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         Ok(())
     }
 
+    // FIXME: trap on overflow or NaN?
     fn visit_i64_trunc_f32_s(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i64.trunc_f32_s")?.get_f32()?;
+        let val = self.builder.build_float_to_signed_int(
+            val,
+            self.llvm_ctx.i64_type(),
+            "i64.trunc_f32_s",
+        );
+        self.frame_push(FrameValue::I64(val));
+        Ok(())
     }
 
+    // FIXME: trap on overflow or NaN?
     fn visit_i64_trunc_f32_u(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i64.trunc_f32_u")?.get_f32()?;
+        let val = self.builder.build_float_to_unsigned_int(
+            val,
+            self.llvm_ctx.i64_type(),
+            "i64.trunc_f32_u",
+        );
+        self.frame_push(FrameValue::I64(val));
+        Ok(())
     }
 
+    // FIXME: trap on overflow or NaN?
     fn visit_i64_trunc_f64_s(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i64.trunc_f64_s")?.get_f64()?;
+        let val = self.builder.build_float_to_signed_int(
+            val,
+            self.llvm_ctx.i64_type(),
+            "i64.trunc_f64_s",
+        );
+        self.frame_push(FrameValue::I64(val));
+        Ok(())
     }
 
+    // FIXME: trap on overflow or NaN?
     fn visit_i64_trunc_f64_u(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i64.trunc_f64_u")?.get_f64()?;
+        let val = self.builder.build_float_to_unsigned_int(
+            val,
+            self.llvm_ctx.i64_type(),
+            "i64.trunc_f64_u",
+        );
+        self.frame_push(FrameValue::I64(val));
+        Ok(())
     }
 
     fn visit_f32_convert_i32_s(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("f32.convert_i32_s")?.get_i32()?;
+        let float = self.builder.build_signed_int_to_float(
+            val,
+            self.llvm_ctx.f32_type(),
+            "f32.convert_i32_u",
+        );
+        self.frame_push(FrameValue::F32(float));
+        Ok(())
     }
 
     fn visit_f32_convert_i32_u(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("f32.convert_i32_u")?.get_i32()?;
+        let float = self.builder.build_unsigned_int_to_float(
+            val,
+            self.llvm_ctx.f32_type(),
+            "f32.convert_i32_u",
+        );
+        self.frame_push(FrameValue::F32(float));
+        Ok(())
     }
 
     fn visit_f32_convert_i64_s(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("f32.convert_i64_s")?.get_i64()?;
+        let float = self.builder.build_signed_int_to_float(
+            val,
+            self.llvm_ctx.f32_type(),
+            "f32.convert_i64_s",
+        );
+        self.frame_push(FrameValue::F32(float));
+        Ok(())
     }
 
     fn visit_f32_convert_i64_u(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("f32.convert_i64_u")?.get_i64()?;
+        let float = self.builder.build_unsigned_int_to_float(
+            val,
+            self.llvm_ctx.f32_type(),
+            "f32.convert_i64_s",
+        );
+        self.frame_push(FrameValue::F32(float));
+        Ok(())
     }
 
     fn visit_f32_demote_f64(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("f32.demote_f64")?.get_f64()?;
+        let float = self
+            .builder
+            .build_float_trunc(val, self.llvm_ctx.f32_type(), "f32.demote_f64");
+        self.frame_push(FrameValue::F32(float));
+        Ok(())
     }
 
     fn visit_f64_convert_i32_s(&mut self) -> Self::Output {
@@ -2409,11 +2986,21 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_promote_f32(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("f64.promote_f32")?.get_f32()?;
+        let float = self
+            .builder
+            .build_float_ext(val, self.llvm_ctx.f64_type(), "f64.promote_f32");
+        self.frame_push(FrameValue::F64(float));
+        Ok(())
     }
 
     fn visit_i32_reinterpret_f32(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i32.reinterpret_f32")?.get_f32()?;
+        let val = self
+            .builder
+            .build_bitcast(val, self.llvm_ctx.i32_type(), "i32.reinterpret_f32");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::I32)?);
+        Ok(())
     }
 
     fn visit_i64_reinterpret_f64(&mut self) -> Self::Output {
@@ -2426,7 +3013,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_reinterpret_i32(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("f32.reinterpret_i32")?.get_i32()?;
+        let val = self
+            .builder
+            .build_bitcast(val, self.llvm_ctx.f32_type(), "f32.reinterpret_i32");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::F32)?);
+        Ok(())
     }
 
     fn visit_f64_reinterpret_i64(&mut self) -> Self::Output {
@@ -2440,27 +3032,57 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // wasm 2.0 sign-extension-ops
     fn visit_i32_extend8_s(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i32.extend8_s")?.get_i32()?;
+        let val = self.builder.build_int_truncate(val, self.llvm_ctx.i8_type(), "i32toi8");
+        let val =
+            self.builder
+                .build_int_s_extend(val, self.llvm_ctx.i32_type(), "i32.extend8_s");
+        self.frame_push(FrameValue::I32(val));
+        Ok(())
     }
 
     // wasm 2.0 sign-extension-ops
     fn visit_i32_extend16_s(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i32.extend16_s")?.get_i32()?;
+        let val = self.builder.build_int_truncate(val, self.llvm_ctx.i16_type(), "i32toi16");
+        let val =
+            self.builder
+                .build_int_s_extend(val, self.llvm_ctx.i32_type(), "i32.extend16_s");
+        self.frame_push(FrameValue::I32(val));
+        Ok(())
     }
 
     // wasm 2.0 sign-extension-ops
     fn visit_i64_extend8_s(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i64.extend8_s")?.get_i64()?;
+        let val = self.builder.build_int_truncate(val, self.llvm_ctx.i8_type(), "i64toi8");
+        let val =
+            self.builder
+                .build_int_s_extend(val, self.llvm_ctx.i64_type(), "i64.extend8_s");
+        self.frame_push(FrameValue::I64(val));
+        Ok(())
     }
 
     // wasm 2.0 sign-extension-ops
     fn visit_i64_extend16_s(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i64.extend16_s")?.get_i64()?;
+        let val = self.builder.build_int_truncate(val, self.llvm_ctx.i16_type(), "i64toi16");
+        let val =
+            self.builder
+                .build_int_s_extend(val, self.llvm_ctx.i64_type(), "i64.extend16_s");
+        self.frame_push(FrameValue::I64(val));
+        Ok(())
     }
 
     // wasm 2.0 sign-extension-ops
     fn visit_i64_extend32_s(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i64.extend32_s")?.get_i64()?;
+        let val = self.builder.build_int_truncate(val, self.llvm_ctx.i32_type(), "i64toi32");
+        let val =
+            self.builder
+                .build_int_s_extend(val, self.llvm_ctx.i64_type(), "i64.extend32_s");
+        self.frame_push(FrameValue::I64(val));
+        Ok(())
     }
 
     fn visit_i31_new(&mut self) -> Self::Output {
@@ -2476,43 +3098,139 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     // wasm 2.0 nontrapping-float-to-int-conversions
+    // spec: Instead of trapping on positive or negative overflow, they return the maximum or minimum integer value, 
+    // respectively, and do not trap. (This behavior is also referred to as "saturating".)
+    // Instead of trapping on NaN, they return 0 and do not trap.
+    // llvm: If the argument is any NaN, zero is returned.
+    // If the argument is smaller than the smallest representable signed integer of the result type (this includes negative infinity),
+    // the smallest representable signed integer is returned.
+    // If the argument is larger than the largest representable signed integer of the result type (this includes positive infinity),
+    // the largest representable signed integer is returned.
     fn visit_i32_trunc_sat_f32_s(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i32.trunc_sat_f32_s")?.get_f32()?;
+        let trunc = Intrinsic::find("llvm.fptosi.sat.i32.f32").context("llvm.fptosi.sat.i32.f32")?;
+        let trunc = trunc
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f32_type())],
+            )
+            .context("llvm.fptosi.sat.i32.f32")?;
+        let val = self.builder.build_call(trunc, &[val.into()], "i32.trunc_sat_f32_s");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::I32)?);
+        Ok(())
     }
 
     // wasm 2.0 nontrapping-float-to-int-conversions
     fn visit_i32_trunc_sat_f32_u(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i32.trunc_sat_f32_u")?.get_f32()?;
+        let trunc = Intrinsic::find("llvm.fptoui.sat.i32.f32").context("llvm.fptoui.sat.i32.f32")?;
+        let trunc = trunc
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f32_type())],
+            )
+            .context("llvm.fptoui.sat.i32.f32")?;
+        let val = self.builder.build_call(trunc, &[val.into()], "i32.trunc_sat_f32_u");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::I32)?);
+        Ok(())
     }
 
     // wasm 2.0 nontrapping-float-to-int-conversions
     fn visit_i32_trunc_sat_f64_s(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i32.trunc_sat_f64_s")?.get_f64()?;
+        let trunc = Intrinsic::find("llvm.fptosi.sat.i32.f64").context("llvm.fptosi.sat.i32.f64")?;
+        let trunc = trunc
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f64_type())],
+            )
+            .context("llvm.fptosi.sat.i32.f64")?;
+        let val = self.builder.build_call(trunc, &[val.into()], "i32.trunc_sat_f64_s");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::I32)?);
+        Ok(())
     }
 
     // wasm 2.0 nontrapping-float-to-int-conversions
     fn visit_i32_trunc_sat_f64_u(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i32.trunc_sat_f64_u")?.get_f64()?;
+        let trunc = Intrinsic::find("llvm.fptoui.sat.i32.f64").context("llvm.fptoui.sat.i32.f64")?;
+        let trunc = trunc
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f64_type())],
+            )
+            .context("llvm.fptoui.sat.i32.f64")?;
+        let val = self.builder.build_call(trunc, &[val.into()], "i32.trunc_sat_f64_u");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::I32)?);
+        Ok(())
     }
 
     // wasm 2.0 nontrapping-float-to-int-conversions
     fn visit_i64_trunc_sat_f32_s(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i64.trunc_sat_f32_s")?.get_f32()?;
+        let trunc = Intrinsic::find("llvm.fptosi.sat.i64.f32").context("llvm.fptosi.sat.i64.f32")?;
+        let trunc = trunc
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f32_type())],
+            )
+            .context("llvm.fptosi.sat.i64.f32")?;
+        let val = self.builder.build_call(trunc, &[val.into()], "i64.trunc_sat_f32_s");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::I64)?);
+        Ok(())
     }
 
     // wasm 2.0 nontrapping-float-to-int-conversions
     fn visit_i64_trunc_sat_f32_u(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i64.trunc_sat_f32_u")?.get_f32()?;
+        let trunc = Intrinsic::find("llvm.fptoui.sat.i64.f32").context("llvm.fptoui.sat.i64.f32")?;
+        let trunc = trunc
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f32_type())],
+            )
+            .context("llvm.fptoui.sat.i64.f32")?;
+        let val = self.builder.build_call(trunc, &[val.into()], "i64.trunc_sat_f32_u");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::I64)?);
+        Ok(())
     }
 
     // wasm 2.0 nontrapping-float-to-int-conversions
     fn visit_i64_trunc_sat_f64_s(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i64.trunc_sat_f64_s")?.get_f64()?;
+        let trunc = Intrinsic::find("llvm.fptosi.sat.i64.f64").context("llvm.fptosi.sat.i64.f64")?;
+        let trunc = trunc
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f64_type())],
+            )
+            .context("llvm.fptosi.sat.i64.f64")?;
+        let val = self.builder.build_call(trunc, &[val.into()], "i64.trunc_sat_f64_s");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::I64)?);
+        Ok(())
     }
 
     // wasm 2.0 nontrapping-float-to-int-conversions
     fn visit_i64_trunc_sat_f64_u(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i64.trunc_sat_f64_u")?.get_f64()?;
+        let trunc = Intrinsic::find("llvm.fptoui.sat.i64.f64").context("llvm.fptoui.sat.i64.f64")?;
+        let trunc = trunc
+            .get_declaration(
+                &self.module,
+                &[BasicTypeEnum::FloatType(self.llvm_ctx.f64_type())],
+            )
+            .context("llvm.fptoui.sat.i64.f64")?;
+        let val = self.builder.build_call(trunc, &[val.into()], "i64.trunc_sat_f64_u");
+        let val = val.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::I64)?);
+        Ok(())
     }
 
     // 2.4.7. Memory Instructions
@@ -2541,7 +3259,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             self.builder
                 .build_gep(self.llvm_ctx.i8_type(), base, &[dst], "memory.copy.dst")
         };
-        self.builder.build_memcpy(dst_ptr, 1, src_ptr, 1, size).unwrap();
+        self.builder
+            .build_memcpy(dst_ptr, 1, src_ptr, 1, size)
+            .unwrap();
         Ok(())
     }
 
@@ -2550,7 +3270,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         ensure!(mem == 0, "multi memory is not supported");
         let size = self.frame_pop().context("memory.fill")?.get_i32()?;
         let val = self.frame_pop().context("memory.fill")?.get_i32()?;
-        let val = self.builder.build_int_truncate(val, self.llvm_ctx.i8_type(), "memory.fill.val");
+        let val = self
+            .builder
+            .build_int_truncate(val, self.llvm_ctx.i8_type(), "memory.fill.val");
         let dest = self.frame_pop().context("memory.fill")?.get_i32()?;
         let base = self.get_memory_base()?;
         let dest = unsafe {

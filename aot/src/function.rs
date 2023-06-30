@@ -99,9 +99,6 @@ pub(crate) enum BlockInstType<'ctx> {
         params: Vec<PhiValue<'ctx>>,
         label: BasicBlock<'ctx>,
     },
-    Unreachable {
-        last_inst: Box<BlockInstType<'ctx>>
-    },
 }
 
 impl<'ctx> Display for BlockInstType<'ctx> {
@@ -112,7 +109,6 @@ impl<'ctx> Display for BlockInstType<'ctx> {
             BlockInstType::If { .. } => write!(f, "if"),
             BlockInstType::Else { .. } => write!(f, "else"),
             BlockInstType::Loop { .. } => write!(f, "loop"),
-            Unreachable => write!(f, "unreachable")
         }
     }
 }
@@ -122,6 +118,7 @@ pub struct BlockFrameItem<'ctx> {
     pub(crate) inst: BlockInstType<'ctx>,
     pub(crate) frame_ty: FuncType,
     pub(crate) block: BasicBlock<'ctx>,
+    pub(crate) unreachable: bool,
 }
 
 pub struct FunctionContext<'ctx> {

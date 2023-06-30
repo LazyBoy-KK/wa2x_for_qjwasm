@@ -10,12 +10,12 @@ use crate::ModuleContext;
 
 pub struct ParserContext<'wasm> {
     llvm_ctx: &'wasm LLVMContext,
-    parsing_core_wasm: Option<CoreWasmContext<'wasm>>,
+    pub parsing_core_wasm: Option<CoreWasmContext<'wasm>>,
     parsed_core_wasm: Vec<()>,
 }
 
 pub struct CoreWasmContext<'wasm> {
-    module: ModuleContext<'wasm>,
+    pub module: ModuleContext<'wasm>,
     tables: Vec<Table<'wasm>>,
     memories: Vec<MemoryType>,
     globals: Vec<Global<'wasm>>,
@@ -44,10 +44,6 @@ impl<'wasm> CoreWasmContext<'wasm> {
     fn parse_core_wasm_bytes(&mut self, bytes: &'wasm [u8]) -> Result<()> {
         for payload in Parser::new(0).parse_all(bytes) {
             self.parse_core_wasm_section(payload?)?
-        }
-        println!("{}", self.module.module.to_string());
-        if let Err(e) = self.module.module.verify() {
-            eprintln!("Error: {}", e.to_string())
         }
         Ok(())
     }
@@ -220,7 +216,9 @@ impl<'wasm> ParserContext<'wasm> {
             self.parse_component_bytes(bytes)
         } else if Parser::is_core_wasm(bytes) {
             let mut core_ctx = CoreWasmContext::new(&self.llvm_ctx, format!("module0"));
-            core_ctx.parse_core_wasm_bytes(bytes)
+            core_ctx.parse_core_wasm_bytes(bytes)?;
+            self.parsing_core_wasm = Some(core_ctx);
+            Ok(())
         } else {
             bail!("invalid content")
         }
@@ -278,13 +276,4 @@ impl<'wasm> ParserContext<'wasm> {
         }
         Ok(())
     }
-}
-
-#[test]
-fn add() -> Result<()> {
-    let llvm_ctx = LLVMContext::create();
-    // let buf: Vec<u8> = std::fs::read("../tests/import-new/c-guest/c-guest.cwasm").unwrap();
-    let buf: Vec<u8> = std::fs::read("../tests/coremark/coremark.wasm").unwrap();
-    let mut ctx = ParserContext::new(&llvm_ctx);
-    ctx.parse_wasm_bytes(&buf)
 }

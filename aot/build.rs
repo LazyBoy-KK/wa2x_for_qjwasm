@@ -1,4 +1,8 @@
 fn main() {
-    println!("cargo:rustc-link-search=native=/usr/lib/llvm/16/lib");
-    println!("cargo:rustc-link-lib=dylib=LLVM");
+    cc::Build::new()
+        .cpp(true)
+        .include("/usr/lib/llvm/16/include/")
+        .file("cpp/util.cpp")
+        .file("cpp/lld.cpp")
+        .compile("llvm_wrapper");
 }
