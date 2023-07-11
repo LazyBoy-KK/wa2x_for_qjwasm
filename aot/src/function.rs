@@ -1,9 +1,16 @@
-use std::fmt::Display;
+/*
+ * Copyright (C) 2023 韩朴宇.  All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+use std::{fmt::Display, cell::OnceCell};
 
 use color_eyre::eyre::{bail, Result};
 use inkwell::{
     basic_block::BasicBlock,
-    values::{BasicValueEnum, FloatValue, FunctionValue, IntValue, PhiValue, PointerValue},
+    values::{
+        BasicValueEnum, FloatValue, FunctionValue, IntValue, PhiValue, PointerValue, VectorValue,
+    },
 };
 use wasmparser::{FuncType, ValType};
 
@@ -13,9 +20,9 @@ pub enum FrameValue<'ctx> {
     I64(IntValue<'ctx>),
     F32(FloatValue<'ctx>),
     F64(FloatValue<'ctx>),
+    V128(VectorValue<'ctx>),
     Block(Box<BlockFrameItem<'ctx>>),
-    // V128
-    // Ref
+    // Ref as value: post MVP reference-types
 }
 
 impl<'ctx> std::fmt::Debug for FrameValue<'ctx> {
@@ -25,7 +32,8 @@ impl<'ctx> std::fmt::Debug for FrameValue<'ctx> {
             FrameValue::I64(_) => write!(f, "i64"),
             FrameValue::F32(_) => write!(f, "f32"),
             FrameValue::F64(_) => write!(f, "f64"),
-            FrameValue::Block(b) => write!(f, "{}", b.inst)
+            FrameValue::V128(_) => write!(f, "v128"),
+            FrameValue::Block(b) => write!(f, "{}", b.inst),
         }
     }
 }
@@ -37,6 +45,7 @@ impl<'ctx> FrameValue<'ctx> {
             FrameValue::I64(_) => ValType::I64,
             FrameValue::F32(_) => ValType::F32,
             FrameValue::F64(_) => ValType::F64,
+            FrameValue::V128(_) => ValType::V128,
             _ => unreachable!("exception value, found block frame"),
         }
     }
@@ -46,6 +55,7 @@ impl<'ctx> FrameValue<'ctx> {
             FrameValue::I64(int) => int.into(),
             FrameValue::F32(float) => float.into(),
             FrameValue::F64(float) => float.into(),
+            FrameValue::V128(vector) => vector.into(),
             _ => unreachable!("exception value, found block frame"),
         }
     }
@@ -70,6 +80,12 @@ impl<'ctx> FrameValue<'ctx> {
     pub(crate) fn get_f64(self) -> Result<FloatValue<'ctx>> {
         match self {
             FrameValue::F64(float) => Ok(float),
+            _ => bail!("mismatch frame type"),
+        }
+    }
+    pub(crate) fn get_v128(self) -> Result<VectorValue<'ctx>> {
+        match self {
+            FrameValue::V128(vector) => Ok(vector),
             _ => bail!("mismatch frame type"),
         }
     }
@@ -127,4 +143,5 @@ pub struct FunctionContext<'ctx> {
     pub(crate) block_stack: Vec<usize>,
     pub(crate) ptr: FunctionValue<'ctx>,
     pub(crate) ty: FuncType,
+    pub(crate) memory_base: OnceCell<PointerValue<'ctx>>,
 }

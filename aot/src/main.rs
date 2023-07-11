@@ -1,3 +1,8 @@
+/*
+ * Copyright (C) 2023 韩朴宇.  All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
 use clap::Parser;
 use color_eyre::Result;
 use std::path::{Path, PathBuf};
@@ -31,7 +36,6 @@ fn run(opt: CompileOptions, input: &Path, mut output: PathBuf) -> Result<()> {
     let cg = CodeGenContext::new(opt)?;
     let extension = format.extension(EnvOs::from(&cg.triple));
     output.set_extension(extension);
-    eprintln!("> Write output to {:?}", output);
     cg.run_on(&module, &output)?;
     Ok(())
 }

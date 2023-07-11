@@ -2,6 +2,7 @@
 name = "wasm-llvm"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0 WITH LLVM-exception"
 
 [dependencies]
 inkwell = { version = "0.2.0", features = ["llvm16-0"] }
@@ -9,6 +10,7 @@ color-eyre = "0.6"
 wasmparser = "0.107"
 llvm-sys = { version = "160.0", features = ["prefer-dynamic"]}
 clap = { version = "4.3.9", features = ["derive"] }
+tempfile = "3.6.0"
 
 [build-dependencies]
 cc = "1.0"

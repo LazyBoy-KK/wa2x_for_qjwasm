@@ -1,3 +1,8 @@
+/*
+ * Copyright (C) 2023 韩朴宇.  All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
 use std::collections::HashMap;
 
 use color_eyre::{eyre::bail, Result};
@@ -147,7 +152,6 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     eprintln!("  global: {:?}", global);
                     self.globals.push(global);
                 }
-                self.module.create_globals(&self.globals)?;
             }
             Payload::ExportSection(exports) => {
                 eprintln!("Export section:");
@@ -175,7 +179,10 @@ impl<'wasm> CoreWasmContext<'wasm> {
             }
             Payload::CodeSectionStart { count, size, .. } => {
                 eprintln!("Number of function: {count}");
-                eprintln!("Size of code section: {size}")
+                eprintln!("Size of code section: {size}");
+                self.module.create_globals(&self.globals)?;
+                self.module.create_tables(&self.tables)?;
+                self.module.finish_store_setup()?;
             }
             Payload::CodeSectionEntry(code) => {
                 let locals = code.get_locals_reader()?;

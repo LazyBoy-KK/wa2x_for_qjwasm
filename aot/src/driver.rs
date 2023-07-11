@@ -1,4 +1,9 @@
-use std::path::Path;
+/*
+ * Copyright (C) 2023 韩朴宇.  All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+use std::{path::Path, process::Command};
 
 use clap::{Parser, ValueEnum};
 use color_eyre::{
@@ -46,6 +51,18 @@ pub enum EnvOs {
     Apple,
 }
 
+impl EnvOs {
+    fn host() -> EnvOs {
+        if cfg!(target_os = "windows") {
+            EnvOs::Windows
+        } else if cfg!(target_vendor = "apple") {
+            EnvOs::Apple
+        } else {
+            EnvOs::Unix
+        }
+    }
+}
+
 impl From<&TargetTriple> for EnvOs {
     fn from(value: &TargetTriple) -> Self {
         let string = value.as_str().to_string_lossy();
@@ -90,15 +107,18 @@ pub struct CodeGenContext<'ctx> {
     pub tm: TargetMachine,
     pub triple: TargetTriple,
     pub format: Format,
+    pub os: EnvOs,
 }
 
 impl<'ctx> CodeGenContext<'ctx> {
     pub fn new(opt: CompileOptions) -> Result<Self> {
         let pm = PassManager::create(());
-        let triple = if let Some(t) = &opt.target {
-            TargetTriple::create(t)
+        let (triple, os) = if let Some(t) = &opt.target {
+            let triple = TargetTriple::create(t);
+            let os = EnvOs::from(&triple);
+            (triple, os)
         } else {
-            utils::get_default_target_triple()
+            (utils::get_default_target_triple(), EnvOs::host())
         };
         let features = opt.features.unwrap_or_else(|| {
             if opt.cpu.is_none() {
@@ -128,10 +148,12 @@ impl<'ctx> CodeGenContext<'ctx> {
             tm,
             triple,
             format: opt.format,
+            os,
         })
     }
 
     pub fn run_on(&self, module: &Module<'ctx>, path: &Path) -> Result<()> {
+        eprintln!("> Run LLVM Pass on module");
         self.pm.run_on(module);
         if let Err(e) = module.verify() {
             module
@@ -139,6 +161,7 @@ impl<'ctx> CodeGenContext<'ctx> {
                 .map_err(|e| eyre!(e.to_string()))?;
             bail!("LLVM Module verfiy error: {}", e.to_string())
         }
+        eprintln!("> Write output to {:?}", path);
         match self.format {
             Format::BC => {
                 if !module.write_bitcode_to_path(path) {
@@ -157,7 +180,37 @@ impl<'ctx> CodeGenContext<'ctx> {
                 .write_to_file(module, FileType::Object, path)
                 .map_err(|e| eyre!(e.to_string()))?,
             Format::Dylib => {
-                todo!()
+                let tmpfile = tempfile::NamedTempFile::new()?;
+                self.tm
+                    .write_to_file(module, FileType::Object, tmpfile.path())
+                    .map_err(|e| eyre!(e.to_string()))?;
+                let mut cmd = match self.os {
+                    EnvOs::Unix => {
+                        let mut cmd = Command::new("ld");
+                        cmd.arg("--hash-style=gnu")
+                            .arg("--eh-frame-hdr")
+                            .arg("-shared")
+                            .arg(tmpfile.path())
+                            .arg("-o")
+                            .arg(path);
+                        cmd
+                    }
+                    EnvOs::Apple => {
+                        let mut cmd = Command::new("cc");
+                        cmd.arg("-shared")
+                            .arg(tmpfile.path())
+                            .arg("-o")
+                            .arg(path);
+                        cmd
+                    }
+                    EnvOs::Windows => {
+                        todo!("Currently, Windows is not supported")
+                    }
+                };
+                let status = cmd.status()?;
+                if !status.success() {
+                    eprintln!("link failed: {}", status)
+                }
             }
             Format::Exe => {
                 todo!()
