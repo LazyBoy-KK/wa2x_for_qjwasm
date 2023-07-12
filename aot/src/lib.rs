@@ -17,6 +17,7 @@ mod wasm;
 
 use function::{BlockFrameItem, BlockInstType, FrameValue, FunctionContext};
 use inkwell::{
+    attributes::{Attribute, AttributeLoc},
     basic_block::BasicBlock,
     builder::Builder,
     context::Context as LLVMContext,
@@ -261,13 +262,39 @@ impl<'ctx> ModuleContext<'ctx> {
             _ => todo!("multi-value"),
         }
     }
+    fn create_import_function(
+        &mut self,
+        ty: FuncType,
+        module: &'ctx str,
+        name: &'ctx str,
+    ) -> Result<()> {
+        let llvm_ty = self.map_func_ty_to_llvm(&ty);
+        let ptr = self.module.add_function(
+            &format!("{}.{}", module, name),
+            llvm_ty,
+            Some(inkwell::module::Linkage::External),
+        );
+        let nonlazybind = Attribute::get_named_enum_kind_id("nonlazybind");
+        let nonlazybind = self.ctx.create_enum_attribute(nonlazybind, 1);
+        ptr.add_attribute(AttributeLoc::Function, nonlazybind);
+        self.import_funcs.push(crate::ImportFunc {
+            module,
+            name,
+            ty,
+            ptr,
+        });
+        Ok(())
+    }
     fn create_next_function(&mut self, ty: FuncType) -> Result<()> {
         let func_ty = self.map_func_ty_to_llvm(&ty);
         let ptr = self.module.add_function(
             &format!("func{}", self.funcs.len() + self.import_funcs.len()),
             func_ty,
-            Some(inkwell::module::Linkage::External),
+            Some(inkwell::module::Linkage::Internal),
         );
+        let nonlazybind = Attribute::get_named_enum_kind_id("nonlazybind");
+        let nonlazybind = self.ctx.create_enum_attribute(nonlazybind, 1);
+        ptr.add_attribute(AttributeLoc::Function, nonlazybind);
         let block = self.ctx.append_basic_block(ptr, "entry");
         let frame_item = BlockFrameItem {
             inst: BlockInstType::Func,
@@ -317,7 +344,6 @@ impl<'ctx> ModuleContext<'ctx> {
             .skip((self.store.mode == StoreMode::FirstParam) as usize)
             .enumerate()
         {
-            eprintln!("setup local_{i} from param");
             let local_var = self
                 .builder
                 .build_alloca(param.get_type(), &format!("local_{i}"));
@@ -325,12 +351,12 @@ impl<'ctx> ModuleContext<'ctx> {
             let ty = self.current().ty.params()[i];
             self.current_mut().locals.push((local_var, ty))
         }
-        let mut i = self.current().ptr.count_params() as usize - (self.store.mode == StoreMode::FirstParam) as usize;
+        let mut i = self.current().ptr.count_params() as usize
+            - (self.store.mode == StoreMode::FirstParam) as usize;
         for l in locals.into_iter() {
             let (count, local_ty) = l?;
             for j in 0..(count as usize) {
                 let i = i + j;
-                eprintln!("setup local_{i} from local");
                 let local_llty = self.map_wasm_type(local_ty);
                 let local_var = self.builder.build_alloca(local_llty, &format!("local_{i}"));
                 self.builder.build_store(local_var, local_llty.const_zero());
@@ -529,18 +555,23 @@ impl<'ctx> ModuleContext<'ctx> {
     ) -> Result<PointerValue<'ctx>> {
         ensure!(memarg.memory == 0, "don't support multi-memory");
         let base = self.get_memory_base()?;
-        let mut offset = self
+        let offset = self
             .frame_mut()
             .pop()
             .context("get memory offset")?
             .get_i32()?;
+        let mut offset64 =
+            self.builder
+                .build_int_z_extend(offset, self.ctx.i64_type(), "addr_base");
         if memarg.offset != 0 {
-            let rhs = self.ctx.i32_type().const_int(memarg.offset, true);
-            offset = self.builder.build_int_add(offset, rhs, "add_offset");
+            // https://github.com/WebAssembly/spec/issues/648
+            // memarg.offset is added as unsigned 64bit integer on 64bit system
+            let rhs = self.ctx.i64_type().const_int(memarg.offset, false);
+            offset64 = self.builder.build_int_add(offset64, rhs, "addr_offset");
         }
         let val = unsafe {
             self.builder
-                .build_gep(self.ctx.i8_type(), base, &[offset], name)
+                .build_gep(self.ctx.i8_type(), base, &[offset64], name)
         };
         Ok(val)
     }
@@ -588,11 +619,15 @@ impl<'ctx> ModuleContext<'ctx> {
         *self.builtins.wasm_memory_grow.get_or_init(|| {
             let ret = self.ctx.i32_type();
             let ty = ret.fn_type(&[self.ctx.i32_type().into(); 1], false);
-            self.module.add_function(
+            let val = self.module.add_function(
                 "wasm_memory_grow",
                 ty,
                 Some(inkwell::module::Linkage::External),
-            )
+            );
+            let nonlazybind = Attribute::get_named_enum_kind_id("nonlazybind");
+            let nonlazybind = self.ctx.create_enum_attribute(nonlazybind, 1);
+            val.add_attribute(AttributeLoc::Function, nonlazybind);
+            val
         })
     }
     pub(crate) fn get_i32_to_i1(&mut self) -> Result<IntValue<'ctx>> {

@@ -1,12 +1,12 @@
 #![feature(lazy_cell)]
 #![feature(iterator_try_collect)]
+#![feature(const_option)]
 
 use std::{
     collections::HashMap,
     env,
     ffi::OsStr,
     marker::PhantomData,
-    num::NonZeroUsize,
     path::Path,
     ptr::null_mut,
     time::{Instant, SystemTime},
@@ -16,12 +16,18 @@ use color_eyre::{
     eyre::{bail, ensure},
     Result,
 };
-use libloading::os::unix::RTLD_LOCAL;
-use nix::sys::mman;
+#[cfg(unix)]
+use libloading::os::unix::Library;
+#[cfg(windows)]
+use libloading::os::windows::Library;
 use wasmparser::{
     DataKind, ElementItems, ElementKind, Encoding, ExternalKind, Operator, Parser, Payload,
     RefType, TypeRef,
 };
+
+mod mem;
+
+const PAGE_SIZE: usize = 2usize.pow(16u32);
 
 #[repr(C)]
 #[derive(Debug)]
@@ -48,12 +54,22 @@ impl Store {
     }
 }
 
-const PAGE_SIZE: usize = 2usize.pow(16u32);
+#[cfg(unix)]
+fn load<P: AsRef<OsStr>>(dylib: P) -> Result<Library> {
+    use libloading::os::unix::{RTLD_LOCAL, RTLD_NOW};
+    let lib = unsafe { Library::open(Some(dylib), RTLD_NOW | RTLD_LOCAL) }?;
+    Ok(lib)
+}
+
+#[cfg(windows)]
+fn load<P: AsRef<OsStr>>(dylib: P) -> Result<Library> {
+    let lib = unsafe { Library::new(dylib) }?;
+    Ok(lib)
+}
 
 fn run<P: AsRef<Path>, P2: AsRef<OsStr>>(store: &mut Store, dylib: P2, wasm: P) -> Result<()> {
-    use libloading::os::unix::{Symbol, RTLD_NOW};
     let wasm = std::fs::read(wasm)?;
-    let dylib = unsafe { libloading::os::unix::Library::open(Some(dylib), RTLD_NOW | RTLD_LOCAL) }?;
+    let dylib = load(dylib)?;
     for payload in Parser::new(0).parse_all(&wasm) {
         match payload? {
             Payload::Version { num, encoding, .. } => match encoding {
@@ -116,14 +132,19 @@ fn run<P: AsRef<Path>, P2: AsRef<OsStr>>(store: &mut Store, dylib: P2, wasm: P) 
                 for func in funcs.into_iter() {
                     let func_tyidx = func?;
                     let name = format!("func{}\0", store.module.funcs.len());
-                    let func_addr: Symbol<*const u8> = unsafe { dylib.get(name.as_bytes())? };
-                    eprintln!(
-                        "  func{} resolve to {:0x?}",
-                        store.module.funcs.len(),
-                        *func_addr
-                    );
-                    store.module.types.push(func_tyidx);
-                    store.module.funcs.push(*func_addr as u64);
+                    if let Ok(func_addr) = unsafe { dylib.get::<*const u8>(name.as_bytes()) } {
+                        eprintln!(
+                            "  func{} resolve to {:0x?}",
+                            store.module.funcs.len(),
+                            *func_addr
+                        );
+                        store.module.types.push(func_tyidx);
+                        store.module.funcs.push(*func_addr as u64);
+                    } else {
+                        eprintln!("  func{} can't resolve", store.module.funcs.len(),);
+                        store.module.types.push(func_tyidx);
+                        store.module.funcs.push(0);
+                    }
                 }
             }
             Payload::TableSection(tables) => {
@@ -151,14 +172,8 @@ fn run<P: AsRef<Path>, P2: AsRef<OsStr>>(store: &mut Store, dylib: P2, wasm: P) 
                 ensure!(memories.count() <= 1, "can't handle multi memory");
                 for mem in memories.into_iter() {
                     let mem = mem?;
-                    let initial = mem.initial as usize;
-                    let prot_flags = mman::ProtFlags::PROT_READ | mman::ProtFlags::PROT_WRITE;
-                    let mut map_flags = mman::MapFlags::MAP_ANON;
-                    map_flags |= mman::MapFlags::MAP_PRIVATE;
-                    let size = (initial * PAGE_SIZE).try_into().unwrap();
-                    let addr = unsafe { mman::mmap(None, size, prot_flags, map_flags, -1, 0) }?;
-                    store.memory_base = addr as _;
-                    store.page_num = initial as u32;
+                    store.page_num = mem.initial as u32;
+                    store.memory_base = store.setup_memory(store.page_num)?;
                     println!(
                         "  setup memory at {:0x?}, number of page: {:0x?}",
                         store.memory_base, store.page_num
@@ -219,8 +234,14 @@ fn run<P: AsRef<Path>, P2: AsRef<OsStr>>(store: &mut Store, dylib: P2, wasm: P) 
                         };
                         if let ElementItems::Functions(func) = elem.items {
                             let func: Vec<_> = func.into_iter().try_collect()?;
-                            let types: Vec<_> = func.iter().map(|&idx| store.module.types[idx as usize]).collect();
-                            let funcs: Vec<_> = func.iter().map(|&idx| store.module.funcs[idx as usize]).collect();
+                            let types: Vec<_> = func
+                                .iter()
+                                .map(|&idx| store.module.types[idx as usize])
+                                .collect();
+                            let funcs: Vec<_> = func
+                                .iter()
+                                .map(|&idx| store.module.funcs[idx as usize])
+                                .collect();
                             let start = offset as usize;
                             let end = start + func.len();
                             eprintln!("  elem: {}..{}", start, end);
@@ -261,7 +282,11 @@ fn run<P: AsRef<Path>, P2: AsRef<OsStr>>(store: &mut Store, dylib: P2, wasm: P) 
                         } else {
                             bail!("can't parse offset")
                         };
-                        eprintln!("Copy dataSction to {}..{}", offset, offset + data.data.len());
+                        eprintln!(
+                            "Copy dataSction to {}..{}",
+                            offset,
+                            offset + data.data.len()
+                        );
                         let target: &mut [u8] = unsafe {
                             std::slice::from_raw_parts_mut(
                                 store.memory_base.offset(offset as _),
@@ -282,7 +307,11 @@ fn run<P: AsRef<Path>, P2: AsRef<OsStr>>(store: &mut Store, dylib: P2, wasm: P) 
             p @ _ => todo!("unknown section: {:?}", p),
         }
     }
-    let start = *store.module.exports.get("_start").expect("module don't have _start");
+    let start = *store
+        .module
+        .exports
+        .get("_start")
+        .expect("module don't have _start");
     let start = store.module.funcs[start];
     let start: fn(&mut Store) = unsafe { std::mem::transmute(start) };
     start(store);
@@ -510,16 +539,7 @@ extern "C" fn proc_exit(_store: &mut Store, code: i32) -> ! {
 
 #[no_mangle]
 extern "C" fn wasm_memory_grow(store: &mut Store, size: u32) -> u32 {
-    let current = store.page_num;
-    let new = current + size;
-    let size = NonZeroUsize::new(new as usize * PAGE_SIZE).unwrap();
-    let prot_flags = mman::ProtFlags::PROT_READ | mman::ProtFlags::PROT_WRITE;
-    let mut map_flags = mman::MapFlags::MAP_ANON;
-    map_flags |= mman::MapFlags::MAP_PRIVATE;
-    let addr = NonZeroUsize::new(store.memory_base as usize).unwrap();
-    unsafe { mman::mmap(Some(addr), size, prot_flags, map_flags, -1, 0) }.unwrap();
-    store.page_num = new;
-    current
+    store.grow(size)
 }
 
 fn main() {
@@ -532,7 +552,7 @@ fn main() {
         module: Box::new(Module {
             types: vec![],
             funcs: vec![],
-            exports: HashMap::new()
+            exports: HashMap::new(),
         }),
         instance: Box::new(WasiState::new()),
         memory_base: null_mut(),

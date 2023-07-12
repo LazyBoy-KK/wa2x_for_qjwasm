@@ -189,6 +189,8 @@ impl<'ctx> CodeGenContext<'ctx> {
                         let mut cmd = Command::new("ld");
                         cmd.arg("--hash-style=gnu")
                             .arg("--eh-frame-hdr")
+                            .arg("-znow")
+                            .arg("-zrelro")
                             .arg("-shared")
                             .arg(tmpfile.path())
                             .arg("-o")
@@ -198,6 +200,8 @@ impl<'ctx> CodeGenContext<'ctx> {
                     EnvOs::Apple => {
                         let mut cmd = Command::new("cc");
                         cmd.arg("-shared")
+                            .arg("-undefined")
+                            .arg("dynamic_lookup")
                             .arg(tmpfile.path())
                             .arg("-o")
                             .arg(path);

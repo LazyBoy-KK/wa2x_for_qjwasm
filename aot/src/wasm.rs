@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use color_eyre::{eyre::bail, Result};
 use inkwell::context::Context as LLVMContext;
 use wasmparser::{
-    Data, Element, Encoding, Export, Global, MemoryType, Parser, Payload, Table, TypeRef,
+    Data, Element, ElementItems, Encoding, Export, ExternalKind, Global, MemoryType, Parser,
+    Payload, Table, TypeRef,
 };
 
 use crate::ModuleContext;
@@ -100,18 +101,8 @@ impl<'wasm> CoreWasmContext<'wasm> {
                         import.module, import.name, idx
                     );
                     let ty = self.module.types[idx as usize].clone();
-                    let llvm_ty = self.module.map_func_ty_to_llvm(&ty);
-                    let ptr = self.module.module.add_function(
-                        &format!("{}.{}", import.module, import.name),
-                        llvm_ty,
-                        Some(inkwell::module::Linkage::External),
-                    );
-                    self.module.import_funcs.push(crate::ImportFunc {
-                        module: import.module,
-                        name: import.name,
-                        ty,
-                        ptr,
-                    })
+                    self.module
+                        .create_import_function(ty, import.module, import.name)?;
                 }
             }
             Payload::FunctionSection(funcs) => {
@@ -159,6 +150,11 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     let export = export?;
                     eprintln!("  export: {:?}", export);
                     self.exports.push(export);
+                    if export.kind == ExternalKind::Func {
+                        self.module.funcs[(export.index as usize) - self.module.import_funcs.len()]
+                            .ptr
+                            .set_linkage(inkwell::module::Linkage::External)
+                    }
                 }
             }
             Payload::StartSection { func, .. } => {
@@ -171,6 +167,13 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 for elem in elems.into_iter() {
                     let elem = elem?;
                     eprintln!("  elem: {:?} {:?}", elem.ty, elem.range);
+                    if let ElementItems::Functions(idx) = &elem.items {
+                        for i in idx.clone() {
+                            self.module.funcs[(i? as usize) - self.module.import_funcs.len()]
+                                .ptr
+                                .set_linkage(inkwell::module::Linkage::External)
+                        }
+                    }
                     self.elems.push(elem);
                 }
             }
@@ -188,7 +191,10 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 let locals = code.get_locals_reader()?;
                 let ops = code.get_operators_reader()?;
                 self.module.compile_function(locals, ops)?;
-                eprintln!("CodeSection parsed: func{}", self.module.import_funcs.len() + self.module.current - 1);
+                eprintln!(
+                    "CodeSection parsed: func{}",
+                    self.module.import_funcs.len() + self.module.current - 1
+                );
             }
             Payload::DataSection(datas) => {
                 for data in datas.into_iter() {
