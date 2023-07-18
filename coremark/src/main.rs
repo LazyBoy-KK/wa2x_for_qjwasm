@@ -313,7 +313,7 @@ fn run<P: AsRef<Path>, P2: AsRef<OsStr>>(store: &mut Store, dylib: P2, wasm: P) 
         .get("_start")
         .expect("module don't have _start");
     let start = store.module.funcs[start];
-    let start: fn(&mut Store) = unsafe { std::mem::transmute(start) };
+    let start: extern "C-unwind" fn(&mut Store) = unsafe { std::mem::transmute(start) };
     start(store);
     Ok(())
 }
@@ -533,13 +533,22 @@ extern "C" fn fd_write(
 
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.proc_exit"]
-extern "C" fn proc_exit(_store: &mut Store, code: i32) -> ! {
-    std::process::exit(code)
+extern "C-unwind" fn proc_exit(_store: &mut Store, code: i32) -> () {
+    if code != 0 {
+        panic!("module exit with code: {code}")
+    } else {
+        std::process::exit(0)
+    }
 }
 
 #[no_mangle]
 extern "C" fn wasm_memory_grow(store: &mut Store, size: u32) -> u32 {
     store.grow(size)
+}
+
+#[no_mangle]
+extern "C-unwind" fn wasm_trap(_store: &mut Store, reason: u32) -> ! {
+    panic!("trap with code {}", reason);
 }
 
 fn main() {

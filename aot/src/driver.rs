@@ -3,7 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
  */
 
-use std::{path::Path, process::Command};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use clap::{Parser, ValueEnum};
 use color_eyre::{
@@ -18,7 +21,7 @@ use inkwell::{
     OptimizationLevel,
 };
 
-use crate::utils;
+use crate::{utils, ParserContext};
 
 #[derive(Debug, Default, Parser, Clone)]
 pub struct CompileOptions {
@@ -43,6 +46,11 @@ pub enum Format {
     Asm,
     BC,
     LL,
+}
+
+pub enum PointerWidth {
+    Bit32,
+    Bit64
 }
 
 pub enum EnvOs {
@@ -102,17 +110,16 @@ impl Format {
     }
 }
 
-pub struct CodeGenContext<'ctx> {
-    pub pm: PassManager<Module<'ctx>>,
+pub struct CodeGenContext {
+    pub pm: PassManagerBuilder,
     pub tm: TargetMachine,
     pub triple: TargetTriple,
     pub format: Format,
     pub os: EnvOs,
 }
 
-impl<'ctx> CodeGenContext<'ctx> {
+impl CodeGenContext {
     pub fn new(opt: CompileOptions) -> Result<Self> {
-        let pm = PassManager::create(());
         let (triple, os) = if let Some(t) = &opt.target {
             let triple = TargetTriple::create(t);
             let os = EnvOs::from(&triple);
@@ -140,9 +147,8 @@ impl<'ctx> CodeGenContext<'ctx> {
         let tm = target
             .create_target_machine(&triple, &cpu, &features, level, reloc_mode, code_model)
             .context("can't create target machine")?;
-        let pmb = PassManagerBuilder::create();
-        pmb.set_optimization_level(level);
-        pmb.populate_module_pass_manager(&pm);
+        let pm = PassManagerBuilder::create();
+        pm.set_optimization_level(level);
         Ok(Self {
             pm,
             tm,
@@ -152,9 +158,25 @@ impl<'ctx> CodeGenContext<'ctx> {
         })
     }
 
-    pub fn run_on(&self, module: &Module<'ctx>, path: &Path) -> Result<()> {
+    pub fn compile(&self, input: &Path, mut output: PathBuf) -> Result<()> {
+        eprintln!("> Read {:?}", input);
+        let ctx = inkwell::context::Context::create();
+        let buf = std::fs::read(&input)?;
+        let mut ctx = ParserContext::new(&ctx);
+        ctx.parse_wasm_bytes(&buf)?;
+        let module = ctx.parsing_core_wasm.as_ref().unwrap();
+        let module = &module.module.module;
+        let extension = self.format.extension(EnvOs::from(&self.triple));
+        output.set_extension(extension);
+        self.run_on(&module, &output)?;
+        Ok(())
+    }
+
+    pub fn run_on(&self, module: &Module<'_>, path: &Path) -> Result<()> {
         eprintln!("> Run LLVM Pass on module");
-        self.pm.run_on(module);
+        let pm = PassManager::create(());
+        self.pm.populate_module_pass_manager(&pm);
+        pm.run_on(module);
         if let Err(e) = module.verify() {
             module
                 .print_to_file(path)

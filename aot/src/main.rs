@@ -23,23 +23,6 @@ struct CliOptions {
     intput: Vec<PathBuf>,
 }
 
-fn run(opt: CompileOptions, input: &Path, mut output: PathBuf) -> Result<()> {
-    let ctx = inkwell::context::Context::create();
-    eprintln!("> Read {:?}", input);
-    let buf = std::fs::read(&input)?;
-    let mut ctx = ParserContext::new(&ctx);
-    ctx.parse_wasm_bytes(&buf)?;
-    let module = ctx.parsing_core_wasm.unwrap();
-    let module = module.module;
-    let module = module.module;
-    let format = opt.format;
-    let cg = CodeGenContext::new(opt)?;
-    let extension = format.extension(EnvOs::from(&cg.triple));
-    output.set_extension(extension);
-    cg.run_on(&module, &output)?;
-    Ok(())
-}
-
 fn main() {
     color_eyre::install().unwrap();
     let opt = CliOptions::parse();
@@ -49,6 +32,7 @@ fn main() {
         eprintln!("Can't write multiple output to single file");
         return;
     }
+    let cg = CodeGenContext::new(opt.compile.clone()).unwrap();
     for input in opt.intput {
         let input = input.canonicalize().unwrap();
         let mut output = opt
@@ -58,6 +42,6 @@ fn main() {
         if output.is_dir() {
             output = output.join(input.file_name().unwrap());
         }
-        run(opt.compile.clone(), &input, output).unwrap()
+        cg.compile(&input, output).unwrap();
     }
 }

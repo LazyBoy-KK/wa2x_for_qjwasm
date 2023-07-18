@@ -1,2 +1,3 @@
 _wasi_snapshot_preview1.*
 _wasm_memory_grow
+_wasm_trap

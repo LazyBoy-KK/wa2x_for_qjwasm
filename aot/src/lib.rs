@@ -47,8 +47,19 @@ pub struct ImportFunc<'ctx> {
 
 #[derive(Debug, Default)]
 pub struct Builtin<'ctx> {
-    wasm_call_indirect: OnceCell<FunctionValue<'ctx>>,
+    wasm_trap: OnceCell<FunctionValue<'ctx>>,
     wasm_memory_grow: OnceCell<FunctionValue<'ctx>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[repr(u32)]
+pub enum TrapEnum {
+    Unknown = 0,
+    MemoryOutOfBounds = 1,
+    TableOutOfBounds = 2,
+    IndirectCallToNull = 3,
+    BadSignature = 4,
+    UnreachableCodeReached = 5,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,12 +390,32 @@ impl<'ctx> ModuleContext<'ctx> {
         Ok(())
     }
 
-    pub(crate) fn build_trap(&mut self) -> Result<()> {
-        let trap = Intrinsic::find("llvm.trap").context("llvm.trap")?;
-        let trap = trap
-            .get_declaration(&self.module, &[])
-            .context("llvm.trap")?;
-        self.builder.build_call(trap, &[], "");
+    pub(crate) fn build_trap(&mut self, val: TrapEnum) -> Result<()> {
+        let trap = *self.builtins.wasm_trap.get_or_init(|| {
+            let ptr = self.ctx.i8_type().ptr_type(AddressSpace::default());
+            let ty = self
+                .ctx
+                .void_type()
+                .fn_type(&[ptr.into(), self.ctx.i32_type().into()], false);
+            let val =
+                self.module
+                    .add_function("wasm_trap", ty, Some(inkwell::module::Linkage::External));
+            let noreturn = Attribute::get_named_enum_kind_id("noreturn");
+            let noreturn = self.ctx.create_enum_attribute(noreturn, 1);
+            val.add_attribute(AttributeLoc::Function, noreturn);
+            let nonlazybind = Attribute::get_named_enum_kind_id("nonlazybind");
+            let nonlazybind = self.ctx.create_enum_attribute(nonlazybind, 1);
+            val.add_attribute(AttributeLoc::Function, nonlazybind);
+            val
+        });
+        self.builder.build_call(
+            trap,
+            &[
+                self.get_store_ptr()?.into(),
+                self.ctx.i32_type().const_int(val as u64, false).into(),
+            ],
+            "",
+        );
         self.builder.build_unreachable();
         Ok(())
     }
@@ -618,7 +649,8 @@ impl<'ctx> ModuleContext<'ctx> {
     pub(crate) fn get_wasm_memory_grow(&mut self) -> FunctionValue<'ctx> {
         *self.builtins.wasm_memory_grow.get_or_init(|| {
             let ret = self.ctx.i32_type();
-            let ty = ret.fn_type(&[self.ctx.i32_type().into(); 1], false);
+            let ptr = self.ctx.i8_type().ptr_type(AddressSpace::default());
+            let ty = ret.fn_type(&[ptr.into(), self.ctx.i32_type().into()], false);
             let val = self.module.add_function(
                 "wasm_memory_grow",
                 ty,
@@ -644,7 +676,7 @@ impl<'ctx> ModuleContext<'ctx> {
             Ok(val)
         }
     }
-    fn trap_if(&mut self, val: IntValue<'ctx>) -> Result<()> {
+    fn trap_if(&mut self, val: IntValue<'ctx>, reason: TrapEnum) -> Result<()> {
         let fail_block = self
             .ctx
             .insert_basic_block_after(self.get_basic_block(0)?, "check_fail");
@@ -654,7 +686,7 @@ impl<'ctx> ModuleContext<'ctx> {
         self.builder
             .build_conditional_branch(val, fail_block, then_block);
         self.builder.position_at_end(fail_block);
-        self.build_trap()?;
+        self.build_trap(reason)?;
         self.builder.position_at_end(then_block);
         self.get_block_frame_mut(0)?.block = then_block;
         Ok(())
@@ -1065,7 +1097,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_unreachable(&mut self) -> Self::Output {
         // FIXME: using throw
-        self.build_trap()?;
+        self.build_trap(TrapEnum::UnreachableCodeReached)?;
         self.create_unreachable_block()?;
         Ok(())
     }
@@ -1456,7 +1488,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             self.ctx.i32_type().const_int(type_index as _, false),
             "call_indirect.type_mismatch",
         );
-        self.trap_if(ty_neq)?;
+        self.trap_if(ty_neq, TrapEnum::BadSignature)?;
         let table_ptr = self
             .builder
             .build_struct_gep(self.store.ty, store, self.store.table0_ptr, "table0_ptr")
@@ -1958,9 +1990,11 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         ensure!(mem_byte == 0, "TODO");
         let size = self.frame_pop().context("memory.grow")?.get_i32()?;
         let get_func = self.get_wasm_memory_grow();
-        let func = self
-            .builder
-            .build_call(get_func, &[size.into()], "memory.grow.old");
+        let func = self.builder.build_call(
+            get_func,
+            &[self.get_store_ptr()?.into(), size.into()],
+            "memory.grow.old",
+        );
         let val = func.try_as_basic_value().expect_left("non void func");
         self.frame_push(Self::basic_value_to_frame(val, ValType::I32)?);
         Ok(())

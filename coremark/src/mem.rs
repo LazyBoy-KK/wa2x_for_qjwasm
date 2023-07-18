@@ -1,7 +1,6 @@
 use std::num::NonZeroUsize;
 
 use crate::{Store, PAGE_SIZE};
-use color_eyre::eyre::ensure;
 use color_eyre::Result;
 
 const MAX_MEM: NonZeroUsize = NonZeroUsize::new(8 * 1024 * 1024 * 1024).unwrap();
@@ -15,17 +14,7 @@ impl Store {
         let map_flags = mman::MapFlags::MAP_ANON | mman::MapFlags::MAP_PRIVATE;
         let size = (initial as usize * PAGE_SIZE).try_into().unwrap();
         let addr = unsafe { mman::mmap(None, MAX_MEM, no_flags, map_flags, -1, 0) }?;
-        let addr2 = unsafe {
-            mman::mmap(
-                Some(NonZeroUsize::new(addr as _).unwrap()),
-                size,
-                rw_flags,
-                map_flags,
-                -1,
-                0,
-            )
-        }?;
-        ensure!(addr == addr2, "Create Memory failed");
+        unsafe { mman::mprotect(addr as _, size, rw_flags) }?;
         Ok(addr as _)
     }
 

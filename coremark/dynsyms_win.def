@@ -1,4 +1,4 @@
-LIBRARY
+LIBRARY coremark.exe
 EXPORTS
     wasi_snapshot_preview1.args_sizes_get
     wasi_snapshot_preview1.args_get
@@ -12,3 +12,4 @@ EXPORTS
     wasi_snapshot_preview1.fd_write
     wasi_snapshot_preview1.proc_exit
     wasm_memory_grow
+    wasm_trap
