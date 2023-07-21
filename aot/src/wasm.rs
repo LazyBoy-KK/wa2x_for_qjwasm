@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use color_eyre::{eyre::bail, Result};
 use inkwell::context::Context as LLVMContext;
 use wasmparser::{
-    Data, Element, ElementItems, Encoding, Export, ExternalKind, Global, MemoryType, Parser,
-    Payload, Table, TypeRef,
+    Data, Element, ElementItems, Encoding, Export, Global, MemoryType, Parser, Payload, Table,
+    TypeRef,
 };
 
 use crate::ModuleContext;
@@ -58,7 +58,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
         match payload {
             Payload::Version { num, encoding, .. } => match encoding {
                 Encoding::Module => eprintln!("> WebAswembly core module version {}", num),
-                Encoding::Component => panic!("WebAssembly component version {}", num),
+                Encoding::Component => panic!("Unexpected WebAssembly component version {}", num),
             },
             Payload::TypeSection(tys) => {
                 eprintln!("Type section:");
@@ -92,17 +92,61 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 eprintln!("Import section:");
                 for import in imports.into_iter() {
                     let import = import?;
-                    let idx = match import.ty {
-                        TypeRef::Func(idx) => idx,
-                        _ => todo!("unimplemented import type"),
+                    match import.ty {
+                        TypeRef::Func(idx) => {
+                            eprintln!(
+                                "  (import \"{}\" \"{}\" (func (;{};) (type {})))",
+                                import.module,
+                                import.name,
+                                self.module.store.import_funcs.len(),
+                                idx
+                            );
+                            self.module.create_import_function(
+                                idx as usize,
+                                import.module,
+                                import.name,
+                            )?;
+                        }
+                        TypeRef::Memory(memory) => {
+                            eprint!(
+                                "  (import \"{}\" \"{}\" (memory (;0;) {}",
+                                import.module, import.name, memory.initial
+                            );
+                            if let Some(max) = memory.maximum {
+                                print!(" {}", max)
+                            }
+                            if memory.shared {
+                                print!(" shared")
+                            }
+                            println!("))");
+                            self.module.create_memory(memory, true)?;
+                        }
+                        TypeRef::Global(global) => {
+                            eprintln!(
+                                "  (import \"{}\" \"{}\" (global (;{};) (mut {}))",
+                                import.module,
+                                import.name,
+                                self.module.store.globals.len(),
+                                global.content_type.to_string().to_ascii_lowercase()
+                            );
+                            self.module.create_import_global(&global)?;
+                        }
+                        TypeRef::Table(table) => {
+                            eprint!(
+                                "  (import \"{}\" \"{}\" (table (;{};) {}",
+                                import.module,
+                                import.name,
+                                self.module.store.tables.len(),
+                                table.initial
+                            );
+                            if let Some(max) = table.maximum {
+                                print!(" {}", max)
+                            }
+                            println!(" funcref");
+                            self.module.create_import_table(&table)?;
+                        }
+                        _ => todo!("unimplemented import type: Tag"), // TODO: tag
                     };
-                    eprintln!(
-                        "  (import \"{}\" \"{}\" (type {}))",
-                        import.module, import.name, idx
-                    );
-                    let ty = self.module.types[idx as usize].clone();
-                    self.module
-                        .create_import_function(ty, import.module, import.name)?;
                 }
             }
             Payload::FunctionSection(funcs) => {
@@ -120,6 +164,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     eprintln!("  table: {:?}", table);
                     self.tables.push(table);
                 }
+                self.module.create_tables(&self.tables)?;
             }
             Payload::MemorySection(memories) => {
                 eprintln!("Memory section:");
@@ -129,7 +174,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     if self.memories.len() >= 1 {
                         todo!("unimplemented phase 1 proposal: multi memory")
                     }
-                    self.module.create_memory(mem)?;
+                    self.module.create_memory(mem, false)?;
                     self.memories.push(mem);
                 }
             }
@@ -143,18 +188,15 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     eprintln!("  global: {:?}", global);
                     self.globals.push(global);
                 }
+                self.module.create_globals(&self.globals)?;
             }
             Payload::ExportSection(exports) => {
                 eprintln!("Export section:");
                 for export in exports.into_iter() {
                     let export = export?;
                     eprintln!("  export: {:?}", export);
+                    self.module.setup_export(&export)?;
                     self.exports.push(export);
-                    if export.kind == ExternalKind::Func {
-                        self.module.funcs[(export.index as usize) - self.module.import_funcs.len()]
-                            .ptr
-                            .set_linkage(inkwell::module::Linkage::External)
-                    }
                 }
             }
             Payload::StartSection { func, .. } => {
@@ -168,8 +210,9 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     let elem = elem?;
                     eprintln!("  elem: {:?} {:?}", elem.ty, elem.range);
                     if let ElementItems::Functions(idx) = &elem.items {
+                        // FIXME: allow export while don't allow to be preemptable
                         for i in idx.clone() {
-                            self.module.funcs[(i? as usize) - self.module.import_funcs.len()]
+                            self.module.funcs[(i? as usize) - self.module.store.import_funcs.len()]
                                 .ptr
                                 .set_linkage(inkwell::module::Linkage::External)
                         }
@@ -183,8 +226,6 @@ impl<'wasm> CoreWasmContext<'wasm> {
             Payload::CodeSectionStart { count, size, .. } => {
                 eprintln!("Number of function: {count}");
                 eprintln!("Size of code section: {size}");
-                self.module.create_globals(&self.globals)?;
-                self.module.create_tables(&self.tables)?;
                 self.module.finish_store_setup()?;
             }
             Payload::CodeSectionEntry(code) => {
@@ -193,7 +234,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 self.module.compile_function(locals, ops)?;
                 eprintln!(
                     "CodeSection parsed: func{}",
-                    self.module.import_funcs.len() + self.module.current - 1
+                    self.module.store.import_funcs.len() + self.module.current - 1
                 );
             }
             Payload::DataSection(datas) => {

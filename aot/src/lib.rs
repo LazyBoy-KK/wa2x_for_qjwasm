@@ -12,9 +12,11 @@ use color_eyre::eyre::{anyhow, bail, ensure, ContextCompat, Result};
 
 mod driver;
 mod function;
+mod module;
 mod utils;
 mod wasm;
 
+use driver::PointerWidth;
 use function::{BlockFrameItem, BlockInstType, FrameValue, FunctionContext};
 use inkwell::{
     attributes::{Attribute, AttributeLoc},
@@ -23,7 +25,7 @@ use inkwell::{
     context::Context as LLVMContext,
     intrinsics::Intrinsic,
     module::Module,
-    types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, StructType},
+    types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, PointerType, StructType},
     values::{
         BasicMetadataValueEnum, BasicValueEnum, FunctionValue, IntValue, PhiValue, PointerValue,
     },
@@ -31,19 +33,13 @@ use inkwell::{
 };
 
 pub use driver::{CodeGenContext, CompileOptions, EnvOs, Format};
+use module::*;
 pub use wasm::{CoreWasmContext, ParserContext};
 use wasmparser::{
-    BlockType, BrTable, FuncType, Global, HeapType, Ieee32, Ieee64, LocalsReader, MemArg,
-    MemoryType, OperatorsReader, Table, ValType, VisitOperator, V128,
+    BlockType, BrTable, Export, ExternalKind, FuncType, Global, GlobalType, HeapType, Ieee32,
+    Ieee64, LocalsReader, MemArg, MemoryType, Operator, OperatorsReader, RefType, Table, TableType,
+    ValType, VisitOperator, V128,
 };
-
-#[derive(Debug, Clone)]
-pub struct ImportFunc<'ctx> {
-    module: &'ctx str,
-    name: &'ctx str,
-    ty: FuncType,
-    ptr: FunctionValue<'ctx>,
-}
 
 #[derive(Debug, Default)]
 pub struct Builtin<'ctx> {
@@ -64,44 +60,58 @@ pub enum TrapEnum {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreMode {
+    /// use rdi/a0 as ptr to store
     FirstParam,
+    /// use fs/tp as ptr to store
     ThreadLocal,
+    /// use gs/gp as ptr to store
     GlobalPointer,
+    /// define as global, calc by linker
     GlobalVariable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryMode {
+    /// no-check
+    Hardware,
+    Branch,
+    SoftMMU,
 }
 
 #[derive(Debug)]
 /// the index of Store struct
 struct Store<'ctx> {
-    module: u32,      // Arc<Module>
-    instance: u32,    // Box<InstanceInner>
-    memory_base: u32, // usize
-    page_num: u32,    // u32
-    globals: Vec<(u32, ValType)>,
-    table0_type: u32, // [len x i32]
-    table0_ptr: u32,  // [len x i64]
-    table0_len: u32,
+    module: u32,   // Arc<Module>
+    instance: u32, // Box<InstanceInner>
+    memory: Option<AOTMemory>,
+    globals: Vec<AOTGlobal>,
+    import_funcs: Vec<ImportFunc<'ctx>>,
+    tables: Vec<AOTTable>,
     ty: StructType<'ctx>,
-    mode: StoreMode,
+    store_mode: StoreMode,
+    memory_mode: MemoryMode,
+    pointer_width: PointerWidth,
 }
 
 impl<'ctx> Store<'ctx> {
-    fn new(ctx: &'ctx LLVMContext, mode: StoreMode) -> Self {
+    fn new(
+        ctx: &'ctx LLVMContext,
+        store_mode: StoreMode,
+        memory_mode: MemoryMode,
+        pointer_width: PointerWidth,
+    ) -> Self {
         Store {
             module: 0,
             instance: 1,
-            memory_base: 2,
-            page_num: 3,
+            memory: None,
             globals: vec![],
-            table0_type: 0,
-            table0_ptr: 0,
-            table0_len: 0,
+            tables: vec![],
+            import_funcs: vec![],
             ty: ctx.opaque_struct_type("Store"),
-            mode,
+            store_mode,
+            memory_mode,
+            pointer_width,
         }
-    }
-    fn next_index(&self) -> u32 {
-        (4 + self.globals.len() + if self.table0_len != 0 { 2 } else { 0 }) as u32
     }
 }
 
@@ -110,7 +120,6 @@ pub struct ModuleContext<'ctx> {
     pub module: Module<'ctx>,
     pub(crate) builder: Builder<'ctx>,
     pub(crate) types: Vec<FuncType>,
-    pub(crate) import_funcs: Vec<ImportFunc<'ctx>>,
     pub(crate) funcs: Vec<FunctionContext<'ctx>>,
     pub(crate) store: Store<'ctx>,
     pub(crate) current: usize,
@@ -154,13 +163,18 @@ impl<'ctx> ModuleContext<'ctx> {
     fn new(ctx: &'ctx LLVMContext, module_name: String) -> Self {
         let module = ctx.create_module(&module_name);
         let builder = ctx.create_builder();
-        let store = Store::new(ctx, StoreMode::FirstParam);
+        // FIXME: check mode
+        let store = Store::new(
+            ctx,
+            StoreMode::FirstParam,
+            MemoryMode::Hardware,
+            PointerWidth::Bit64,
+        );
         Self {
             ctx,
             module,
             builder,
             types: vec![],
-            import_funcs: vec![],
             funcs: vec![],
             store,
             current: 0,
@@ -178,13 +192,316 @@ impl<'ctx> ModuleContext<'ctx> {
             Ref(_) => todo!("ref"),
         }
     }
+    fn need_indirect_call(module: &'ctx str) -> bool {
+        module != "wasi_snapshot_preview1"
+    }
+    fn create_import_function(
+        &mut self,
+        ty: usize,
+        module: &'ctx str,
+        name: &'ctx str,
+    ) -> Result<()> {
+        let ty = self.types[ty].clone();
+        let llvm_ty = self.map_func_ty_to_llvm(&ty);
+        let indirect = Self::need_indirect_call(module);
+        let ptr = if indirect {
+            self.module.add_function(
+                &format!("{}.{}", module, name),
+                llvm_ty,
+                Some(inkwell::module::Linkage::Private),
+            )
+        } else {
+            let ptr = self.module.add_function(
+                &format!("{}.{}", module, name),
+                llvm_ty,
+                Some(inkwell::module::Linkage::External),
+            );
+            let nonlazybind = Attribute::get_named_enum_kind_id("nonlazybind");
+            let nonlazybind = self.ctx.create_enum_attribute(nonlazybind, 1);
+            ptr.add_attribute(AttributeLoc::Function, nonlazybind);
+            ptr
+        };
+        self.store.import_funcs.push(ImportFunc {
+            ty,
+            indirect,
+            index: 0,
+            ptr,
+        });
+        Ok(())
+    }
+    fn create_memory(&mut self, mem: MemoryType, import: bool) -> Result<()> {
+        ensure!(!mem.memory64, "memory64 is not supported");
+        ensure!(self.store.memory.is_none(), "multi-memory is not supported");
+        let vis = if mem.shared {
+            MemoryVisibility::Shared
+        } else if import {
+            MemoryVisibility::Export // reset if export
+        } else {
+            MemoryVisibility::Private
+        };
+        self.store.memory = Some(AOTMemory {
+            memory_base: 0,
+            page_num: 0,
+            vis,
+        });
+        Ok(())
+    }
+    pub(crate) fn create_import_global(&mut self, global: &GlobalType) -> Result<()> {
+        ensure!(
+            self.store.ty.is_opaque(),
+            "can't change global after setup store"
+        );
+        if global.mutable {
+            self.store.globals.push(AOTGlobal::Mut(StoreGlobal {
+                index: 0,
+                ty: global.content_type,
+                indirect: true,
+            }));
+        } else {
+            self.store.globals.push(AOTGlobal::ConstImport(StoreGlobal {
+                index: 0,
+                ty: global.content_type,
+                indirect: false,
+            }));
+        }
+        Ok(())
+    }
+    pub(crate) fn create_globals<'module>(&mut self, globals: &[Global<'module>]) -> Result<()> {
+        ensure!(
+            self.store.ty.is_opaque(),
+            "can't change global after setup store"
+        );
+        for (index, global) in globals.into_iter().enumerate() {
+            if !global.ty.mutable {
+                let op = global.init_expr.get_operators_reader().read()?;
+                let ty = global.ty.content_type;
+                let val = match op {
+                    Operator::I32Const { value } if ty == ValType::I32 => Val::I32(value),
+                    Operator::I64Const { value } if ty == ValType::I64 => Val::I64(value),
+                    Operator::F32Const { value } if ty == ValType::F32 => {
+                        Val::F32(f32::from_bits(value.bits()))
+                    }
+                    Operator::F64Const { value } if ty == ValType::F64 => {
+                        Val::I64(f64::from_bits(value.bits()))
+                    }
+                    Operator::V128Const { value } if ty == ValType::V128 => todo!("v128"),
+                    Operator::RefNull { hty } => todo!("ref"),
+                    Operator::RefFunc { function_index } => todo!("ref"),
+                    _ => bail!("Invalid const expression"),
+                };
+                self.store.globals.push(AOTGlobal::Const(val))
+            } else {
+                self.store.globals.push(AOTGlobal::Mut(StoreGlobal {
+                    index: 0, // set in finish_store_setup
+                    ty: global.ty.content_type,
+                    indirect: false, // set if export
+                }));
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn create_import_table<'module>(&mut self, table: &TableType) -> Result<()> {
+        ensure!(
+            self.store.ty.is_opaque(),
+            "can't change global after setup store"
+        );
+        ensure!(
+            table.element_type == RefType::FUNCREF,
+            "only funcref is supported"
+        );
+        self.store.tables.push(AOTTable {
+            types: 0,
+            ptrs: 0,
+            len: 0,
+            indirect: true,
+            initial: table.initial,
+        });
+        Ok(())
+    }
+    pub(crate) fn create_tables<'module>(&mut self, tables: &[Table<'module>]) -> Result<()> {
+        ensure!(
+            self.store.ty.is_opaque(),
+            "can't change global after setup store"
+        );
+        for table in tables {
+            ensure!(
+                table.ty.element_type == RefType::FUNCREF,
+                "only funcref is supported"
+            );
+            let resizable = table.ty.maximum != Some(table.ty.initial); // reset if table.grow is used
+            self.store.tables.push(AOTTable {
+                types: 0,
+                ptrs: 0,
+                len: 0,
+                indirect: resizable,
+                initial: table.ty.initial,
+            })
+        }
+        Ok(())
+    }
+    pub fn setup_export<'module>(&mut self, export: &Export<'module>) -> Result<()> {
+        let index = export.index as usize;
+        match export.kind {
+            ExternalKind::Func => {
+                ensure!(
+                    index >= self.store.import_funcs.len(),
+                    "Can't export import function"
+                );
+                let index = index - self.store.import_funcs.len();
+                ensure!(
+                    index < self.funcs.len(),
+                    "export function index out of bound"
+                );
+                // FIXME: allow export while don't allow to be preemptable
+                self.funcs[(export.index as usize) - self.store.import_funcs.len()]
+                    .ptr
+                    .set_linkage(inkwell::module::Linkage::External)
+            }
+            ExternalKind::Memory => {
+                ensure!(index == 0, "multi-memory is not supported");
+                ensure!(self.store.memory.is_some(), "memory is not exist");
+                // let old_vis = self.store.memory.as_ref().unwrap().vis;
+                // if old_vis == MemoryVisibility::Private {
+                // self.store.memory.as_mut().unwrap().vis = MemoryVisibility::Export;
+                // }
+                // FIXME: handle this???
+            }
+            ExternalKind::Global => {
+                ensure!(
+                    index < self.store.globals.len(),
+                    "export global index out of bound"
+                );
+                if let AOTGlobal::Mut(global) = &mut self.store.globals[index] {
+                    global.indirect = true;
+                }
+            }
+            ExternalKind::Table => {
+                ensure!(
+                    index < self.store.tables.len(),
+                    "export table index out of bound"
+                );
+                self.store.tables[index].indirect = true;
+            }
+            _ => bail!("Tag is not supported"),
+        }
+        Ok(())
+    }
+    fn ptr_ty(&self) -> PointerType<'ctx> {
+        self.ctx.i8_type().ptr_type(AddressSpace::default())
+    }
+    pub fn finish_store_setup(&mut self) -> Result<()> {
+        ensure!(self.store.ty.is_opaque(), "can't setup store again");
+        let i64_ty = self.ctx.i64_type();
+        let i32_ty = self.ctx.i32_type();
+        let ptr_ty = self.ptr_ty();
+        let mut types = vec![ptr_ty.into(), ptr_ty.into()];
+        let mut base = if let Some(mem) = &mut self.store.memory {
+            if self.store.memory_mode != MemoryMode::SoftMMU {
+                mem.memory_base = 2;
+                mem.page_num = 3;
+                types.push(ptr_ty.into());
+                match mem.vis {
+                    MemoryVisibility::Private => types.push(i32_ty.into()),
+                    _ => types.push(ptr_ty.into()),
+                }
+                3u32
+            } else {
+                mem.memory_base = u32::MAX;
+                mem.page_num = 2;
+                types.push(ptr_ty.into());
+                match mem.vis {
+                    MemoryVisibility::Private => types.push(i32_ty.into()),
+                    _ => types.push(ptr_ty.into()),
+                }
+                2u32
+            }
+        } else {
+            eprintln!("warning: memory is not exsit");
+            1
+        };
+        let mut globals = std::mem::take(&mut self.store.globals);
+        for g in &mut globals {
+            match g {
+                AOTGlobal::Mut(global) => {
+                    base += 1;
+                    global.index = base;
+                    if global.indirect {
+                        types.push(ptr_ty.into())
+                    } else {
+                        types.push(self.map_wasm_type(global.ty))
+                    }
+                }
+                AOTGlobal::Const(val) => {}
+                AOTGlobal::ConstImport(global) => {
+                    base += 1;
+                    global.index = base;
+                    types.push(self.map_wasm_type(global.ty));
+                }
+            }
+        }
+        self.store.globals = globals;
+        for impfunc in &mut self.store.import_funcs {
+            if impfunc.indirect {
+                base += 1;
+                impfunc.index = base;
+            }
+        }
+        for table in &mut self.store.tables {
+            table.types = base + 1;
+            table.ptrs = base + 2;
+            if table.indirect {
+                table.len = base + 3;
+                base += 3;
+                types.push(ptr_ty.into());
+                types.push(ptr_ty.into());
+                types.push(ptr_ty.into());
+            } else {
+                base += 2;
+                types.push(i32_ty.array_type(table.initial).into());
+                types.push(ptr_ty.array_type(table.initial).into());
+            }
+        }
+        self.store.ty.set_body(&types, false);
+        for (idx, impfunc) in self.store.import_funcs.iter().enumerate() {
+            if impfunc.indirect {
+                let basic_block = self.ctx.append_basic_block(impfunc.ptr, "entry");
+                self.builder.position_at_end(basic_block);
+                let ptr =
+                    self.build_get_store(impfunc.index, &format!("import_func{}_addr", idx))?;
+                let func_ptr = self
+                    .builder
+                    .build_load(self.ptr_ty(), ptr, &format!("import_func{}", idx))
+                    .into_pointer_value();
+                let ty = &impfunc.ty;
+                let args: Vec<_> = impfunc
+                    .ptr
+                    .get_params()
+                    .into_iter()
+                    .map(|b| b.into())
+                    .collect();
+                let val =
+                    self.builder
+                        .build_indirect_call(impfunc.ptr.get_type(), ptr, &args, "call");
+                if !ty.results().is_empty() {
+                    let val = val.try_as_basic_value().expect_left("non void func");
+                    self.builder.build_return(Some(&val));
+                } else {
+                    self.builder.build_return(None);
+                }
+            }
+        }
+        Ok(())
+    }
     fn get_store_ptr(&self) -> Result<PointerValue<'ctx>> {
-        Ok(self
-            .current()
-            .ptr
-            .get_first_param()
-            .context("first param")?
-            .into_pointer_value())
+        match self.store.store_mode {
+            StoreMode::FirstParam => Ok(self
+                .current()
+                .ptr
+                .get_first_param()
+                .context("first param")?
+                .into_pointer_value()),
+            _ => todo!(),
+        }
     }
     fn build_get_store(&self, index: u32, name: &str) -> Result<PointerValue<'ctx>> {
         let store_ptr = self.get_store_ptr()?;
@@ -193,57 +510,8 @@ impl<'ctx> ModuleContext<'ctx> {
             .build_struct_gep(store_type, store_ptr, index, name)
             .map_err(|_| anyhow!("get_store index out of bound"))
     }
-    pub(crate) fn create_globals<'module>(&mut self, globals: &[Global<'module>]) -> Result<()> {
-        ensure!(
-            self.store.table0_len == 0,
-            "must create globals before tables"
-        );
-        ensure!(
-            self.store.ty.is_opaque(),
-            "can't change global after setup store"
-        );
-        let base = self.store.next_index();
-        for (index, global) in globals.into_iter().enumerate() {
-            let ty = global.ty.content_type;
-            self.store.globals.push((base + index as u32, ty));
-        }
-        Ok(())
-    }
-    pub(crate) fn create_tables<'module>(&mut self, tables: &[Table<'module>]) -> Result<()> {
-        ensure!(
-            self.store.ty.is_opaque(),
-            "can't change global after setup store"
-        );
-        ensure!(tables.len() <= 1, "reference-types: multi-table is WIP");
-        if tables.len() == 0 {
-            return Ok(());
-        }
-        let len = if let Some(len) = tables[0].ty.maximum {
-            len
-        } else {
-            eprintln!("Warning: table don't have a maximum size");
-            tables[0].ty.initial
-        };
-        let base = self.store.next_index();
-        self.store.table0_type = base;
-        self.store.table0_ptr = base + 1;
-        self.store.table0_len = len;
-        Ok(())
-    }
-    fn get_global(&self, index: u32) -> Result<(PointerValue<'ctx>, ValType)> {
-        let (struct_index, ty) = self
-            .store
-            .globals
-            .get(index as usize)
-            .context("get global")?;
-        let ptr = self.build_get_store(*struct_index, &format!("global{}_ptr", index))?;
-        Ok((ptr, *ty))
-    }
-    fn create_memory(&mut self, _mem: MemoryType) -> Result<()> {
-        // FIXME: check this again!
-        Ok(())
-    }
     fn get_memory_base(&mut self) -> Result<PointerValue<'ctx>> {
+        // set in compile_function
         if let Some(p) = self.current().memory_base.get() {
             return Ok(*p);
         }
@@ -252,9 +520,8 @@ impl<'ctx> ModuleContext<'ctx> {
     fn map_func_ty_to_llvm(&self, ty: &FuncType) -> FunctionType<'ctx> {
         use wasmparser::ValType::*;
         let mut params = vec![];
-        if self.store.mode == StoreMode::FirstParam {
-            let ty = self.ctx.i8_type().ptr_type(AddressSpace::default());
-            params.push(BasicMetadataTypeEnum::PointerType(ty))
+        if self.store.store_mode == StoreMode::FirstParam {
+            params.push(self.ptr_ty().into())
         }
         params.extend(
             ty.params()
@@ -273,33 +540,10 @@ impl<'ctx> ModuleContext<'ctx> {
             _ => todo!("multi-value"),
         }
     }
-    fn create_import_function(
-        &mut self,
-        ty: FuncType,
-        module: &'ctx str,
-        name: &'ctx str,
-    ) -> Result<()> {
-        let llvm_ty = self.map_func_ty_to_llvm(&ty);
-        let ptr = self.module.add_function(
-            &format!("{}.{}", module, name),
-            llvm_ty,
-            Some(inkwell::module::Linkage::External),
-        );
-        let nonlazybind = Attribute::get_named_enum_kind_id("nonlazybind");
-        let nonlazybind = self.ctx.create_enum_attribute(nonlazybind, 1);
-        ptr.add_attribute(AttributeLoc::Function, nonlazybind);
-        self.import_funcs.push(crate::ImportFunc {
-            module,
-            name,
-            ty,
-            ptr,
-        });
-        Ok(())
-    }
     fn create_next_function(&mut self, ty: FuncType) -> Result<()> {
         let func_ty = self.map_func_ty_to_llvm(&ty);
         let ptr = self.module.add_function(
-            &format!("func{}", self.funcs.len() + self.import_funcs.len()),
+            &format!("func{}", self.funcs.len() + self.store.import_funcs.len()),
             func_ty,
             Some(inkwell::module::Linkage::Internal),
         );
@@ -323,22 +567,6 @@ impl<'ctx> ModuleContext<'ctx> {
         });
         Ok(())
     }
-    pub fn finish_store_setup(&mut self) -> Result<()> {
-        ensure!(self.store.ty.is_opaque(), "can't setup store again");
-        let i64_ty = self.ctx.i64_type().into();
-        let i32_ty = self.ctx.i32_type().into();
-        let mut types = vec![i64_ty, i64_ty, i64_ty, i32_ty];
-        for (_, global) in &self.store.globals {
-            types.push(self.map_wasm_type(*global))
-        }
-        if self.store.table0_len > 0 {
-            types.push(self.ctx.i32_type().array_type(self.store.table0_len).into());
-            types.push(self.ctx.i64_type().array_type(self.store.table0_len).into());
-        }
-        self.store.ty.set_body(&types, false);
-        eprintln!("store: {:?}", self.store);
-        Ok(())
-    }
     fn compile_function(
         &mut self,
         locals: LocalsReader<'ctx>,
@@ -352,7 +580,7 @@ impl<'ctx> ModuleContext<'ctx> {
             .ptr
             .get_params()
             .into_iter()
-            .skip((self.store.mode == StoreMode::FirstParam) as usize)
+            .skip((self.store.store_mode == StoreMode::FirstParam) as usize)
             .enumerate()
         {
             let local_var = self
@@ -363,7 +591,7 @@ impl<'ctx> ModuleContext<'ctx> {
             self.current_mut().locals.push((local_var, ty))
         }
         let mut i = self.current().ptr.count_params() as usize
-            - (self.store.mode == StoreMode::FirstParam) as usize;
+            - (self.store.store_mode == StoreMode::FirstParam) as usize;
         for l in locals.into_iter() {
             let (count, local_ty) = l?;
             for j in 0..(count as usize) {
@@ -375,14 +603,18 @@ impl<'ctx> ModuleContext<'ctx> {
             }
             i += count as usize;
         }
-        let mem_base_ptr = self.build_get_store(self.store.memory_base, "memory_base_ptr")?;
-        let val = self
-            .builder
-            .build_load(self.ctx.i64_type(), mem_base_ptr, "memory_base_val")
-            .into_int_value();
-        let ptr_ty = self.ctx.i8_type().ptr_type(AddressSpace::default());
-        let val = self.builder.build_int_to_ptr(val, ptr_ty, "memory_base");
-        self.current_mut().memory_base.set(val).unwrap();
+        if let Some(mem) = &self.store.memory {
+            if self.store.memory_mode != MemoryMode::SoftMMU {
+                let mem_base_ptr = self.build_get_store(mem.memory_base, "memory_base_ptr")?;
+                let val = self
+                    .builder
+                    .build_load(self.ptr_ty(), mem_base_ptr, "memory_base")
+                    .into_pointer_value();
+                self.current_mut().memory_base.set(val).unwrap();
+            } else {
+                todo!("SoftMMU is WIP")
+            }
+        }
         while !ops.eof() {
             ops.visit_operator(self)??;
         }
@@ -392,11 +624,10 @@ impl<'ctx> ModuleContext<'ctx> {
 
     pub(crate) fn build_trap(&mut self, val: TrapEnum) -> Result<()> {
         let trap = *self.builtins.wasm_trap.get_or_init(|| {
-            let ptr = self.ctx.i8_type().ptr_type(AddressSpace::default());
             let ty = self
                 .ctx
                 .void_type()
-                .fn_type(&[ptr.into(), self.ctx.i32_type().into()], false);
+                .fn_type(&[self.ptr_ty().into(), self.ctx.i32_type().into()], false);
             let val =
                 self.module
                     .add_function("wasm_trap", ty, Some(inkwell::module::Linkage::External));
@@ -582,9 +813,13 @@ impl<'ctx> ModuleContext<'ctx> {
     pub(crate) fn get_memory_ptr(
         &mut self,
         memarg: &MemArg,
+        size: u32,
         name: &str,
     ) -> Result<PointerValue<'ctx>> {
         ensure!(memarg.memory == 0, "don't support multi-memory");
+        if self.store.memory_mode != MemoryMode::Hardware {
+            todo!("{:?} is WIP", self.store.memory_mode)
+        }
         let base = self.get_memory_base()?;
         let offset = self
             .frame_mut()
@@ -649,8 +884,7 @@ impl<'ctx> ModuleContext<'ctx> {
     pub(crate) fn get_wasm_memory_grow(&mut self) -> FunctionValue<'ctx> {
         *self.builtins.wasm_memory_grow.get_or_init(|| {
             let ret = self.ctx.i32_type();
-            let ptr = self.ctx.i8_type().ptr_type(AddressSpace::default());
-            let ty = ret.fn_type(&[ptr.into(), self.ctx.i32_type().into()], false);
+            let ty = ret.fn_type(&[self.ptr_ty().into(), self.ctx.i32_type().into()], false);
             let val = self.module.add_function(
                 "wasm_memory_grow",
                 ty,
@@ -1421,11 +1655,11 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_call(&mut self, function_index: u32) -> Self::Output {
-        let (ptr, ty) = if (function_index as usize) < self.import_funcs.len() {
-            let func = &self.import_funcs[function_index as usize];
+        let (ptr, ty) = if (function_index as usize) < self.store.import_funcs.len() {
+            let func = &self.store.import_funcs[function_index as usize];
             (func.ptr, func.ty.clone())
-        } else if (function_index as usize) < self.import_funcs.len() + self.funcs.len() {
-            let real_func = function_index as usize - self.import_funcs.len();
+        } else if (function_index as usize) < self.store.import_funcs.len() + self.funcs.len() {
+            let real_func = function_index as usize - self.store.import_funcs.len();
             let func = &self.funcs[real_func];
             (func.ptr, func.ty.clone())
         } else {
@@ -1443,7 +1677,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             };
             args.push(val)
         }
-        if self.store.mode == StoreMode::FirstParam {
+        if self.store.store_mode == StoreMode::FirstParam {
             let store = self.get_store_ptr()?.into();
             args.push(store)
         }
@@ -1463,18 +1697,53 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         table_byte: u8,
     ) -> Self::Output {
         let val = self.frame_pop().context("call_indirect")?.get_i32()?;
-        // FIXME: support multi-table: use table_index
         // FIXME: what's table_byte
         let store = self.get_store_ptr()?;
-        let table_type = self
+        let table_index = table_index as usize;
+        ensure!(
+            table_index < self.store.tables.len(),
+            "table index out of bound"
+        );
+        let table = self.store.tables[table_index].clone();
+        let len = if table.indirect {
+            let ptr = self.build_get_store(table.len, &format!("table{}_len_ptr", table_index))?;
+            let val = self.builder.build_load(
+                self.ctx.i32_type(),
+                ptr,
+                &format!("table{}_len", table_index),
+            );
+            val.into_int_value()
+        } else {
+            self.ctx.i32_type().const_int(table.initial as _, false)
+        };
+        let outofbound =
+            self.builder
+                .build_int_compare(IntPredicate::UGE, val, len, "table_outofbound");
+        self.trap_if(outofbound, TrapEnum::TableOutOfBounds)?;
+        let mut table_type = self
             .builder
-            .build_struct_gep(self.store.ty, store, self.store.table0_type, "table0_type")
+            .build_struct_gep(
+                self.store.ty,
+                store,
+                table.types,
+                &format!("table{}_type_ptr", table_index),
+            )
             .map_err(|_| anyhow!("table index out of bound"))?;
+        if table.indirect {
+            table_type = self
+                .builder
+                .build_load(
+                    self.ptr_ty(),
+                    table_type,
+                    &format!("table{}_resizable_type_ptr", table_index),
+                )
+                .into_pointer_value();
+        }
         let type_ptr = unsafe {
-            self.builder.build_in_bounds_gep(
-                self.ctx.i32_type().array_type(self.store.table0_len),
+            self.builder.build_gep(
+                self.ctx.i32_type(),
                 table_type,
-                &[self.ctx.i32_type().const_zero(), val],
+                &[val],
                 "call_indirect.ty.ptr",
             )
         };
@@ -1489,27 +1758,37 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             "call_indirect.type_mismatch",
         );
         self.trap_if(ty_neq, TrapEnum::BadSignature)?;
-        let table_ptr = self
+        let mut table_ptr = self
             .builder
-            .build_struct_gep(self.store.ty, store, self.store.table0_ptr, "table0_ptr")
+            .build_struct_gep(
+                self.store.ty,
+                store,
+                table.ptrs,
+                &format!("table{}_ptr_addr", table_index),
+            )
             .map_err(|_| anyhow!("table index out of bound"))?;
+        if table.indirect {
+            table_ptr = self
+                .builder
+                .build_load(
+                    self.ptr_ty(),
+                    table_ptr,
+                    &format!("table{}_resizable_ptr_addr", table_index),
+                )
+                .into_pointer_value();
+        }
         let func_ptr = unsafe {
-            self.builder.build_in_bounds_gep(
-                self.ctx.i64_type().array_type(self.store.table0_len),
+            self.builder.build_gep(
+                self.ptr_ty(),
                 table_ptr,
-                &[self.ctx.i32_type().const_zero(), val],
-                "call_indirect.func.ptr",
+                &[val],
+                &format!("table{}_ptr", table_index),
             )
         };
-        let func_ptr_val = self
+        let function_pointer = self
             .builder
-            .build_load(self.ctx.i64_type(), func_ptr, "call_indirect.func.ptr")
-            .into_int_value();
-        let function_pointer = self.builder.build_int_to_ptr(
-            func_ptr_val,
-            self.ctx.i8_type().ptr_type(AddressSpace::default()),
-            "call_indirect.func",
-        );
+            .build_load(self.ptr_ty(), func_ptr, "call_indirect.func_ptr")
+            .into_pointer_value();
         let mut args = vec![];
         let ty = self.types[type_index as usize].to_owned();
         for param in ty.params() {
@@ -1519,11 +1798,11 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                 FrameValue::I64(int) => BasicMetadataValueEnum::IntValue(int),
                 FrameValue::F32(float) => BasicMetadataValueEnum::FloatValue(float),
                 FrameValue::F64(float) => BasicMetadataValueEnum::FloatValue(float),
-                _ => todo!("unimplement: refer"),
+                _ => todo!("unimplement: ref"),
             };
             args.push(val)
         }
-        if self.store.mode == StoreMode::FirstParam {
+        if self.store.store_mode == StoreMode::FirstParam {
             let store = self.get_store_ptr()?.into();
             args.push(store)
         }
@@ -1626,26 +1905,65 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_global_get(&mut self, index: u32) -> Self::Output {
-        let (global, ty) = self.get_global(index)?;
-        let val = self
-            .builder
-            .build_load(self.map_wasm_type(ty), global, "global.get");
-        self.frame_push(Self::basic_value_to_frame(val, ty)?);
+        match self
+            .store
+            .globals
+            .get(index as usize)
+            .context("global.get")?
+        {
+            AOTGlobal::Const(g) => {
+                let val = g.to_frame_value(&self.ctx);
+                self.frame_push(val);
+            }
+            AOTGlobal::Mut(g) | AOTGlobal::ConstImport(g) => {
+                let mut ptr = self.build_get_store(g.index, &format!("global{}_ptr", index))?;
+                let ty = g.ty;
+                if g.indirect {
+                    ptr = self
+                        .builder
+                        .build_load(self.ptr_ty(), ptr, &format!("global{}_export_ptr", index))
+                        .into_pointer_value();
+                }
+                let val = self
+                    .builder
+                    .build_load(self.map_wasm_type(ty), ptr, "global.get");
+                self.frame_push(Self::basic_value_to_frame(val, ty)?);
+            }
+        }
         Ok(())
     }
 
     fn visit_global_set(&mut self, index: u32) -> Self::Output {
         let val = self.frame_pop().context("global.set")?;
-        let (global, global_ty) = self.get_global(index)?;
-        ensure!(val.ty() == global_ty, "mismatch type");
-        self.builder.build_store(global, val.into_val());
+        match self
+            .store
+            .globals
+            .get(index as usize)
+            .context("global.get")?
+        {
+            AOTGlobal::Const(_) | AOTGlobal::ConstImport(_) => {
+                bail!("Can't set const global")
+            }
+            AOTGlobal::Mut(g) => {
+                let mut ptr = self.build_get_store(g.index, &format!("global{}_ptr", index))?;
+                let ty = g.ty;
+                if g.indirect {
+                    ptr = self
+                        .builder
+                        .build_load(self.ptr_ty(), ptr, &format!("global{}_export_ptr", index))
+                        .into_pointer_value();
+                }
+                ensure!(val.ty() == ty, "mismatch type");
+                self.builder.build_store(ptr, val.into_val());
+            }
+        }
         Ok(())
     }
 
     //    2.4.7. Memory Instructions
 
     fn visit_i32_load(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, "i32.load.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 4, "i32.load.ptr")?;
         let val = self
             .builder
             .build_load(self.ctx.i32_type(), ptr, "i32.load");
@@ -1661,7 +1979,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_load(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, "i64.load.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 8, "i64.load.ptr")?;
         let val = self
             .builder
             .build_load(self.ctx.i64_type(), ptr, "i64.load");
@@ -1677,7 +1995,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_load(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, "f32.load.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 4, "f32.load.ptr")?;
         let val = self
             .builder
             .build_load(self.ctx.f32_type(), ptr, "f32.load");
@@ -1693,7 +2011,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_load(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, "f64.load.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 8, "f64.load.ptr")?;
         let val = self
             .builder
             .build_load(self.ctx.f64_type(), ptr, "f64.load");
@@ -1709,7 +2027,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_load8_s(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, "i32.load.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 1, "i32.load.ptr")?;
         let val = self.builder.build_load(self.ctx.i8_type(), ptr, "load8");
         self.get_block_frame(0)?
             .block
@@ -1727,7 +2045,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_load8_u(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, "i32.load.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 1, "i32.load.ptr")?;
         let val = self.builder.build_load(self.ctx.i8_type(), ptr, "load8");
         self.get_block_frame(0)?
             .block
@@ -1745,7 +2063,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_load16_s(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, "i32.load.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 2, "i32.load.ptr")?;
         let val = self.builder.build_load(self.ctx.i16_type(), ptr, "load16");
         self.get_block_frame(0)?
             .block
@@ -1763,7 +2081,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_load16_u(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, "i32.load.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 2, "i32.load.ptr")?;
         let val = self.builder.build_load(self.ctx.i16_type(), ptr, "load16");
         self.get_block_frame(0)?
             .block
@@ -1781,7 +2099,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_load8_s(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, "i64.load.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 1, "i64.load.ptr")?;
         let val = self.builder.build_load(self.ctx.i8_type(), ptr, "load8");
         self.get_block_frame(0)?
             .block
@@ -1799,7 +2117,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_load8_u(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, "i64.load.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 1, "i64.load.ptr")?;
         let val = self.builder.build_load(self.ctx.i8_type(), ptr, "load8");
         self.get_block_frame(0)?
             .block
@@ -1817,7 +2135,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_load16_s(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, "i64.load.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 2, "i64.load.ptr")?;
         let val = self.builder.build_load(self.ctx.i16_type(), ptr, "load16");
         self.get_block_frame(0)?
             .block
@@ -1835,7 +2153,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_load16_u(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, "i64.load.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 2, "i64.load.ptr")?;
         let val = self.builder.build_load(self.ctx.i16_type(), ptr, "load16");
         self.get_block_frame(0)?
             .block
@@ -1853,7 +2171,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_load32_s(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, "i64.load.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 4, "i64.load.ptr")?;
         let val = self.builder.build_load(self.ctx.i32_type(), ptr, "load32");
         self.get_block_frame(0)?
             .block
@@ -1871,7 +2189,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_load32_u(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, "i64.load.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 4, "i64.load.ptr")?;
         let val = self.builder.build_load(self.ctx.i32_type(), ptr, "load32");
         self.get_block_frame(0)?
             .block
@@ -1890,7 +2208,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_i32_store(&mut self, memarg: MemArg) -> Self::Output {
         let val = self.frame_pop().context("i32.store")?.get_i32()?;
-        let ptr = self.get_memory_ptr(&memarg, "i32.store.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 4, "i32.store.ptr")?;
         let inst = self.builder.build_store(ptr, val);
         inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
         Ok(())
@@ -1898,7 +2216,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_i64_store(&mut self, memarg: MemArg) -> Self::Output {
         let val = self.frame_pop().context("i64.store")?.get_i64()?;
-        let ptr = self.get_memory_ptr(&memarg, "i64.store.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 8, "i64.store.ptr")?;
         let inst = self.builder.build_store(ptr, val);
         inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
         Ok(())
@@ -1906,7 +2224,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_f32_store(&mut self, memarg: MemArg) -> Self::Output {
         let val = self.frame_pop().context("f32.store")?.get_f32()?;
-        let ptr = self.get_memory_ptr(&memarg, "f32.store.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 4, "f32.store.ptr")?;
         let inst = self.builder.build_store(ptr, val);
         inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
         Ok(())
@@ -1914,7 +2232,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_f64_store(&mut self, memarg: MemArg) -> Self::Output {
         let val = self.frame_pop().context("f64.store")?.get_f64()?;
-        let ptr = self.get_memory_ptr(&memarg, "f64.store.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 8, "f64.store.ptr")?;
         let inst = self.builder.build_store(ptr, val);
         inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
         Ok(())
@@ -1925,7 +2243,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self
             .builder
             .build_int_cast(val, self.ctx.i8_type(), "i32.store8");
-        let ptr = self.get_memory_ptr(&memarg, "i32.store8.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 1, "i32.store8.ptr")?;
         let inst = self.builder.build_store(ptr, val);
         inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
         Ok(())
@@ -1936,7 +2254,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self
             .builder
             .build_int_cast(val, self.ctx.i16_type(), "i32.store16");
-        let ptr = self.get_memory_ptr(&memarg, "i32.store16.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 2, "i32.store16.ptr")?;
         let inst = self.builder.build_store(ptr, val);
         inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
         Ok(())
@@ -1947,7 +2265,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self
             .builder
             .build_int_cast(val, self.ctx.i8_type(), "i64.store8");
-        let ptr = self.get_memory_ptr(&memarg, "i64.store8.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 1, "i64.store8.ptr")?;
         let inst = self.builder.build_store(ptr, val);
         inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
         Ok(())
@@ -1958,7 +2276,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self
             .builder
             .build_int_cast(val, self.ctx.i16_type(), "i64.store16");
-        let ptr = self.get_memory_ptr(&memarg, "i64.store16.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 2, "i64.store16.ptr")?;
         let inst = self.builder.build_store(ptr, val);
         inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
         Ok(())
@@ -1969,19 +2287,39 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self
             .builder
             .build_int_cast(val, self.ctx.i32_type(), "i64.store32");
-        let ptr = self.get_memory_ptr(&memarg, "i64.store32.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 4, "i64.store32.ptr")?;
         let inst = self.builder.build_store(ptr, val);
         inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
         Ok(())
     }
 
     fn visit_memory_size(&mut self, mem: u32, mem_byte: u8) -> Self::Output {
-        let ptr = self.build_get_store(self.store.page_num, "page_num_ptr")?;
-        let val = self
-            .builder
-            .build_load(self.ctx.i32_type(), ptr, "page_num")
-            .into_int_value();
-        self.frame_push(FrameValue::I32(val));
+        if let Some(mem) = &self.store.memory {
+            let mut ptr = self.build_get_store(mem.page_num, "page_num_ptr")?;
+            if mem.vis != MemoryVisibility::Private {
+                ptr = self
+                    .builder
+                    .build_load(self.ptr_ty(), ptr, "page_num_export_ptr")
+                    .into_pointer_value();
+            }
+            let val = self
+                .builder
+                .build_load(self.ctx.i32_type(), ptr, "page_num")
+                .into_int_value();
+            if mem.vis == MemoryVisibility::Shared {
+                let inst = self
+                    .get_block_frame(0)?
+                    .block
+                    .get_last_instruction()
+                    .context("last inst")?;
+                inst.set_alignment(4).unwrap();
+                inst.set_atomic_ordering(inkwell::AtomicOrdering::Acquire)
+                    .unwrap();
+            }
+            self.frame_push(FrameValue::I32(val));
+        } else {
+            bail!("memory is not exsit")
+        }
         Ok(())
     }
 

@@ -48,11 +48,13 @@ pub enum Format {
     LL,
 }
 
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum PointerWidth {
     Bit32,
     Bit64
 }
 
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum EnvOs {
     Unix,
     Windows,

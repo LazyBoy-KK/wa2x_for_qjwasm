@@ -4,8 +4,7 @@
  */
 
 use clap::Parser;
-use color_eyre::Result;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use wasm_llvm::*;
 
 #[derive(Debug, Parser)]
