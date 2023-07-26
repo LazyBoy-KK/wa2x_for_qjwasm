@@ -21,7 +21,10 @@ use inkwell::{
     OptimizationLevel,
 };
 
-use crate::{utils, ParserContext};
+use crate::{utils, wasm::CoreWasmContext};
+
+const METADATA_SECTION_NAME: &[u8] = b".wasm";
+const METADATA_SYMBOL_NAME: &[u8] = b"__wasm";
 
 #[derive(Debug, Default, Parser, Clone)]
 pub struct CompileOptions {
@@ -33,15 +36,15 @@ pub struct CompileOptions {
     pub features: Option<String>,
     #[arg(short = 'O')]
     pub level: Option<u8>,
-    #[arg(long, value_enum, default_value = "object")]
+    #[arg(long, value_enum, default_value = "dylib")]
     pub format: Format,
 }
 
 #[derive(Debug, PartialEq, Eq, ValueEnum, Clone, Copy, Default)]
 pub enum Format {
+    #[default]
     Dylib,
     Exe,
-    #[default]
     Object,
     Asm,
     BC,
@@ -51,12 +54,12 @@ pub enum Format {
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum PointerWidth {
     Bit32,
-    Bit64
+    Bit64,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum EnvOs {
-    Unix,
+    Linux,
     Windows,
     Apple,
 }
@@ -68,7 +71,7 @@ impl EnvOs {
         } else if cfg!(target_vendor = "apple") {
             EnvOs::Apple
         } else {
-            EnvOs::Unix
+            EnvOs::Linux
         }
     }
 }
@@ -81,7 +84,7 @@ impl From<&TargetTriple> for EnvOs {
         } else if string.contains("apple") || string.contains("darwin") || string.contains("ios") {
             EnvOs::Apple
         } else {
-            EnvOs::Unix
+            EnvOs::Linux
         }
     }
 }
@@ -102,7 +105,7 @@ impl Format {
             Format::Dylib => match env {
                 EnvOs::Windows => "dll",
                 EnvOs::Apple => "dylib",
-                EnvOs::Unix => "so",
+                EnvOs::Linux => "so",
             },
             Format::Exe => match env {
                 EnvOs::Windows => "exe",
@@ -118,6 +121,7 @@ pub struct CodeGenContext {
     pub triple: TargetTriple,
     pub format: Format,
     pub os: EnvOs,
+    pub features: String,
 }
 
 impl CodeGenContext {
@@ -130,13 +134,22 @@ impl CodeGenContext {
             (utils::get_default_target_triple(), EnvOs::host())
         };
         let features = opt.features.unwrap_or_else(|| {
-            if opt.cpu.is_none() {
+            if opt.cpu.is_none() && opt.target.is_none() {
                 utils::get_host_cpu_features()
             } else {
                 String::new()
             }
         });
-        let cpu = opt.cpu.unwrap_or_else(|| utils::get_host_cpu_name());
+        let cpu = opt.cpu.unwrap_or_else(|| {
+            if opt.target.is_none() {
+                utils::get_host_cpu_name()
+            } else {
+                String::new()
+            }
+        });
+        println!("> Target triple: {}", triple.to_string());
+        println!("> Target CPU: {}", cpu);
+        println!("> Target features: {}", features);
         let target = Target::from_triple(&triple).map_err(|e| eyre!("{}", e.to_string()))?;
         let level = match opt.level {
             Some(0) => OptimizationLevel::None,
@@ -157,6 +170,7 @@ impl CodeGenContext {
             triple,
             format: opt.format,
             os,
+            features,
         })
     }
 
@@ -164,17 +178,98 @@ impl CodeGenContext {
         eprintln!("> Read {:?}", input);
         let ctx = inkwell::context::Context::create();
         let buf = std::fs::read(&input)?;
-        let mut ctx = ParserContext::new(&ctx);
-        ctx.parse_wasm_bytes(&buf)?;
-        let module = ctx.parsing_core_wasm.as_ref().unwrap();
-        let module = &module.module.module;
         let extension = self.format.extension(EnvOs::from(&self.triple));
         output.set_extension(extension);
-        self.run_on(&module, &output)?;
+        if wasmparser::Parser::is_component(&buf) {
+            bail!("WebAssembly component is WIP")
+        } else if wasmparser::Parser::is_core_wasm(&buf) {
+            let llvm_ctx = inkwell::context::Context::create();
+            let filename = input
+                .file_name()
+                .context("can't get filename")?
+                .to_string_lossy()
+                .to_string();
+            let mut ctx = CoreWasmContext::new(&llvm_ctx, filename);
+            ctx.parse_core_wasm_bytes(&buf)?;
+            let (module, metadata) = ctx.finish();
+            self.run_on(&module, &metadata, &output)?;
+        } else {
+            bail!("Unknown input file");
+        };
         Ok(())
     }
 
-    pub fn run_on(&self, module: &Module<'_>, path: &Path) -> Result<()> {
+    pub fn create_metadata_object(&self, metadata: &[u8], path: &Path) -> Result<()> {
+        use object::{
+            elf,
+            write::{Object, Symbol},
+            Architecture, BinaryFormat, FileFlags, SymbolFlags,
+        };
+        let format = match self.os {
+            EnvOs::Apple => BinaryFormat::MachO,
+            EnvOs::Windows => BinaryFormat::Coff,
+            EnvOs::Linux => BinaryFormat::Elf,
+        };
+        let triple = self.triple.as_str().to_string_lossy().to_lowercase();
+        let arch = if triple.starts_with("x86_64") {
+            Architecture::X86_64
+        } else if triple.starts_with("riscv32") {
+            Architecture::Riscv32
+        } else if triple.starts_with("riscv64") {
+            Architecture::Riscv64
+        } else if triple.starts_with("aarch64") || triple.starts_with("arm64") {
+            Architecture::Aarch64
+        } else if triple.starts_with("arm") || triple.starts_with("thumb") {
+            Architecture::Arm
+        } else if triple.starts_with("i386") {
+            Architecture::I386
+        } else {
+            todo!("Unknown triple: {}", triple) // mips, power, sparc, loongarch
+        };
+        let mut obj = Object::new(format, arch, object::Endianness::Little);
+        if triple.starts_with("riscv") {
+            // Note: https://github.com/riscv-non-isa/riscv-elf-psabi-doc/blob/v1.0/riscv-elf.adoc#elf-object-files
+            let mut e_flags = 0;
+            if self.features.contains("+c") {
+                e_flags |= elf::EF_RISCV_RVC;
+            }
+            if self.features.contains("+d") {
+                e_flags |= elf::EF_RISCV_FLOAT_ABI_DOUBLE
+            } else if self.features.contains("+f") {
+                e_flags |= elf::EF_RISCV_FLOAT_ABI_SINGLE
+            } else {
+                e_flags |= elf::EF_RISCV_FLOAT_ABI_SOFT
+            }
+            obj.flags = FileFlags::Elf {
+                os_abi: elf::ELFOSABI_NONE,
+                abi_version: 0,
+                e_flags,
+            };
+        }
+        let section = obj.add_section(
+            obj.segment_name(object::write::StandardSegment::Data)
+                .to_vec(),
+            METADATA_SECTION_NAME.to_vec(),
+            object::SectionKind::ReadOnlyData,
+        );
+        let offset = obj.append_section_data(section, &(metadata.len() as u32).to_le_bytes(), 4);
+        obj.append_section_data(section, metadata, 1);
+        obj.add_symbol(Symbol {
+            name: METADATA_SYMBOL_NAME.to_vec(),
+            value: offset,
+            size: (metadata.len() + 4) as _,
+            kind: object::SymbolKind::Data,
+            scope: object::SymbolScope::Dynamic,
+            weak: false,
+            section: object::write::SymbolSection::Section(section),
+            flags: SymbolFlags::None,
+        });
+        let contents = obj.write()?;
+        std::fs::write(path, contents)?;
+        Ok(())
+    }
+
+    pub fn run_on(&self, module: &Module<'_>, metadata: &[u8], path: &Path) -> Result<()> {
         eprintln!("> Run LLVM Pass on module");
         let pm = PassManager::create(());
         self.pm.populate_module_pass_manager(&pm);
@@ -199,39 +294,54 @@ impl CodeGenContext {
                 .tm
                 .write_to_file(module, FileType::Assembly, path)
                 .map_err(|e| eyre!(e.to_string()))?,
-            Format::Object => self
-                .tm
-                .write_to_file(module, FileType::Object, path)
-                .map_err(|e| eyre!(e.to_string()))?,
-            Format::Dylib => {
-                let tmpfile = tempfile::NamedTempFile::new()?;
+            Format::Object => {
+                let mut meta_path = path.to_owned();
+                meta_path.set_extension("meta.wasm");
+                std::fs::write(meta_path, metadata)?;
+                let mut meta_path = path.to_owned();
+                meta_path.set_extension("meta.o");
+                self.create_metadata_object(metadata, &meta_path)?;
                 self.tm
-                    .write_to_file(module, FileType::Object, tmpfile.path())
+                    .write_to_file(module, FileType::Object, path)
+                    .map_err(|e| eyre!(e.to_string()))?
+            }
+            Format::Dylib => {
+                let object_tmp = tempfile::NamedTempFile::new()?;
+                let metadata_tmp = tempfile::NamedTempFile::new()?;
+                self.create_metadata_object(metadata, metadata_tmp.path())?;
+                self.tm
+                    .write_to_file(module, FileType::Object, object_tmp.path())
                     .map_err(|e| eyre!(e.to_string()))?;
                 let mut cmd = match self.os {
-                    EnvOs::Unix => {
+                    EnvOs::Linux => {
                         let mut cmd = Command::new("ld");
                         cmd.arg("--hash-style=gnu")
                             .arg("--eh-frame-hdr")
                             .arg("-znow")
                             .arg("-zrelro")
                             .arg("-shared")
-                            .arg(tmpfile.path())
+                            .arg(object_tmp.path())
+                            .arg(metadata_tmp.path())
                             .arg("-o")
                             .arg(path);
                         cmd
                     }
                     EnvOs::Apple => {
+                        // We need cc to find dyld_stub_binder and other files from
+                        // macOS/iOS SDK
                         let mut cmd = Command::new("cc");
                         cmd.arg("-shared")
                             .arg("-undefined")
                             .arg("dynamic_lookup")
-                            .arg(tmpfile.path())
+                            .arg(object_tmp.path())
+                            .arg(metadata_tmp.path())
                             .arg("-o")
                             .arg(path);
                         cmd
                     }
                     EnvOs::Windows => {
+                        // TODO: handle LLVM lld-link/link.exe/mingw64 GNU binutils ld
+                        // TODO: generate def file from runtime and convert to import library
                         todo!("Currently, Windows is not supported")
                     }
                 };

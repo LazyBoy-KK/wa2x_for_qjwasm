@@ -3,7 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
  */
 
-use inkwell::targets::{TargetTriple, TargetMachine};
+use inkwell::{
+    targets::{TargetMachine, TargetTriple},
+    values::{AsValueRef, FunctionValue},
+};
 
 #[cfg(not(target_family = "wasm"))]
 pub fn get_default_target_triple() -> TargetTriple {
@@ -18,4 +21,11 @@ pub fn get_host_cpu_name() -> String {
 #[cfg(not(target_family = "wasm"))]
 pub fn get_host_cpu_features() -> String {
     TargetMachine::get_host_cpu_features().to_string()
+}
+
+pub fn set_dso_local(global: FunctionValue, local: bool) {
+    extern "C" {
+        fn RustLLVMSetDSOLocal(global: llvm_sys::prelude::LLVMValueRef, local: bool);
+    }
+    unsafe { RustLLVMSetDSOLocal(global.as_global_value().as_value_ref(), local) }
 }

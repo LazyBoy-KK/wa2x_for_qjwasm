@@ -5,6 +5,7 @@
 
 #![allow(unused_variables)]
 #![feature(once_cell_try)]
+#![feature(iterator_try_collect)]
 
 use std::{cell::OnceCell, collections::HashMap};
 
@@ -34,7 +35,6 @@ use inkwell::{
 
 pub use driver::{CodeGenContext, CompileOptions, EnvOs, Format};
 use module::*;
-pub use wasm::{CoreWasmContext, ParserContext};
 use wasmparser::{
     BlockType, BrTable, Export, ExternalKind, FuncType, Global, GlobalType, HeapType, Ieee32,
     Ieee64, LocalsReader, MemArg, MemoryType, Operator, OperatorsReader, RefType, Table, TableType,
@@ -205,21 +205,19 @@ impl<'ctx> ModuleContext<'ctx> {
         let llvm_ty = self.map_func_ty_to_llvm(&ty);
         let indirect = Self::need_indirect_call(module);
         let ptr = if indirect {
-            self.module.add_function(
-                &format!("{}.{}", module, name),
-                llvm_ty,
-                Some(inkwell::module::Linkage::Private),
-            )
-        } else {
             let ptr = self.module.add_function(
                 &format!("{}.{}", module, name),
                 llvm_ty,
-                Some(inkwell::module::Linkage::External),
+                Some(inkwell::module::Linkage::Private),
             );
-            let nonlazybind = Attribute::get_named_enum_kind_id("nonlazybind");
-            let nonlazybind = self.ctx.create_enum_attribute(nonlazybind, 1);
-            ptr.add_attribute(AttributeLoc::Function, nonlazybind);
+            utils::set_dso_local(ptr, true);
             ptr
+        } else {
+            self.module.add_function(
+                &format!("{}.{}", module, name),
+                llvm_ty,
+                Some(inkwell::module::Linkage::External),
+            )
         };
         self.store.import_funcs.push(ImportFunc {
             ty,
@@ -235,7 +233,7 @@ impl<'ctx> ModuleContext<'ctx> {
         let vis = if mem.shared {
             MemoryVisibility::Shared
         } else if import {
-            MemoryVisibility::Export // reset if export
+            MemoryVisibility::Import
         } else {
             MemoryVisibility::Private
         };
@@ -266,37 +264,35 @@ impl<'ctx> ModuleContext<'ctx> {
         }
         Ok(())
     }
-    pub(crate) fn create_globals<'module>(&mut self, globals: &[Global<'module>]) -> Result<()> {
+    pub(crate) fn create_global<'module>(&mut self, global: &Global<'module>) -> Result<()> {
         ensure!(
             self.store.ty.is_opaque(),
             "can't change global after setup store"
         );
-        for (index, global) in globals.into_iter().enumerate() {
-            if !global.ty.mutable {
-                let op = global.init_expr.get_operators_reader().read()?;
-                let ty = global.ty.content_type;
-                let val = match op {
-                    Operator::I32Const { value } if ty == ValType::I32 => Val::I32(value),
-                    Operator::I64Const { value } if ty == ValType::I64 => Val::I64(value),
-                    Operator::F32Const { value } if ty == ValType::F32 => {
-                        Val::F32(f32::from_bits(value.bits()))
-                    }
-                    Operator::F64Const { value } if ty == ValType::F64 => {
-                        Val::I64(f64::from_bits(value.bits()))
-                    }
-                    Operator::V128Const { value } if ty == ValType::V128 => todo!("v128"),
-                    Operator::RefNull { hty } => todo!("ref"),
-                    Operator::RefFunc { function_index } => todo!("ref"),
-                    _ => bail!("Invalid const expression"),
-                };
-                self.store.globals.push(AOTGlobal::Const(val))
-            } else {
-                self.store.globals.push(AOTGlobal::Mut(StoreGlobal {
-                    index: 0, // set in finish_store_setup
-                    ty: global.ty.content_type,
-                    indirect: false, // set if export
-                }));
-            }
+        if !global.ty.mutable {
+            let op = global.init_expr.get_operators_reader().read()?;
+            let ty = global.ty.content_type;
+            let val = match op {
+                Operator::I32Const { value } if ty == ValType::I32 => Val::I32(value),
+                Operator::I64Const { value } if ty == ValType::I64 => Val::I64(value),
+                Operator::F32Const { value } if ty == ValType::F32 => {
+                    Val::F32(f32::from_bits(value.bits()))
+                }
+                Operator::F64Const { value } if ty == ValType::F64 => {
+                    Val::F64(f64::from_bits(value.bits()))
+                }
+                Operator::V128Const { value } if ty == ValType::V128 => todo!("v128"),
+                Operator::RefNull { hty } => todo!("ref"),
+                Operator::RefFunc { function_index } => todo!("ref"),
+                _ => bail!("Invalid const expression"),
+            };
+            self.store.globals.push(AOTGlobal::Const(val))
+        } else {
+            self.store.globals.push(AOTGlobal::Mut(StoreGlobal {
+                index: 0, // set in finish_store_setup
+                ty: global.ty.content_type,
+                indirect: false, // set if export
+            }));
         }
         Ok(())
     }
@@ -318,25 +314,23 @@ impl<'ctx> ModuleContext<'ctx> {
         });
         Ok(())
     }
-    pub(crate) fn create_tables<'module>(&mut self, tables: &[Table<'module>]) -> Result<()> {
+    pub(crate) fn create_table<'module>(&mut self, table: &Table<'module>) -> Result<()> {
         ensure!(
             self.store.ty.is_opaque(),
             "can't change global after setup store"
         );
-        for table in tables {
-            ensure!(
-                table.ty.element_type == RefType::FUNCREF,
-                "only funcref is supported"
-            );
-            let resizable = table.ty.maximum != Some(table.ty.initial); // reset if table.grow is used
-            self.store.tables.push(AOTTable {
-                types: 0,
-                ptrs: 0,
-                len: 0,
-                indirect: resizable,
-                initial: table.ty.initial,
-            })
-        }
+        ensure!(
+            table.ty.element_type == RefType::FUNCREF,
+            "only funcref is supported"
+        );
+        let resizable = table.ty.maximum != Some(table.ty.initial); // reset if table.grow is used
+        self.store.tables.push(AOTTable {
+            types: 0,
+            ptrs: 0,
+            len: 0,
+            indirect: resizable,
+            initial: table.ty.initial,
+        });
         Ok(())
     }
     pub fn setup_export<'module>(&mut self, export: &Export<'module>) -> Result<()> {
@@ -352,10 +346,6 @@ impl<'ctx> ModuleContext<'ctx> {
                     index < self.funcs.len(),
                     "export function index out of bound"
                 );
-                // FIXME: allow export while don't allow to be preemptable
-                self.funcs[(export.index as usize) - self.store.import_funcs.len()]
-                    .ptr
-                    .set_linkage(inkwell::module::Linkage::External)
             }
             ExternalKind::Memory => {
                 ensure!(index == 0, "multi-memory is not supported");
@@ -406,7 +396,7 @@ impl<'ctx> ModuleContext<'ctx> {
                 }
                 3u32
             } else {
-                mem.memory_base = u32::MAX;
+                mem.memory_base = u32::MAX; // used as softmmu
                 mem.page_num = 2;
                 types.push(ptr_ty.into());
                 match mem.vis {
@@ -459,6 +449,13 @@ impl<'ctx> ModuleContext<'ctx> {
                 base += 2;
                 types.push(i32_ty.array_type(table.initial).into());
                 types.push(ptr_ty.array_type(table.initial).into());
+            }
+        }
+        if self.store.memory_mode == MemoryMode::SoftMMU {
+            if let Some(mem) = &mut self.store.memory {
+                base += 1;
+                mem.memory_base = base;
+                types.push(ptr_ty.into());
             }
         }
         self.store.ty.set_body(&types, false);
@@ -540,16 +537,15 @@ impl<'ctx> ModuleContext<'ctx> {
             _ => todo!("multi-value"),
         }
     }
-    fn create_next_function(&mut self, ty: FuncType) -> Result<()> {
+    fn create_next_function(&mut self, ty: u32) -> Result<()> {
+        let ty = self.types[ty as usize].clone();
         let func_ty = self.map_func_ty_to_llvm(&ty);
         let ptr = self.module.add_function(
             &format!("func{}", self.funcs.len() + self.store.import_funcs.len()),
             func_ty,
-            Some(inkwell::module::Linkage::Internal),
+            Some(inkwell::module::Linkage::External),
         );
-        let nonlazybind = Attribute::get_named_enum_kind_id("nonlazybind");
-        let nonlazybind = self.ctx.create_enum_attribute(nonlazybind, 1);
-        ptr.add_attribute(AttributeLoc::Function, nonlazybind);
+        utils::set_dso_local(ptr, true);
         let block = self.ctx.append_basic_block(ptr, "entry");
         let frame_item = BlockFrameItem {
             inst: BlockInstType::Func,
@@ -612,7 +608,8 @@ impl<'ctx> ModuleContext<'ctx> {
                     .into_pointer_value();
                 self.current_mut().memory_base.set(val).unwrap();
             } else {
-                todo!("SoftMMU is WIP")
+                let mem_base_ptr = self.build_get_store(mem.memory_base, "memory_base_ptr")?;
+                self.current_mut().memory_base.set(mem_base_ptr).unwrap();
             }
         }
         while !ops.eof() {
@@ -634,9 +631,6 @@ impl<'ctx> ModuleContext<'ctx> {
             let noreturn = Attribute::get_named_enum_kind_id("noreturn");
             let noreturn = self.ctx.create_enum_attribute(noreturn, 1);
             val.add_attribute(AttributeLoc::Function, noreturn);
-            let nonlazybind = Attribute::get_named_enum_kind_id("nonlazybind");
-            let nonlazybind = self.ctx.create_enum_attribute(nonlazybind, 1);
-            val.add_attribute(AttributeLoc::Function, nonlazybind);
             val
         });
         self.builder.build_call(
@@ -885,15 +879,11 @@ impl<'ctx> ModuleContext<'ctx> {
         *self.builtins.wasm_memory_grow.get_or_init(|| {
             let ret = self.ctx.i32_type();
             let ty = ret.fn_type(&[self.ptr_ty().into(), self.ctx.i32_type().into()], false);
-            let val = self.module.add_function(
+            self.module.add_function(
                 "wasm_memory_grow",
                 ty,
                 Some(inkwell::module::Linkage::External),
-            );
-            let nonlazybind = Attribute::get_named_enum_kind_id("nonlazybind");
-            let nonlazybind = self.ctx.create_enum_attribute(nonlazybind, 1);
-            val.add_attribute(AttributeLoc::Function, nonlazybind);
-            val
+            )
         })
     }
     pub(crate) fn get_i32_to_i1(&mut self) -> Result<IntValue<'ctx>> {
