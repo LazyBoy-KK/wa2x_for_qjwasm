@@ -24,12 +24,11 @@ impl Engine {
     #[cfg(unix)]
     pub(crate) fn grow(
         &self,
-        memory: &mut crate::simple::VMMemoryInstance,
+        memory: &mut crate::instance::VMMemoryInstance,
         size: u32,
     ) -> Result<u32> {
         use nix::sys::mman;
 
-        use crate::simple::VMMemoryInstance;
         let current = memory.page_num;
         let new = current + size;
         let size = NonZeroUsize::new(new as usize * PAGE_SIZE).unwrap();

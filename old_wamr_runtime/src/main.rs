@@ -1,6 +1,6 @@
 use std::{path::{Path, PathBuf}, sync::Arc};
 
-use runtime::*;
+use wamr_runtime::*;
 
 fn load(file: &Path) -> (Arc<AOTModule>, *mut AOTInstance) {
     let file = std::fs::File::open(file).unwrap();
@@ -59,4 +59,14 @@ fn main() {
     hello();
     printf();
     coremark();
+}
+
+#[test]
+fn test() {
+    let file = "./tests/coremark/coremark.x86_64.aot";
+    let file = std::fs::File::open(file).unwrap();
+    let reader = StdReader::new(file).unwrap();
+    let mut pal = PAL::new(reader);
+
+    let module = AOTModule::load_module(&mut pal).unwrap();
 }

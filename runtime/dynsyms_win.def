@@ -1,4 +1,4 @@
-LIBRARY coremark.exe
+LIBRARY runtime.exe
 EXPORTS
     wasi_snapshot_preview1.args_sizes_get
     wasi_snapshot_preview1.args_get

@@ -3,6 +3,7 @@ use quote::quote;
 use syn::{parse::Parse, punctuated::Punctuated, token::Bracket, *};
 
 struct Input {
+    vis: Option<Visibility>,
     ident: Ident,
     _equal: Token![=],
     _bracket_token: Bracket,
@@ -13,6 +14,7 @@ impl Parse for Input {
     fn parse(input: parse::ParseStream) -> Result<Self> {
         let content;
         Ok(Input {
+            vis: input.parse().ok(),
             ident: input.parse()?,
             _equal: input.parse()?,
             _bracket_token: bracketed!(content in input),
@@ -53,9 +55,10 @@ pub fn register_function(input: TokenStream) -> TokenStream {
         .iter()
         .map(|ident| quote!(#ident as *const()))
         .collect();
+    let vis = input.vis;
     let ident = input.ident;
     let output = quote! {
-        const #ident: ::phf::OrderedMap<&'static str,*const ()> = ::phf::phf_ordered_map! {#(#literals => #func_pointers),*};
+        #vis const #ident: ::phf::OrderedMap<&'static str,*const ()> = ::phf::phf_ordered_map! {#(#literals => #func_pointers),*};
     };
     output.into()
 }

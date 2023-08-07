@@ -1,0 +1,57 @@
+[package]
+name = 'wamr_runtime'
+version = '0.1.0'
+edition = '2021'
+
+[features]
+default = ['std']
+no-check = []
+no-runtime-check = ['no-check']
+std = ['clear_icache/c']
+
+[dependencies]
+delegate = '0.9.0'
+paste = '1.0.9'
+memoffset = '0.8'
+cfg-if = '1.0'
+getrandom = "0.2"
+
+[dependencies.snafu]
+version = '0.7.3'
+default-features = false
+features = [
+    'unstable-core-error',
+    'rust_1_61',
+]
+
+[dependencies.phf]
+version = '0.11'
+default-features = false
+features = ['macros']
+
+[dependencies.once_cell]
+version = '1.16'
+default-features = false
+
+[dependencies.macros]
+path = '../macros'
+
+[dependencies.clear_icache]
+path = '../clear_icache'
+
+[target."cfg(unix)".dependencies.nix]
+version = '0.26'
+default-features = false
+features = ['mman']
+
+[target."cfg(unix)".dependencies.libc]
+version = '0.2'
+
+[target."cfg(windows)".dependencies.windows-sys]
+version = '0.48'
+features = [
+    'Win32_Foundation',
+    'Win32_System_Memory',
+    'Win32_System_Diagnostics_Debug',
+    'Win32_System_Threading'
+]

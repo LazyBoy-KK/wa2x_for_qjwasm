@@ -1,23 +1,8 @@
-//! 本模块提供一个简化版本的Instance
-//!
-//! # 缺失的功能
-//!
-//! 1. 本模块不支持导入如下类型
-//!
-//! * 全局对象Global
-//! * 表Table
-//! * 内存Memory
-//! * 未在aot compiler中定义为direct import的函数Func
-//!
-//! 2. 本模块不需要指定导入项
-//! 3. 本模块不支持调用未知签名的函数
-//!
-
 use std::{
     alloc::{self, handle_alloc_error, Layout},
     mem::{align_of, size_of},
     ptr::NonNull,
-    sync::{atomic::AtomicUsize, Arc},
+    sync::{atomic::AtomicUsize, Arc}, marker::PhantomData,
 };
 
 use color_eyre::{
@@ -27,47 +12,20 @@ use color_eyre::{
 
 use wasmparser::{ExternalKind, GlobalType, ValType};
 
+use super::send_sync_ptr::SendSyncPtr;
+
 use crate::{
-    memory::PAGE_SIZE,
+    engine::PAGE_SIZE,
     module::{
         DataKind, ElementKind, Module, Offset, VMGlobal, VMOffsets, VMStoredGlobal, VMTable, Val,
     },
-    send_sync_ptr::SendSyncPtr,
-    MemPtr,
 };
-
-/// Simple Instance don't import any memory/global/table
-pub struct Instance {
-    pub(crate) inner: NonNull<InstanceInner>,
-}
-
-impl Instance {
-    pub fn exports(&self) -> () {}
-
-    pub fn get_export(&self, name: &str) -> () {}
-
-    pub fn get_typed_func(&self, name: &str) -> Option<()> {
-        None
-    }
-
-    pub fn get_memory(&self, name: &str) -> Option<()> {
-        None
-    }
-
-    pub fn get_global(&self, name: &str) -> Option<()> {
-        None
-    }
-
-    pub fn get_table(&self, name: &str) -> Option<()> {
-        None
-    }
-}
 
 // repr(C) here to ensure vmctx is last field
 #[repr(C)]
-pub(crate) struct InstanceInner {
+pub struct InstanceInner {
     module: Module,
-    pub(crate) wasi: Box<crate::WasiState>,
+    pub(crate) wasi: Box<crate::wasi::WasiState>,
     count: AtomicUsize,
 
     // 很显然, 我是不会写这么多英文的注释的, 下面的代码是来自wasmtime的.
@@ -131,8 +89,7 @@ impl InstanceInner {
     pub fn new(module: Module) -> Result<NonNull<InstanceInner>> {
         ensure!(
             module
-                .inner
-                .metadata
+                .metadata()
                 .imports
                 .iter()
                 .all(|i| i.ty == wasmparser::ExternalKind::Func),
@@ -148,17 +105,17 @@ impl InstanceInner {
         }
     }
 
-    pub fn start(&mut self, module: Module) -> Result<()> {
-        let start = module
-            .inner
-            .metadata
+    pub fn start(&mut self) -> Result<()> {
+        let start = self
+            .module
+            .metadata()
             .exports
             .get("_start")
             .expect("_start not found");
         ensure!(start.ty == ExternalKind::Func, "_start is not function");
         let index = start.index;
-        let import_func_len = module.offsets().import_funcs.len();
-        let addr = module.inner.metadata.funcs[index as usize - import_func_len]
+        let import_func_len = self.module.offsets().import_funcs.len();
+        let addr = self.module.metadata().funcs[index as usize - import_func_len]
             .addr
             .unwrap();
         let func: extern "C-unwind" fn(*mut VMContext) = unsafe { core::mem::transmute(addr) };
@@ -181,8 +138,8 @@ impl InstanceInner {
         let ptr = ptr.cast::<InstanceInner>();
         ptr.write(InstanceInner {
             // FIXME: remove this clone
-            module: module.clone(),
-            wasi: Box::new(crate::WasiState::new()),
+            module,
+            wasi: Box::new(crate::wasi::WasiState::new()),
             count: AtomicUsize::new(1),
             vmctx_self_reference: SendSyncPtr::new(NonNull::new(vmctx_ptr).unwrap()),
             vmctx: VMContext {
@@ -190,7 +147,7 @@ impl InstanceInner {
             },
         });
         let inst = &mut *ptr;
-        inst.init_vmctx(module)?;
+        inst.init_vmctx()?;
         Ok(NonNull::new(ptr).unwrap())
     }
 
@@ -221,7 +178,7 @@ impl InstanceInner {
 
     /// Return a reference to the vmctx used by compiled wasm code.
     #[inline]
-    pub fn vmctx(&self) -> *mut VMContext {
+    pub(crate) fn vmctx(&self) -> *mut VMContext {
         use sptr::Strict;
         // The definition of this method is subtle but intentional. The goal
         // here is that effectively this should return `&mut self.vmctx`, but
@@ -294,7 +251,8 @@ impl InstanceInner {
         unsafe { &mut *self.vmctx_plus_offset_mut(offset) }
     }
 
-    unsafe fn init_vmctx(&mut self, module: Module) -> Result<()> {
+    unsafe fn init_vmctx(&mut self) -> Result<()> {
+        let module = self.module.clone();
         // init memory
         if let Some(mem) = &module.offsets().memory {
             let offset = mem.memory_base;
@@ -318,7 +276,7 @@ impl InstanceInner {
         // alloc indirect tables
         // TODO: skip this in simple instance
         // init active element segments
-        for (elem_index, elem) in module.inner.metadata.elems.iter().enumerate() {
+        for (elem_index, elem) in module.metadata().elems.iter().enumerate() {
             match &elem.kind {
                 ElementKind::Active { index, offset } => {
                     let offset = match offset {
@@ -337,28 +295,22 @@ impl InstanceInner {
             }
         }
         // 3.5 init active data segments
-        for (data_index, data) in module.inner.metadata.datas.iter().enumerate() {
+        for (data_index, data) in module.metadata().datas.iter().enumerate() {
             match &data.kind {
                 DataKind::Active { offset } => {
                     let offset = match offset {
                         Offset::Const(o) => *o,
                         Offset::Global(_) => todo!("import global"),
                     };
-                    self.init_memory(
-                        module.clone(),
-                        data_index as u32,
-                        data.data.len() as u32,
-                        0,
-                        offset,
-                    )?;
+                    self.init_memory(data_index as u32, data.data.len() as u32, 0, offset)?;
                 }
                 _ => {}
             }
         }
         // 3.6 run start function
-        if let Some(start) = module.inner.metadata.start_func {
+        if let Some(start) = module.metadata().start_func {
             let import_func_len = module.offsets().import_funcs.len();
-            let addr = module.inner.metadata.funcs[start as usize - import_func_len]
+            let addr = module.metadata().funcs[start as usize - import_func_len]
                 .addr
                 .unwrap();
             let func: extern "C-unwind" fn(*mut VMContext) = unsafe { core::mem::transmute(addr) };
@@ -428,7 +380,7 @@ impl InstanceInner {
     ) -> Result<()> {
         let module = self.module.clone();
         let table = &module.offsets().tables[table as usize];
-        let elem = &module.inner.metadata.elems[elem_index as usize];
+        let elem = &module.metadata().elems[elem_index as usize];
         let len = len as usize;
         let src_offset = src_offset as usize;
         let dst_offset = dst_offset as usize;
@@ -450,7 +402,7 @@ impl InstanceInner {
                     }
                 }
             } else {
-                let func = &module.inner.metadata.funcs[funcidx - import_func_len];
+                let func = &module.metadata().funcs[funcidx - import_func_len];
                 dst_types[idx] = func.type_index;
                 dst_ptrs[idx] = match func.addr {
                     Some(ptr) => ptr.as_ptr() as usize,
@@ -463,16 +415,16 @@ impl InstanceInner {
 
     unsafe fn init_memory(
         &mut self,
-        module: Module,
         data_index: u32,
         len: u32,
         src_offset: u32,
         dst_offset: u32,
     ) -> Result<()> {
+        let module = self.module.clone();
         let memory = self.get_memory().unwrap();
         let base = memory.base;
         let size = memory.page_num as usize * PAGE_SIZE;
-        let data = &module.inner.metadata.datas[data_index as usize];
+        let data = &module.metadata().datas[data_index as usize];
         let len = len as usize;
         let src_offset = src_offset as usize;
         let dst_offset = dst_offset as usize;
@@ -499,6 +451,19 @@ pub(crate) struct VMMemoryInstance {
     pub page_num: u32,
 }
 
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy)]
+pub struct MemPtr<T>(u32, PhantomData<T>);
+
+impl<T> MemPtr<T> {
+    pub fn guest_addr(&self) -> u32 {
+        self.0
+    }
+    pub fn new(addr: u32) -> Self {
+        Self(addr, PhantomData)
+    }
+}
+
 impl VMMemoryInstance {
     pub unsafe fn get_mut(&self) -> &'static mut [u8] {
         core::slice::from_raw_parts_mut(self.base, self.page_num as usize * PAGE_SIZE)
@@ -506,7 +471,10 @@ impl VMMemoryInstance {
     pub unsafe fn get<T>(&self, ptr: MemPtr<T>) -> *mut T {
         let ptr = ptr.0 as usize;
         if ptr >= self.page_num as usize * PAGE_SIZE {
-            panic!("memory out of bound, pagesize: 0x{:0x?}, address: 0x{:0x?}", self.page_num, ptr)
+            panic!(
+                "memory out of bound, pagesize: 0x{:0x?}, address: 0x{:0x?}",
+                self.page_num, ptr
+            )
         }
         self.base.add(ptr).cast()
     }

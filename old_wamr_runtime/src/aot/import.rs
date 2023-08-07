@@ -33,7 +33,8 @@ macros::register_function! {
         environ_sizes_get,
         environ_get,
         fd_write,
-        proc_exit
+        proc_exit,
+        poll_oneoff
     ]
 }
 
@@ -46,6 +47,10 @@ pub(crate) fn lookup_builtin_function(
         return None;
     }
     WASI_SYMBOL_MAP.get(name).map(|p| *p as *const u8)
+}
+
+extern "C" fn poll_oneoff() {
+    todo!()
 }
 
 extern "C" fn args_sizes_get(

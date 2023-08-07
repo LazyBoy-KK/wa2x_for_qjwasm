@@ -4,11 +4,18 @@ use std::{
 };
 use wasmparser::{ExternalKind, FuncType, GlobalType, MemoryType, RefType, TableType, ValType};
 
-use crate::{engine::Engine, parse::AOTLibrary};
+mod jit;
+mod loader;
+mod metadata;
+mod parse;
+mod serialize;
+
+use crate::Engine;
+use parse::AOTLibrary;
 
 #[derive(Clone)]
 pub struct Module {
-    pub(crate) inner: Arc<ModuleInner>,
+    inner: Arc<ModuleInner>,
 }
 
 impl Module {
@@ -80,6 +87,7 @@ impl Module {
         }
     }
 
+    #[inline]
     pub fn engine(&self) -> &Engine {
         &self.inner.engine
     }
@@ -94,15 +102,20 @@ impl Module {
     }
 
     #[inline]
+    pub(crate) fn metadata(&self) -> &Metadata {
+        &self.inner.metadata
+    }
+
+    #[inline]
     pub(crate) fn offsets(&self) -> &VMOffsets {
-        &self.inner.metadata.offsets
+        &self.metadata().offsets
     }
 }
 
 pub(crate) struct ModuleInner {
-    pub(crate) engine: Engine,
-    pub(crate) metadata: Metadata,
-    pub(crate) library: AOTLibrary,
+    engine: Engine,
+    metadata: Metadata,
+    library: AOTLibrary,
 }
 
 #[derive(Debug, Default)]

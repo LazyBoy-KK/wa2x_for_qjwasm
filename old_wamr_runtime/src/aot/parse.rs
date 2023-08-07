@@ -172,24 +172,31 @@ impl AOTModule {
             let section_size = p.read::<u32>()? as usize;
             match section_type {
                 i if i == AOTSectionType::TargetInfo as u32 => {
+                    eprintln!("TargetInfo size: {}", section_size);
                     module.load_target_info_section(p, section_size)?;
                 }
                 i if i == AOTSectionType::InitData as u32 => {
+                    eprintln!("InitData size: {}", section_size);
                     module.load_init_data_section(p, section_size)?;
                 }
                 i if i == AOTSectionType::Text as u32 => {
+                    eprintln!("code size: {}", section_size);
                     module.load_text_section(p, section_size)?;
                 }
                 i if i == AOTSectionType::Function as u32 => {
+                    eprintln!("Function size: {}", section_size);
                     module.load_function_section(p, section_size)?;
                 }
                 i if i == AOTSectionType::Export as u32 => {
+                    eprintln!("Export size: {}", section_size);
                     module.load_export_section(p, section_size)?;
                 }
                 i if i == AOTSectionType::Relocation as u32 => {
+                    eprintln!("Relocation size: {}", section_size);
                     module.load_relocation_section(p, section_size)?;
                 }
                 i if i == AOTSectionType::Custom as u32 => {
+                    eprintln!("Custom size: {}", section_size);
                     module.load_custom_section(p, section_size)?;
                 }
                 _ => {

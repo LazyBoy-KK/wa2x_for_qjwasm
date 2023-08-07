@@ -5,6 +5,10 @@ use color_eyre::{
     Result,
 };
 
+mod memory;
+
+pub(crate) use memory::PAGE_SIZE;
+
 #[derive(Debug, Default)]
 pub struct Config {
     #[cfg(any(feature = "jit", feature = "external_aot"))]

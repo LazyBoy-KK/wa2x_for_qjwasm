@@ -192,7 +192,7 @@ impl Module {
         let mut metadata = Self::from_wasm_metadata_bytes(engine, metadata)?;
         for import in &mut metadata.imports {
             if import.ty == wasmparser::ExternalKind::Func {
-                if let Some(addr) = crate::WASI_SYMBOL_MAP.get(import.name) {
+                if let Some(addr) = crate::wasi::WASI_SYMBOL_MAP.get(import.name) {
                     log::trace!(
                         "Direct import function {}.{} resolve to {:0x?}",
                         import.module,
@@ -275,5 +275,5 @@ fn test_aot() {
         Module::from_aot_file(&engine, "/home/han/Project/runtime/coremark.new.so").unwrap()
     };
     let mut instance = crate::simple::InstanceInner::new(module.clone()).unwrap();
-    unsafe { instance.as_mut().start(module).unwrap() }
+    unsafe { instance.as_mut().start().unwrap() }
 }

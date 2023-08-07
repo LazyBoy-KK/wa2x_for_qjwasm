@@ -1,0 +1,33 @@
+use anyhow::Result;
+use std::path::{Path, PathBuf};
+
+mod interpreter;
+
+fn run_test(interpreter: &mut interpreter::WastInterpreter, file: &Path) -> Result<()> {
+    let (err_info, filename, pass, total) = interpreter.run(file)?;
+    println!(
+        "## {filename}\n
+**test pass: {pass}/{total}**\n
+{err_info}",
+    );
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let path = std::env::args()
+        .nth(1)
+        .expect("first arg: path to testfile/testsuite directory");
+    let path = PathBuf::from(path).canonicalize()?;
+    let mut interpreter = interpreter::WastInterpreter::new()?;
+    if path.is_file() {
+        run_test(&mut interpreter, &path)?;
+    } else if path.is_dir() {
+        println!("# WebAssembly core spec test report\n");
+        for entry in path.read_dir()? {
+            let entry = entry?;
+            let file_path = entry.path();
+            run_test(&mut interpreter, &file_path)?;
+        }
+    }
+    Ok(())
+}

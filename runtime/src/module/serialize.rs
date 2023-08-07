@@ -1,4 +1,4 @@
-use crate::module::Module;
+use crate::Module;
 
 impl Module {
     // available with jit

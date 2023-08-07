@@ -1,51 +1,9 @@
-#![feature(lazy_cell)]
-#![feature(iterator_try_collect)]
-#![feature(const_option)]
-#![feature(ascii_char)]
-#![feature(offset_of)]
-#![allow(unused_variables)]
-#![allow(unused_imports)]
-#![allow(dead_code)]
+use std::{env, time::{Instant, SystemTime}, marker::PhantomData};
 
-use std::{
-    collections::HashMap,
-    env,
-    ffi::OsStr,
-    marker::PhantomData,
-    path::Path,
-    ptr::null_mut,
-    time::{Instant, SystemTime},
-};
-
-use color_eyre::{
-    eyre::{bail, ensure},
-    Result,
-};
-#[cfg(unix)]
-use libloading::os::unix::Library;
-#[cfg(windows)]
-use libloading::os::windows::Library;
-use simple::{InstanceInner, VMContext};
-use wasmparser::{
-    DataKind, ElementItems, ElementKind, Encoding, ExternalKind, Operator, Parser, Payload,
-    RefType, TypeRef,
-};
-
-mod engine;
-mod instance;
-mod jit;
-mod linker;
-mod loader;
-mod memory;
-mod metadata;
-mod module;
-mod parse;
-mod send_sync_ptr;
-mod serialize;
-mod simple;
+use crate::instance::{VMContext, InstanceInner, MemPtr};
 
 macros::register_function! {
-    WASI_SYMBOL_MAP = [
+    pub WASI_SYMBOL_MAP = [
         args_sizes_get,
         args_get,
         clock_time_get,
@@ -77,10 +35,6 @@ impl WasiState {
     }
 }
 
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy)]
-struct MemPtr<T>(u32, PhantomData<T>);
-
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.args_sizes_get"]
 unsafe extern "C" fn args_sizes_get(
@@ -109,7 +63,7 @@ unsafe extern "C" fn args_get(
 ) -> i32 {
     InstanceInner::from_vmctx(vmctx, |inst| {
         let args = &inst.wasi.as_ref().args;
-        let mut argv_buf_guest = argv_buf.0;
+        let mut argv_buf_guest = argv_buf.guest_addr();
         let mem = inst.get_memory().unwrap();
         let mut argv_buf = mem.get(argv_buf);
         let mut argv = mem.get(argv);
@@ -241,7 +195,7 @@ unsafe extern "C" fn environ_get(
     InstanceInner::from_vmctx(vmctx, |inst| {
         let envs = &inst.wasi.as_ref().envs;
         let mem = inst.get_memory().unwrap();
-        let mut env_buf_guest = env_buf_ptr.0;
+        let mut env_buf_guest = env_buf_ptr.guest_addr();
         let mut env_ptr = mem.get(env_ptr);
         let mut env_buf_ptr = mem.get(env_buf_ptr);
         for (k, v) in envs {
@@ -280,7 +234,7 @@ unsafe extern "C" fn fd_write(
             let iov =
                 std::slice::from_raw_parts(mem.get(iovs_ptr) as *mut [u32; 2], iovs_len as usize);
             for [ptr, len] in iov {
-                let ptr: MemPtr<u8> = MemPtr(*ptr, PhantomData);
+                let ptr: MemPtr<u8> = MemPtr::new(*ptr);
                 let bytes = std::slice::from_raw_parts_mut(mem.get(ptr), *len as _);
                 size += *len;
                 print!("{}", String::from_utf8_lossy(bytes))
@@ -299,26 +253,4 @@ unsafe extern "C-unwind" fn proc_exit(vmctx: *mut VMContext, code: i32) -> () {
     } else {
         std::process::exit(0)
     }
-}
-
-#[no_mangle]
-unsafe extern "C" fn wasm_memory_grow(vmctx: *mut VMContext, size: u32) -> u32 {
-    0
-}
-
-#[no_mangle]
-unsafe extern "C-unwind" fn wasm_trap(vmctx: *mut VMContext, reason: u32) -> ! {
-    panic!("trap with code {}", reason);
-}
-
-fn main() {
-    color_eyre::install().unwrap();
-    let dylib = std::env::args()
-        .nth(1)
-        .expect("first arg: path to so/dylib/dll");
-    let config = crate::engine::Config::default();
-    let engine = crate::engine::Engine::new(config).unwrap();
-    let module = unsafe { crate::module::Module::from_aot_file(&engine, &dylib).unwrap() };
-    let mut instance = crate::simple::InstanceInner::new(module.clone()).unwrap();
-    unsafe { instance.as_mut().start(module).unwrap() }
 }

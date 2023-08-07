@@ -111,10 +111,9 @@ impl MemMap {
 impl Drop for MemMap {
     fn drop(&mut self) {
         unsafe {
-            let res = mman::munmap(self.addr as _, self.size);
             // https://stackoverflow.com/questions/43743555/munmap-failure-with-enomem-with-private-anonymous-mapping
             // It won't failed
-            drop(res);
+            let _ = mman::munmap(self.addr as _, self.size);
         }
     }
 }
