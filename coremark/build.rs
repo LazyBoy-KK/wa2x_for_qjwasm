@@ -4,12 +4,12 @@ fn main() {
     if var("CARGO_CFG_UNIX").is_ok() {
         if var("CARGO_CFG_TARGET_VENDOR") != Ok("apple".to_owned()) {
             println!(
-                "cargo:rustc-link-arg=-Wl,--dynamic-list={}/dynsyms_gnu.txt",
+                "cargo:rustc-link-arg-bins=-Wl,--dynamic-list={}/dynsyms_gnu.txt",
                 std::env::var("CARGO_MANIFEST_DIR").unwrap()
             )
         } else {
             println!(
-                "cargo:rustc-link-arg=-Wl,-exported_symbols_list,{}/dynsyms_apple.txt",
+                "cargo:rustc-link-arg-bins=-Wl,-exported_symbols_list,{}/dynsyms_apple.txt",
                 std::env::var("CARGO_MANIFEST_DIR").unwrap()
             )
         }
@@ -19,7 +19,7 @@ fn main() {
 
         } else {
             println!(
-                "cargo:rustc-link-arg=/DEF:{}/dynsyms_win.def",
+                "cargo:rustc-link-arg-bins=/DEF:{}/dynsyms_win.def",
                 std::env::var("CARGO_MANIFEST_DIR").unwrap()
             )
         }

@@ -8,6 +8,12 @@ getrandom = "0.2"
 wasmparser = "0.107"
 color-eyre = "0.6"
 libloading = "0.8.0"
+log = "0.4"
+env_logger = "0.10.0"
+cfg-if = '1.0'
+tempfile = "3.6.0"
+sptr = "0.3.2"
+wat = {version = "1.0", optional = true }
 
 [dependencies.macros]
 path = '../macros'
@@ -30,3 +36,11 @@ features = [
     'Win32_System_Diagnostics_Debug',
     'Win32_System_Threading'
 ]
+
+[features]
+default = ["std", "external_aot", "wat"]
+wat = ["dep:wat", "std"]
+std = []
+jit = []
+external_aot = []
+elf_loader = []

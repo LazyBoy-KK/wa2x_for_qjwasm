@@ -1,3 +1,7 @@
+/*
+ * Copyright (C) 2023 韩朴宇.  All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
 use crate::function::FrameValue;
 use inkwell::context::Context as LLVMContext;
 use inkwell::values::FunctionValue;
@@ -17,8 +21,8 @@ pub struct ImportFunc<'ctx> {
 pub enum MemoryVisibility {
     /// memory is not shared (in threads proposal) and not import or export
     Private,
-    /// memory is import or export, but is not shared (in threads proposal)
-    Export,
+    /// memory is import, but is not shared (in threads proposal)
+    Import,
     /// memory is both import, export and shared (in threads proposal)
     Shared,
 }
@@ -80,9 +84,9 @@ pub struct AOTTable {
     /// index of type array in store
     pub(crate) types: u32, // [len x i32]
     /// index of pointer array in store
-    pub(crate) ptrs: u32, // [len x i64]
+    pub(crate) ptrs: u32, // [len x ptr]
     /// index of length in store
-    /// only when resizable
+    /// only when indirect
     pub(crate) len: u32,
     /// indirect: value is accessed via indirect pointer
     /// when initial != maximum or is import or export

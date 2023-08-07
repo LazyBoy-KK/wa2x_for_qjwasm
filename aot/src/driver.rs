@@ -147,9 +147,9 @@ impl CodeGenContext {
                 String::new()
             }
         });
-        println!("> Target triple: {}", triple.to_string());
-        println!("> Target CPU: {}", cpu);
-        println!("> Target features: {}", features);
+        eprintln!("> Target triple: {}", triple.to_string());
+        eprintln!("> Target CPU: {}", cpu);
+        eprintln!("> Target features: {}", features);
         let target = Target::from_triple(&triple).map_err(|e| eyre!("{}", e.to_string()))?;
         let level = match opt.level {
             Some(0) => OptimizationLevel::None,

@@ -101,12 +101,12 @@ impl<'wasm> CoreWasmContext<'wasm> {
                                 import.module, import.name, memory.initial
                             );
                             if let Some(max) = memory.maximum {
-                                print!(" {}", max)
+                                eprint!(" {}", max)
                             }
                             if memory.shared {
-                                print!(" shared")
+                                eprint!(" shared")
                             }
-                            println!("))");
+                            eprintln!("))");
                             self.llvm.create_memory(memory, true)?;
                             wasm_encoder::EntityType::Memory(wasm_encoder::MemoryType {
                                 minimum: memory.initial,
@@ -136,9 +136,9 @@ impl<'wasm> CoreWasmContext<'wasm> {
                                 import.module, import.name, self.table_count, table.initial
                             );
                             if let Some(max) = table.maximum {
-                                print!(" {}", max)
+                                eprint!(" {}", max)
                             }
-                            println!(" funcref))");
+                            eprintln!(" funcref))");
                             self.llvm.create_import_table(&table)?;
                             self.table_count += 1;
                             wasm_encoder::EntityType::Table(wasm_encoder::TableType {
@@ -171,9 +171,9 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     eprintln!("  table: {:?}", table);
                     eprint!("  (table (;{};) {}", self.table_count, table.ty.initial);
                     if let Some(max) = table.ty.maximum {
-                        print!(" {}", max)
+                        eprint!(" {}", max)
                     }
-                    println!(" funcref)");
+                    eprintln!(" funcref)");
                     self.llvm.create_table(&table)?;
                     self.table_count += 1;
                     if let TableInit::Expr(constexpr) = table.init {
@@ -341,14 +341,18 @@ impl<'wasm> CoreWasmContext<'wasm> {
             Payload::CustomSection(custom) => {
                 let name = custom.name();
                 eprint!("CustomSection: {}", name);
-                if !name.starts_with(".debug_") && !name.contains("producers") {
+                if name.starts_with(".debug_") {
+                    eprintln!(" ignored") // convert to ELF dwarf?
+                } else if name == "producers" {
+                    eprintln!(" ignored") // print it? check SDK?
+                } else if name == "target_features" {
+                    eprintln!(" ignored") // check feature not implemented
+                } else {
                     eprintln!(" encoded");
                     self.encoding.section(&wasm_encoder::CustomSection {
                         name: custom.name().into(),
                         data: custom.data().into(),
                     });
-                } else {
-                    eprintln!(" ignored")
                 }
             }
             Payload::End(..) => {

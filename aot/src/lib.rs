@@ -384,80 +384,70 @@ impl<'ctx> ModuleContext<'ctx> {
         let i64_ty = self.ctx.i64_type();
         let i32_ty = self.ctx.i32_type();
         let ptr_ty = self.ptr_ty();
-        let mut types = vec![ptr_ty.into(), ptr_ty.into()];
-        let mut base = if let Some(mem) = &mut self.store.memory {
-            if self.store.memory_mode != MemoryMode::SoftMMU {
-                mem.memory_base = 2;
-                mem.page_num = 3;
-                types.push(ptr_ty.into());
-                match mem.vis {
-                    MemoryVisibility::Private => types.push(i32_ty.into()),
-                    _ => types.push(ptr_ty.into()),
-                }
-                3u32
-            } else {
-                mem.memory_base = u32::MAX; // used as softmmu
-                mem.page_num = 2;
-                types.push(ptr_ty.into());
-                match mem.vis {
-                    MemoryVisibility::Private => types.push(i32_ty.into()),
-                    _ => types.push(ptr_ty.into()),
-                }
-                2u32
+
+        struct StructTypeBuilder<'ctx> {
+            types: Vec<BasicTypeEnum<'ctx>>,
+        };
+        impl<'ctx> StructTypeBuilder<'ctx> {
+            fn add(&mut self, ty: BasicTypeEnum<'ctx>) -> u32 {
+                let now = self.types.len();
+                self.types.push(ty);
+                now.try_into().unwrap()
             }
+        }
+
+        let mut builder = StructTypeBuilder { types: vec![] };
+        if let Some(mem) = &mut self.store.memory {
+            mem.memory_base = if self.store.memory_mode != MemoryMode::SoftMMU {
+                builder.add(ptr_ty.into())
+            } else {
+                u32::MAX // filled later
+            };
+            mem.page_num = match mem.vis {
+                MemoryVisibility::Private => builder.add(i32_ty.into()),
+                _ => builder.add(ptr_ty.into()),
+            };
         } else {
             eprintln!("warning: memory is not exsit");
-            1
         };
         let mut globals = std::mem::take(&mut self.store.globals);
         for g in &mut globals {
             match g {
                 AOTGlobal::Mut(global) => {
-                    base += 1;
-                    global.index = base;
-                    if global.indirect {
-                        types.push(ptr_ty.into())
+                    global.index = if global.indirect {
+                        builder.add(ptr_ty.into())
                     } else {
-                        types.push(self.map_wasm_type(global.ty))
-                    }
+                        builder.add(self.map_wasm_type(global.ty))
+                    };
                 }
                 AOTGlobal::Const(val) => {}
                 AOTGlobal::ConstImport(global) => {
-                    base += 1;
-                    global.index = base;
-                    types.push(self.map_wasm_type(global.ty));
+                    global.index = builder.add(self.map_wasm_type(global.ty));
                 }
             }
         }
         self.store.globals = globals;
         for impfunc in &mut self.store.import_funcs {
             if impfunc.indirect {
-                base += 1;
-                impfunc.index = base;
+                impfunc.index = builder.add(ptr_ty.into());
             }
         }
         for table in &mut self.store.tables {
-            table.types = base + 1;
-            table.ptrs = base + 2;
             if table.indirect {
-                table.len = base + 3;
-                base += 3;
-                types.push(ptr_ty.into());
-                types.push(ptr_ty.into());
-                types.push(ptr_ty.into());
+                table.types = builder.add(ptr_ty.into());
+                table.ptrs = builder.add(ptr_ty.into());
+                table.len = builder.add(ptr_ty.into());
             } else {
-                base += 2;
-                types.push(i32_ty.array_type(table.initial).into());
-                types.push(ptr_ty.array_type(table.initial).into());
+                table.types = builder.add(i32_ty.array_type(table.initial).into());
+                table.ptrs = builder.add(ptr_ty.array_type(table.initial).into());
             }
         }
         if self.store.memory_mode == MemoryMode::SoftMMU {
             if let Some(mem) = &mut self.store.memory {
-                base += 1;
-                mem.memory_base = base;
-                types.push(ptr_ty.into());
+                mem.memory_base = builder.add(ptr_ty.into()); // FIXME: which type?
             }
         }
+        let types = builder.types;
         self.store.ty.set_body(&types, false);
         for (idx, impfunc) in self.store.import_funcs.iter().enumerate() {
             if impfunc.indirect {
