@@ -1,11 +1,12 @@
-use wasmparser::{Encoding, ExternalKind, Operator, Parser, Payload, ValType};
+use wasmparser::{Encoding, ExternalKind, Operator, Payload};
 
 use color_eyre::{
     eyre::{bail, ensure},
     Result,
 };
 
-use crate::module::*;
+use super::*;
+use crate::*;
 
 impl Metadata {
     /// parse metadata from wasm encoding binary, ignore code section
@@ -90,7 +91,7 @@ impl Metadata {
                             self.offsets.tables.push(VMTable {
                                 types: 0,
                                 ptrs: 0,
-                                len: 0,
+                                len_pos: 0,
                                 indirect: true,
                                 initial: table.initial,
                                 maximum: table.maximum,
@@ -98,10 +99,11 @@ impl Metadata {
                         }
                         wasmparser::TypeRef::Tag(_) => bail!("unimplemented import type: Tag"),
                     }
+                    self.offsets.import_global_count = self.offsets.globals.len() as u32;
+                    self.offsets.import_table_count = self.offsets.tables.len() as u32
                 }
             }
             Payload::FunctionSection(funcs) => {
-                let base = self.offsets.import_funcs.len();
                 for func in funcs {
                     let type_index = func?;
                     self.funcs.push(InternalFunc {
@@ -117,7 +119,7 @@ impl Metadata {
                     self.offsets.tables.push(VMTable {
                         types: 0,
                         ptrs: 0,
-                        len: 0,
+                        len_pos: 0,
                         indirect, // reset if export
                         initial: table.ty.initial,
                         maximum: table.ty.maximum,
@@ -138,7 +140,7 @@ impl Metadata {
                     let vis = if memory.shared {
                         VMMemoryVisibility::Shared
                     } else {
-                        VMMemoryVisibility::Private
+                        VMMemoryVisibility::Defined
                     };
                     self.offsets.memory = Some(VMMemory {
                         memory_base: 0,

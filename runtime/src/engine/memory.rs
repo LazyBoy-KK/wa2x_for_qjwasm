@@ -5,6 +5,7 @@ pub const PAGE_SIZE: usize = 2usize.pow(16u32);
 use color_eyre::Result;
 
 use crate::engine::Engine;
+use crate::instance::VMMemoryInstance;
 
 const MAX_MEM: NonZeroUsize = NonZeroUsize::new(8 * 1024 * 1024 * 1024).unwrap();
 
@@ -22,21 +23,17 @@ impl Engine {
     }
 
     #[cfg(unix)]
-    pub(crate) fn grow(
-        &self,
-        memory: &mut crate::instance::VMMemoryInstance,
-        size: u32,
-    ) -> Result<u32> {
+    pub(crate) fn grow(&self, memory: &VMMemoryInstance, size: u32) -> Result<u32> {
         use nix::sys::mman;
 
-        let current = memory.page_num;
+        let current = memory.page_num();
         let new = current + size;
         let size = NonZeroUsize::new(new as usize * PAGE_SIZE).unwrap();
         let rw_flags = mman::ProtFlags::PROT_READ | mman::ProtFlags::PROT_WRITE;
         let map_flags = mman::MapFlags::MAP_ANON | mman::MapFlags::MAP_PRIVATE;
-        let addr = NonZeroUsize::new(memory.base as usize).unwrap();
-        let res = unsafe { mman::mmap(Some(addr), size, rw_flags, map_flags, -1, 0) }?;
-        memory.page_num = new;
+        let addr = NonZeroUsize::new(memory.base() as usize).unwrap();
+        unsafe { mman::mmap(Some(addr), size, rw_flags, map_flags, -1, 0) }?;
+        memory.set_page_num(new);
         Ok(current)
     }
 
@@ -72,11 +69,7 @@ impl Engine {
     }
 
     #[cfg(windows)]
-    pub(crate) fn grow(
-        &self,
-        memory: &mut crate::simple::VMMemoryInstance,
-        size: u32,
-    ) -> Result<u32> {
+    pub(crate) fn grow(&self, memory: &VMMemoryInstance, size: u32) -> Result<u32> {
         use color_eyre::eyre::bail;
         use windows_sys::Win32::Foundation::GetLastError;
         use windows_sys::Win32::System::Memory;

@@ -1,6 +1,9 @@
 use anyhow::{anyhow, bail, Context, Result};
 use std::{fs, path::Path};
-use wasmtime::{Val, ValType, Engine};
+use wasmtime::{
+    Engine, ExternRef, Global, Instance, Linker, MemoryType, Module, Mutability, Store, TableType,
+    Val, ValType,
+};
 use wast::{
     core::{HeapType, NanPattern, WastArgCore, WastRetCore},
     token::{Float32, Float64, Id, Span},

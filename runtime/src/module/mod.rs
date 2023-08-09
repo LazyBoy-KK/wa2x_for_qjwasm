@@ -2,15 +2,14 @@ use std::{
     collections::HashMap, ffi::c_void, hint::unreachable_unchecked, mem::size_of, ptr::NonNull,
     sync::Arc,
 };
-use wasmparser::{ExternalKind, FuncType, GlobalType, MemoryType, RefType, TableType, ValType};
 
+#[cfg(feature = "jit")]
 mod jit;
 mod loader;
 mod metadata;
 mod parse;
-mod serialize;
 
-use crate::Engine;
+use crate::*;
 use parse::AOTLibrary;
 
 #[derive(Clone)]
@@ -88,8 +87,8 @@ impl Module {
     }
 
     #[inline]
-    pub fn engine(&self) -> &Engine {
-        &self.inner.engine
+    pub fn engine(&self) -> Engine {
+        self.inner.engine.clone()
     }
 
     pub fn custom_section<'module>(&'module self, name: &str) -> Option<&'module [u8]> {
@@ -140,6 +139,8 @@ pub(crate) struct VMOffsets {
     pub globals: Vec<VMGlobal>,
     pub import_funcs: Vec<ImportFunc>,
     pub tables: Vec<VMTable>,
+    pub import_global_count: u32,
+    pub import_table_count: u32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -183,7 +184,7 @@ impl VMOffsets {
         if let Some(mem) = &mut self.memory {
             // FIXME: SoftMMU have different layout
             mem.memory_base = size.add_size::<usize>();
-            mem.page_num = if mem.vis == VMMemoryVisibility::Private {
+            mem.page_num = if mem.vis == VMMemoryVisibility::Defined {
                 size.add_size::<u32>()
             } else {
                 size.add_size::<usize>()
@@ -210,7 +211,7 @@ impl VMOffsets {
             if table.indirect {
                 table.types = size.add_size::<usize>();
                 table.ptrs = size.add_size::<usize>();
-                table.len = size.add_size::<usize>();
+                table.len_pos = size.add_size::<usize>();
             } else {
                 table.types = size.add_array(table.initial, size_of::<u32>() as u32);
                 table.ptrs = size.add_array(table.initial, size_of::<usize>() as u32);
@@ -227,12 +228,40 @@ pub struct ImportType<'module> {
     ty: ExternType,
 }
 
+impl<'module> ImportType<'module> {
+    pub fn module(&self) -> &str {
+        self.module
+    }
+    pub fn name(&self) -> &str {
+        self.name
+    }
+    pub fn ty(&self) -> ExternType {
+        self.ty.clone()
+    }
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+}
+
 pub struct ExportType<'module> {
     name: &'module str,
     index: u32,
     ty: ExternType,
 }
 
+impl<'module> ExportType<'module> {
+    pub fn name(&self) -> &str {
+        self.name
+    }
+    pub fn ty(&self) -> ExternType {
+        self.ty.clone()
+    }
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum ExternType {
     Func(FuncType),
     Global(GlobalType),
@@ -265,7 +294,7 @@ pub(crate) struct ExportItem {
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum VMMemoryVisibility {
     /// memory is not shared (in threads proposal) and not import or export
-    Private,
+    Defined,
     /// memory is import, but is not shared (in threads proposal)
     Import,
     /// memory is both import, export and shared (in threads proposal)
@@ -342,7 +371,7 @@ pub enum Val {
 }
 
 impl Val {
-    pub(crate) fn zero(ty: ValType) -> Val {
+    pub fn zero(ty: ValType) -> Val {
         match ty {
             ValType::I32 => Val::I32(0),
             ValType::I64 => Val::I64(0),
@@ -351,7 +380,7 @@ impl Val {
             _ => todo!(),
         }
     }
-    fn ty(&self) -> ValType {
+    pub fn ty(&self) -> ValType {
         match self {
             Val::I32(_) => ValType::I32,
             Val::I64(_) => ValType::I64,
@@ -361,7 +390,7 @@ impl Val {
     }
 
     #[inline]
-    pub(crate) unsafe fn get_i32_unchecked(&self) -> i32 {
+    pub unsafe fn get_i32_unchecked(&self) -> i32 {
         match self {
             Val::I32(val) => *val,
             _ => unreachable_unchecked(),
@@ -369,7 +398,7 @@ impl Val {
     }
 
     #[inline]
-    pub(crate) unsafe fn get_i64_unchecked(&self) -> i64 {
+    pub unsafe fn get_i64_unchecked(&self) -> i64 {
         match self {
             Val::I64(val) => *val,
             _ => unreachable_unchecked(),
@@ -377,7 +406,7 @@ impl Val {
     }
 
     #[inline]
-    pub(crate) unsafe fn get_f32_unchecked(&self) -> f32 {
+    pub unsafe fn get_f32_unchecked(&self) -> f32 {
         match self {
             Val::F32(val) => *val,
             _ => unreachable_unchecked(),
@@ -385,7 +414,7 @@ impl Val {
     }
 
     #[inline]
-    pub(crate) unsafe fn get_f64_unchecked(&self) -> f64 {
+    pub unsafe fn get_f64_unchecked(&self) -> f64 {
         match self {
             Val::F64(val) => *val,
             _ => unreachable_unchecked(),
@@ -418,7 +447,7 @@ pub(crate) struct VMTable {
     pub ptrs: u32,
     /// index of length in store
     /// only when indirect
-    pub len: u32,
+    pub len_pos: u32,
     /// indirect: value is accessed via indirect pointer
     /// when initial != maximum or is import or export
     pub indirect: bool,

@@ -1,6 +1,4 @@
-
-pub struct Instance {
-}
+pub struct Instance {}
 
 impl Instance {
     pub fn exports(&self) -> () {}

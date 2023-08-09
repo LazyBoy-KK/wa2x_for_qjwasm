@@ -16,7 +16,6 @@ fn main() {
     }
     if var("CARGO_CFG_WINDOWS").is_ok() {
         if var("CARGO_CFG_TARGET_ENV") == Ok("gnu".to_owned()) {
-
         } else {
             println!(
                 "cargo:rustc-link-arg-bins=/DEF:{}/dynsyms_win.def",

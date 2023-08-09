@@ -1,9 +1,6 @@
 use std::{path::PathBuf, sync::Arc};
 
-use color_eyre::{
-    eyre::{bail, ensure},
-    Result,
-};
+use color_eyre::Result;
 
 mod memory;
 
@@ -20,7 +17,7 @@ pub struct Config {
     #[cfg(any(feature = "jit", feature = "external_aot"))]
     pub(crate) cache: PathBuf,
     #[cfg(feature = "external_aot")]
-    pub(crate) aot_compiler: PathBuf,
+    pub aot_compiler: PathBuf,
 }
 
 #[derive(Clone)]
@@ -41,5 +38,8 @@ impl Engine {
     }
     pub fn config(&self) -> &Config {
         &self.inner.config
+    }
+    pub fn table_size_limit(&self) -> u32 {
+        u16::MAX as u32
     }
 }

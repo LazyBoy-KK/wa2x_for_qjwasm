@@ -1,6 +1,9 @@
-use std::{env, time::{Instant, SystemTime}, marker::PhantomData};
+use std::{
+    env,
+    time::{Instant, SystemTime},
+};
 
-use crate::instance::{VMContext, InstanceInner, MemPtr};
+use crate::instance::{InstanceInner, MemPtr, VMContext};
 
 macros::register_function! {
     pub WASI_SYMBOL_MAP = [
@@ -247,7 +250,7 @@ unsafe extern "C" fn fd_write(
 
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.proc_exit"]
-unsafe extern "C-unwind" fn proc_exit(vmctx: *mut VMContext, code: i32) -> () {
+unsafe extern "C-unwind" fn proc_exit(_vmctx: *mut VMContext, code: i32) -> () {
     if code != 0 {
         panic!("module exit with code: {code}")
     } else {

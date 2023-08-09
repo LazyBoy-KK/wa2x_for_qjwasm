@@ -14,8 +14,7 @@
 //!
 
 /// Simple Instance don't import any memory/global/table
-pub struct Instance {
-}
+pub struct Instance {}
 
 impl Instance {
     pub fn exports(&self) -> () {}

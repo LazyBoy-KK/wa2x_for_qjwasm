@@ -1,3 +1,5 @@
+// vendor from wasmtime 12.0
+// commit de4ede08265e8e984a8fd34be5c0986e13b646b0
 use std::fmt;
 use std::ptr::NonNull;
 

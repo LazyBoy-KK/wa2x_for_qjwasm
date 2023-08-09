@@ -5,10 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::{
-    engine::{Config, Engine},
-    module::*,
-};
+use crate::{engine::Engine, module::*};
 #[cfg(unix)]
 use libloading::os::unix::Library;
 #[cfg(windows)]
@@ -16,11 +13,8 @@ use libloading::os::windows::Library;
 
 pub(crate) type AOTLibrary = Library;
 
-use color_eyre::{
-    eyre::{bail, ensure},
-    Result,
-};
-use wasmparser::{Parser, Payload};
+use color_eyre::{eyre::bail, Result};
+use wasmparser::Parser;
 const METADATA_SYMBOL_NAME: &[u8] = b"__wasm";
 const WASM_MAGIC: u32 = u32::from_le_bytes([b'\0', b'a', b's', b'm']);
 const ELF_MAGIC: u32 = u32::from_le_bytes([0x7fu8, b'E', b'L', b'F']);
@@ -126,12 +120,9 @@ impl Module {
     }
 
     // accept wasm(optional)/wat(optional)/aot
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", any(feature = "jit", feature = "external_aot")))]
     pub unsafe fn from_trusted_file(engine: &Engine, path: impl AsRef<Path>) -> Result<Module> {
-        use std::{
-            fs::File,
-            io::{Read, Seek, SeekFrom},
-        };
+        use std::{fs::File, io::Read};
 
         let mut file = File::open(&path)?;
         let mut header = [0u8; 4];
@@ -163,8 +154,12 @@ impl Module {
                 file.read_to_end(buf)?;
                 if is_wasm {
                     return Self::from_binary(engine, &buf);
-                } else {
-                    return Self::from_wat(engine, &buf);
+                }
+                #[cfg(feature = "jit")]
+                {
+                    if is_wat {
+                        return Self::from_wat(engine, &buf);
+                    }
                 }
             }
             #[cfg(not(any(feature = "external_aot", feature = "jit")))]
@@ -191,7 +186,7 @@ impl Module {
         };
         let mut metadata = Self::from_wasm_metadata_bytes(engine, metadata)?;
         for import in &mut metadata.imports {
-            if import.ty == wasmparser::ExternalKind::Func {
+            if import.ty == ExternalKind::Func && !Self::need_indirect_call(import.module) {
                 if let Some(addr) = crate::wasi::WASI_SYMBOL_MAP.get(import.name) {
                     log::trace!(
                         "Direct import function {}.{} resolve to {:0x?}",
@@ -202,7 +197,7 @@ impl Module {
                     metadata.offsets.import_funcs[import.index as usize].addr =
                         Some(NonNull::new(*addr as *mut c_void).unwrap())
                 } else {
-                    log::warn!(
+                    bail!(
                         "Unknown direct import function: {}.{}",
                         import.module,
                         import.name
@@ -218,7 +213,7 @@ impl Module {
                 log::trace!("Internal func{} resolve to {:0x?}", func_index, *func_addr);
                 funcs.addr = Some(NonNull::new(*func_addr).unwrap());
             } else {
-                log::warn!("Internal func{} can't resolve", func_index);
+                bail!("Internal func{} can't resolve", func_index);
             }
         }
         metadata.offsets.fill_offset();
@@ -232,7 +227,7 @@ impl Module {
     }
 
     // accept wasm only
-    pub fn validate(engine: &Engine, binary: &[u8]) -> Result<()> {
+    pub fn validate(_engine: &Engine, binary: &[u8]) -> Result<()> {
         wasmparser::validate(binary)?;
         Ok(())
     }
@@ -251,7 +246,7 @@ impl Module {
     }
 
     pub(crate) fn from_wasm_metadata_bytes(
-        engine: &Engine,
+        _engine: &Engine,
         bytes: &'static [u8],
     ) -> Result<Metadata> {
         let mut metadata = Metadata::default();
@@ -265,15 +260,4 @@ impl Module {
     fn need_indirect_call(module: &str) -> bool {
         module != "wasi_snapshot_preview1"
     }
-}
-
-#[test]
-fn test_aot() {
-    let config = Config::default();
-    let engine = Engine::new(config).unwrap();
-    let module = unsafe {
-        Module::from_aot_file(&engine, "/home/han/Project/runtime/coremark.new.so").unwrap()
-    };
-    let mut instance = crate::simple::InstanceInner::new(module.clone()).unwrap();
-    unsafe { instance.as_mut().start().unwrap() }
 }
