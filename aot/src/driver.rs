@@ -11,13 +11,13 @@ use std::{
 use clap::{Parser, ValueEnum};
 use color_eyre::{
     eyre::eyre,
-    eyre::{bail, ContextCompat, anyhow},
+    eyre::{bail, ContextCompat},
     Result,
 };
 use inkwell::{
     passes::{PassManager, PassManagerBuilder},
     targets::{FileType, Target, TargetMachine, TargetTriple},
-    OptimizationLevel,
+    OptimizationLevel, module::Module,
 };
 
 use crate::{utils, wasm::CoreWasmContext};
@@ -114,36 +114,6 @@ impl Format {
     }
 }
 
-
-pub struct InkwellContext(inkwell::context::Context);
-
-impl InkwellContext {
-    pub fn new() -> Self {
-        Self (
-            inkwell::context::Context::create()
-        )
-    }
-}
-
-pub struct InkwellModule<'ctx>(inkwell::module::Module<'ctx>);
-
-impl<'ctx> InkwellModule<'ctx> {
-    pub fn get_jit_execution_engine(&self) -> Result<InkwellExecutionEngine> {
-        Ok(InkwellExecutionEngine(
-            self.0.create_jit_execution_engine(inkwell::OptimizationLevel::None)
-                .map_err(|e| anyhow!("{e:?}"))?
-        ))
-    }
-}
-
-pub struct InkwellExecutionEngine<'ctx>(inkwell::execution_engine::ExecutionEngine<'ctx>);
-
-impl<'ctx> InkwellExecutionEngine<'ctx> {
-    pub fn get_function_address(&self, name: &str) -> Result<usize> {
-        Ok(self.0.get_function_address(name)?)
-    }
-}
-
 pub struct CodeGenContext {
     pub pm: PassManagerBuilder,
     pub tm: TargetMachine,
@@ -210,24 +180,24 @@ impl CodeGenContext {
     }
 
     pub fn parse_raw<'wasm>(
-        llvm_ctx: &'wasm InkwellContext, 
+        llvm_ctx: &'wasm inkwell::context::Context, 
         module_name: String, 
         buf: &'wasm [u8],
-    ) -> Result<(InkwellModule<'wasm>, Vec<u8>)> {
+    ) -> Result<(Module<'wasm>, Vec<u8>)> {
         if wasmparser::Parser::is_component(buf) {
             bail!("WebAssembly component is WIP")
         } else if wasmparser::Parser::is_core_wasm(buf) {
-            let mut ctx = CoreWasmContext::new(&llvm_ctx.0, module_name);
+            let mut ctx = CoreWasmContext::new(&llvm_ctx, module_name);
             ctx.parse_core_wasm_bytes(buf)?;
             let (module, metadata) = ctx.finish();
-            Ok((InkwellModule(module), metadata))
+            Ok((module, metadata))
         } else {
             bail!("Unknown input file");
         }
     }
 
     pub fn compile(&self, input: &Path, mut output: PathBuf) -> Result<()> {
-        let ctx = InkwellContext::new();
+        let ctx = inkwell::context::Context::create();
         let buf = self.load_file(&input)?;
         let extension = self.format.extension(EnvOs::from(&self.triple));
         output.set_extension(extension);
@@ -312,12 +282,12 @@ impl CodeGenContext {
         Ok(())
     }
 
-    pub fn run_on(pmb: &PassManagerBuilder, module: &InkwellModule<'_>) -> Result<()> {
+    pub fn run_on(pmb: &PassManagerBuilder, module: &Module<'_>) -> Result<()> {
         eprintln!("> Run LLVM Pass on module");
         let pm = PassManager::create(());
         pmb.populate_module_pass_manager(&pm);
-        pm.run_on(&module.0);
-        if let Err(e) = module.0.verify() {
+        pm.run_on(&module);
+        if let Err(e) = module.verify() {
             // module
             //     .print_to_file(path)
             //     .map_err(|e| eyre!(e.to_string()))?;
@@ -326,9 +296,8 @@ impl CodeGenContext {
         Ok(())
     }
 
-    pub fn output_module(&self, module: &InkwellModule<'_>, metadata: &[u8], path: &Path) -> Result<()> {
+    pub fn output_module(&self, module: &Module<'_>, metadata: &[u8], path: &Path) -> Result<()> {
         eprintln!("> Write output to {:?}", path);
-        let module = &module.0;
         match self.format {
             Format::BC => {
                 if !module.write_bitcode_to_path(path) {

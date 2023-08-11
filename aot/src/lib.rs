@@ -33,7 +33,9 @@ use inkwell::{
     AddressSpace, FloatPredicate, IntPredicate,
 };
 
-pub use driver::{CodeGenContext, CompileOptions, EnvOs, Format, InkwellContext, InkwellModule, InkwellExecutionEngine};
+pub use inkwell;
+
+pub use driver::{CodeGenContext, CompileOptions, EnvOs, Format};
 use module::*;
 use wasmparser::{
     BlockType, BrTable, Export, ExternalKind, FuncType, Global, GlobalType, HeapType, Ieee32,

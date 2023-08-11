@@ -14,7 +14,7 @@ cfg-if = '1.0'
 tempfile = "3.6.0"
 sptr = "0.3.2"
 wat = {version = "1.0", optional = true }
-wasm-llvm = { path = "../aot" }
+wasm-llvm = { path = "../aot", optional = true }
 
 [dependencies.macros]
 path = '../macros'
@@ -42,6 +42,6 @@ features = [
 default = ["std", "external_aot", "wat"]
 wat = ["dep:wat", "std"]
 std = []
-jit = []
+jit = ["wasm-llvm"]
 external_aot = []
 elf_loader = []

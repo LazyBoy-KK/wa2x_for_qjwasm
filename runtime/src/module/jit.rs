@@ -4,18 +4,19 @@ use color_eyre::{Result, eyre::bail, eyre::anyhow};
 use wasmparser::ExternalKind;
 
 use super::{ModuleInner, ExecutionEnginePtr};
+use wasm_llvm::inkwell;
 
 impl Module {
     // accept wasm
     pub fn from_binary(engine: &Engine, binary: impl AsRef<[u8]>) -> Result<Module> {
-        let llvm_ctx = wasm_llvm::InkwellContext::new();
+        let llvm_ctx = inkwell::context::Context::create();
         let (module, metadata) = wasm_llvm::CodeGenContext::parse_raw(&llvm_ctx, "jit_module".to_string(), binary.as_ref())?;
         let metadata_slice = unsafe {
             let (ptr, len, _) = metadata.into_raw_parts();
             std::slice::from_raw_parts(ptr, len)
         };
         let mut metadata = Module::from_wasm_metadata_bytes(engine, metadata_slice)?;
-        let execution_engine = module.get_jit_execution_engine().
+        let execution_engine = module.create_jit_execution_engine(inkwell::OptimizationLevel::None).
             map_err(|e| anyhow!("{}", e.to_string()))?;
 
         for import in &mut metadata.imports {
