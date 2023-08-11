@@ -8,7 +8,7 @@ mod jit;
 mod loader;
 mod metadata;
 mod parse;
-
+#[cfg(feature = "jit")]
 use wasm_llvm::InkwellExecutionEngine;
 
 use crate::*;
