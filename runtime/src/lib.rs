@@ -3,6 +3,7 @@
 #![feature(const_option)]
 #![feature(ascii_char)]
 #![feature(offset_of)]
+#![feature(vec_into_raw_parts)]
 
 mod builtin;
 mod engine;

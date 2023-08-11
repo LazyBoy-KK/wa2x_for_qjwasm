@@ -14,6 +14,7 @@ tempfile = "3.6.0"
 wast = "62.0.0"
 wasm-encoder = "0.31"
 object = { version = "0.31", features = ["write"] }
+log = "0.4"
 
 [build-dependencies]
 cc = "1.0"

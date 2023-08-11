@@ -9,8 +9,9 @@ mod loader;
 mod metadata;
 mod parse;
 
+use wasm_llvm::InkwellExecutionEngine;
+
 use crate::*;
-use parse::AOTLibrary;
 
 #[derive(Clone)]
 pub struct Module {
@@ -111,10 +112,39 @@ impl Module {
     }
 }
 
+#[cfg(unix)]
+pub(crate) type AOTLibrary = libloading::os::unix::Library;
+#[cfg(windows)]
+pub(crate) type AOTLibrary = libloading::os::windows::Library;
+
+pub(crate) struct ExecutionEnginePtr(usize);
+
+impl ExecutionEnginePtr {
+    pub fn new(engine: InkwellExecutionEngine) -> Self {
+        let box_engine = Box::new(engine);
+        let ptr = Box::into_raw(box_engine) as usize;
+        Self(ptr)
+    }
+}
+
+impl Drop for ExecutionEnginePtr {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = Box::from_raw(self.0 as *mut InkwellExecutionEngine);
+        }
+    }
+}
+
+enum Library {
+    AOTLibrary(AOTLibrary),
+    // ExecutionEngine pointer
+    ExecutionEngine(ExecutionEnginePtr),
+}
+
 pub(crate) struct ModuleInner {
     engine: Engine,
     metadata: Metadata,
-    library: AOTLibrary,
+    library: Library,
 }
 
 #[derive(Debug, Default)]

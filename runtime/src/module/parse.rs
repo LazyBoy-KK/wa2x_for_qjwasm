@@ -11,8 +11,6 @@ use libloading::os::unix::Library;
 #[cfg(windows)]
 use libloading::os::windows::Library;
 
-pub(crate) type AOTLibrary = Library;
-
 use color_eyre::{eyre::bail, Result};
 use wasmparser::Parser;
 const METADATA_SYMBOL_NAME: &[u8] = b"__wasm";
@@ -114,7 +112,7 @@ impl Module {
     }
 
     // accept wat file
-    #[cfg(all(feature = "jit", feature = "std"))]
+    #[cfg(all(feature = "external_aot", feature = "std"))]
     pub fn from_wat_file(engine: &Engine, path: impl AsRef<Path>) -> Result<Module> {
         Self::from_file(engine, path)
     }
@@ -149,16 +147,18 @@ impl Module {
             }
             #[cfg(feature = "jit")]
             {
-                file.seek(SeekFrom::Start(0));
+                use std::io::{Seek, SeekFrom};
+                file.seek(SeekFrom::Start(0))?;
                 let mut buf = vec![];
-                file.read_to_end(buf)?;
+                file.read_to_end(&mut buf)?;
                 if is_wasm {
                     return Self::from_binary(engine, &buf);
                 }
-                #[cfg(feature = "jit")]
+                #[cfg(feature = "wat")]
                 {
                     if is_wat {
-                        return Self::from_wat(engine, &buf);
+                        let wat_str = std::str::from_utf8(&buf)?;
+                        return Self::from_wat(engine, &wat_str);
                     }
                 }
             }
@@ -220,7 +220,7 @@ impl Module {
         Ok(Module {
             inner: Arc::new(ModuleInner {
                 engine: engine.clone(),
-                library: lib,
+                library: super::Library::AOTLibrary(lib),
                 metadata,
             }),
         })
@@ -257,7 +257,7 @@ impl Module {
     }
 
     // NOTE: keep sync with aot compiler
-    fn need_indirect_call(module: &str) -> bool {
+    pub(crate) fn need_indirect_call(module: &str) -> bool {
         module != "wasi_snapshot_preview1"
     }
 }
