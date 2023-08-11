@@ -112,7 +112,7 @@ impl Module {
     }
 
     // accept wat file
-    #[cfg(all(feature = "external_aot", feature = "std"))]
+    #[cfg(all(not(feature = "jit"), feature = "external_aot", feature = "std"))]
     pub fn from_wat_file(engine: &Engine, path: impl AsRef<Path>) -> Result<Module> {
         Self::from_file(engine, path)
     }
