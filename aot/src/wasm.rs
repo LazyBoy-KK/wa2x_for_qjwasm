@@ -38,7 +38,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
     fn parse_core_wasm_section(&mut self, payload: Payload<'wasm>) -> Result<()> {
         match payload {
             Payload::Version { num, encoding, .. } => match encoding {
-                Encoding::Module => log::info!("> WebAswembly core module version {}", num),
+                Encoding::Module => log::info!("WebAswembly core module version {}", num),
                 Encoding::Component => bail!("Unexpected WebAssembly component version {}", num),
             },
             Payload::TypeSection(tys) => {
