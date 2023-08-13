@@ -34,6 +34,7 @@ use inkwell::{
 };
 
 pub use inkwell;
+pub use llvm_sys;
 
 pub use driver::{CodeGenContext, CompileOptions, EnvOs, Format};
 use module::*;

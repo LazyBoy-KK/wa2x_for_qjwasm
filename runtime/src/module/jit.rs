@@ -7,7 +7,8 @@ use super::ModuleInner;
 use wasm_llvm::inkwell;
 
 pub(crate) struct JITLibrary {
-    _llvm_ctx: Arc<wasm_llvm::inkwell::context::Context>,
+    _llvm_ctx: wasm_llvm::inkwell::context::Context,
+    _module: *mut wasm_llvm::llvm_sys::LLVMModule,
     _execution_engine: inkwell::execution_engine::ExecutionEngine<'static>,
     _metadata: Vec<u8>,
 }
@@ -15,16 +16,13 @@ pub(crate) struct JITLibrary {
 impl Module {
     // accept wasm
     pub fn from_binary(engine: &Engine, binary: impl AsRef<[u8]>) -> Result<Module> {
-        let llvm_ctx = Arc::new(inkwell::context::Context::create());
-        let (module, metadata) = wasm_llvm::CodeGenContext::parse_raw(
-            &llvm_ctx,
+        let llvm_ctx = inkwell::context::Context::create();
+        let (module, metadata_buf) = wasm_llvm::CodeGenContext::parse_raw(
+            unsafe { std::mem::transmute(&llvm_ctx) },
             "jit_module".to_string(),
             binary.as_ref(),
         )?;
-        let (metadata_slice, ptr, len) = unsafe {
-            let (ptr, len, _) = metadata.into_raw_parts();
-            (std::slice::from_raw_parts(ptr, len), ptr, len)
-        };
+        let metadata_slice = unsafe { std::mem::transmute(metadata_buf.as_slice()) };
         let mut metadata = Module::from_wasm_metadata_bytes(engine, metadata_slice)?;
         let execution_engine = module
             .create_jit_execution_engine(inkwell::OptimizationLevel::Default)
@@ -69,9 +67,10 @@ impl Module {
                 engine: engine.clone(),
                 metadata,
                 library: super::Library::JITLibrary(JITLibrary {
-                    _llvm_ctx: llvm_ctx.clone(),
+                    _llvm_ctx: llvm_ctx,
+                    _module: module.as_mut_ptr(),
                     _execution_engine: unsafe { std::mem::transmute(execution_engine) },
-                    _metadata: unsafe { Vec::from_raw_parts(ptr, len, len) },
+                    _metadata: metadata_buf,
                 }),
             }),
         })

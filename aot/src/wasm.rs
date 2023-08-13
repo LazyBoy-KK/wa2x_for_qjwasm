@@ -48,16 +48,12 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     match ty {
                         wasmparser::Type::Func(fty) => {
                             let mut params = vec![];
-                            if !fty.params().is_empty() {
-                                for p in fty.params() {
-                                    params.push(map_val_type(*p))
-                                }
+                            for p in fty.params() {
+                                params.push(map_val_type(*p))
                             }
                             let mut results = vec![];
-                            if !fty.results().is_empty() {
-                                for r in fty.results() {
-                                    results.push(map_val_type(*r))
-                                }
+                            for r in fty.results() {
+                                results.push(map_val_type(*r))
                             }
                             self.llvm.types.push(fty);
                             encoding_types.function(params, results);
@@ -126,16 +122,9 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 log::info!("Function section parsed");
             }
             Payload::TableSection(tables) => {
-                log::info!("Table section:");
                 let mut encoding_tables = wasm_encoder::TableSection::new();
                 for table in tables {
                     let table = table?;
-                    log::info!("  table: {:?}", table);
-                    log::info!("  (table (;{};) {}", self.table_count, table.ty.initial);
-                    if let Some(max) = table.ty.maximum {
-                        log::info!(" {}", max)
-                    }
-                    log::info!(" funcref)");
                     self.llvm.create_table(&table)?;
                     self.table_count += 1;
                     if let TableInit::Expr(constexpr) = table.init {
@@ -156,13 +145,13 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     }
                 }
                 self.encoding.section(&encoding_tables);
+                log::info!("Table section parsed");
+
             }
             Payload::MemorySection(memories) => {
-                log::info!("Memory section:");
                 let mut encoding_memory = wasm_encoder::MemorySection::new();
                 for mem in memories {
                     let mem = mem?;
-                    log::info!("  memory: {:?}", mem);
                     self.llvm.create_memory(mem, false)?;
                     encoding_memory.memory(wasm_encoder::MemoryType {
                         minimum: mem.initial,
@@ -172,16 +161,16 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     });
                 }
                 self.encoding.section(&encoding_memory);
+                log::info!("Memory section parsed");
+
             }
             Payload::TagSection(_) => {
                 todo!("WebAssembly Tag is not supported")
             }
             Payload::GlobalSection(globals) => {
-                log::info!("Global section:");
                 let mut encoding_global = wasm_encoder::GlobalSection::new();
                 for global in globals {
                     let global = global?;
-                    log::info!("  global: {:?}", global);
                     self.llvm.create_global(&global)?;
                     self.global_count += 1;
                     encoding_global.global(
@@ -193,31 +182,29 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     );
                 }
                 self.encoding.section(&encoding_global);
+                log::info!("Global section parsed");
+
             }
             Payload::ExportSection(exports) => {
-                log::info!("Export section:");
                 let mut encoding_export = wasm_encoder::ExportSection::new();
                 for export in exports {
                     let export = export?;
-                    log::info!("  export: {:?}", export);
                     self.llvm.setup_export(&export)?;
                     encoding_export.export(export.name, map_export_type(export.kind), export.index);
                 }
                 self.encoding.section(&encoding_export);
+                log::info!("Export section parsed");
             }
             Payload::StartSection { func, .. } => {
-                log::info!("Start section:");
-                log::info!("  start function: {}", func);
                 self.encoding.section(&wasm_encoder::StartSection {
                     function_index: func,
                 });
+                log::info!("Start section parsed");
             }
             Payload::ElementSection(elems) => {
-                log::info!("Element section:");
                 let mut encoding_elements = wasm_encoder::ElementSection::new();
                 for elem in elems {
                     let elem = elem?;
-                    log::info!("  elem: {:?} {:?}", elem.ty, elem.range);
                     let encoding_const_expr: wasm_encoder::ConstExpr;
                     let encoding_funcs: Vec<u32>;
                     let mut encoding_exprs: Vec<wasm_encoder::ConstExpr>;
@@ -257,28 +244,26 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     });
                 }
                 self.encoding.section(&encoding_elements);
+                log::info!("Element section parsed");
             }
-            Payload::DataCountSection { count, .. } => {
-                log::info!("Number of data sections: {count}");
+            Payload::DataCountSection { .. } => {
+                log::info!("Data sections parsed");
             }
-            Payload::CodeSectionStart { count, size, .. } => {
-                log::info!("Number of function: {count}");
-                log::info!("Size of code section: {size}");
+            Payload::CodeSectionStart { .. } => {
                 self.llvm.finish_store_setup()?;
+                log::info!("CodeSection start parsed");
             }
             Payload::CodeSectionEntry(code) => {
                 let locals = code.get_locals_reader()?;
                 let ops = code.get_operators_reader()?;
                 self.llvm.compile_function(locals, ops)?;
-                log::info!("CodeSection parsed: func{}", self.func_count);
                 self.func_count += 1;
+                log::info!("CodeSection entry parsed");
             }
             Payload::DataSection(datas) => {
-                log::info!("Data section:");
                 let mut encoding_datas = wasm_encoder::DataSection::new();
                 for data in datas {
                     let data = data?;
-                    log::info!("{}B ", data.data.len());
                     let constexpr;
                     encoding_datas.segment(wasm_encoder::DataSegment {
                         mode: match data.kind {
@@ -318,7 +303,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 }
             }
             Payload::End(..) => {
-                log::info!("> Parsing WebAssembly core module completed")
+                log::info!("Parsing WebAssembly core module completed")
             }
             p @ _ => todo!("unknown section: {:?}", p),
         }

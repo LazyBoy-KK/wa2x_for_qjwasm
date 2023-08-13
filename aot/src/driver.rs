@@ -174,10 +174,10 @@ impl CodeGenContext {
         })
     }
 
-    pub fn parse_raw<'wasm>(
+    pub fn parse_raw<'wasm, 'a: 'wasm>(
         llvm_ctx: &'wasm inkwell::context::Context,
         module_name: String,
-        buf: &'wasm [u8],
+        buf: &'a [u8],
     ) -> Result<(Module<'wasm>, Vec<u8>)> {
         if wasmparser::Parser::is_component(buf) {
             bail!("WebAssembly component is WIP")
@@ -285,7 +285,7 @@ impl CodeGenContext {
         pm.run_on(&module);
         if let Err(e) = module.verify() {
             bail!(
-                "LLVM Module verfiy error: {}, module:{}",
+                "LLVM Module verfiy error: {}\nmodule:{}\n",
                 e.to_string(),
                 module.to_string()
             )
