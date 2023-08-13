@@ -77,7 +77,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 self.encoding.section(&encoding_types);
             }
             Payload::ImportSection(imports) => {
-                log::info!("Import section:");
+                log::debug!("Import section parsed");
                 let mut encoding_imports = wasm_encoder::ImportSection::new();
                 for import in imports {
                     let import = import?;
