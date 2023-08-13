@@ -15,9 +15,10 @@ use color_eyre::{
     Result,
 };
 use inkwell::{
+    module::Module,
     passes::{PassManager, PassManagerBuilder},
     targets::{FileType, Target, TargetMachine, TargetTriple},
-    OptimizationLevel, module::Module,
+    OptimizationLevel,
 };
 
 use crate::{utils, wasm::CoreWasmContext};
@@ -173,15 +174,9 @@ impl CodeGenContext {
         })
     }
 
-    pub(crate) fn load_file(&self, input: &Path) -> Result<Vec<u8>> {
-        eprintln!("> Read {:?}", input);
-        let buf = std::fs::read(&input)?;
-        Ok(buf)
-    }
-
     pub fn parse_raw<'wasm>(
-        llvm_ctx: &'wasm inkwell::context::Context, 
-        module_name: String, 
+        llvm_ctx: &'wasm inkwell::context::Context,
+        module_name: String,
         buf: &'wasm [u8],
     ) -> Result<(Module<'wasm>, Vec<u8>)> {
         if wasmparser::Parser::is_component(buf) {
@@ -198,14 +193,15 @@ impl CodeGenContext {
 
     pub fn compile(&self, input: &Path, mut output: PathBuf) -> Result<()> {
         let ctx = inkwell::context::Context::create();
-        let buf = self.load_file(&input)?;
+        eprintln!("> Read {:?}", input);
+        let buf = std::fs::read(&input)?;
         let extension = self.format.extension(EnvOs::from(&self.triple));
         output.set_extension(extension);
         let filename = input
-                .file_name()
-                .context("can't get filename")?
-                .to_string_lossy()
-                .to_string();
+            .file_name()
+            .context("can't get filename")?
+            .to_string_lossy()
+            .to_string();
         let (module, metadata) = Self::parse_raw(&ctx, filename, &buf)?;
         Self::run_on(&self.pm, &module)?;
         self.output_module(&module, &metadata, &output)?;
@@ -288,10 +284,11 @@ impl CodeGenContext {
         pmb.populate_module_pass_manager(&pm);
         pm.run_on(&module);
         if let Err(e) = module.verify() {
-            // module
-            //     .print_to_file(path)
-            //     .map_err(|e| eyre!(e.to_string()))?;
-            bail!("LLVM Module verfiy error: {}", e.to_string())
+            bail!(
+                "LLVM Module verfiy error: {}, module:{}",
+                e.to_string(),
+                module.to_string()
+            )
         }
         Ok(())
     }

@@ -42,32 +42,23 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 Encoding::Component => bail!("Unexpected WebAssembly component version {}", num),
             },
             Payload::TypeSection(tys) => {
-                log::debug!("Type section parsed");
                 let mut encoding_types = wasm_encoder::TypeSection::new();
                 for ty in tys {
                     let ty = ty?;
                     match ty {
                         wasmparser::Type::Func(fty) => {
                             let mut params = vec![];
-                            log::info!("  (func");
                             if !fty.params().is_empty() {
-                                log::info!(" (param");
                                 for p in fty.params() {
-                                    log::info!(" {:?}", p.to_string().to_ascii_lowercase());
                                     params.push(map_val_type(*p))
                                 }
-                                log::info!(")");
                             }
                             let mut results = vec![];
                             if !fty.results().is_empty() {
-                                log::info!(" (result");
                                 for r in fty.results() {
-                                    log::info!(" {}", r.to_string().to_ascii_lowercase());
                                     results.push(map_val_type(*r))
                                 }
-                                log::info!(")");
                             }
-                            log::info!(")");
                             self.llvm.types.push(fty);
                             encoding_types.function(params, results);
                         }
@@ -75,18 +66,14 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     }
                 }
                 self.encoding.section(&encoding_types);
+                log::debug!("Type section parsed");
             }
             Payload::ImportSection(imports) => {
-                log::debug!("Import section parsed");
                 let mut encoding_imports = wasm_encoder::ImportSection::new();
                 for import in imports {
                     let import = import?;
                     let encoding_import = match import.ty {
                         TypeRef::Func(idx) => {
-                            log::info!(
-                                "  (import \"{}\" \"{}\" (func (;{};) (type {})))",
-                                import.module, import.name, self.func_count, idx
-                            );
                             self.llvm.create_import_function(
                                 idx as usize,
                                 import.module,
@@ -96,17 +83,6 @@ impl<'wasm> CoreWasmContext<'wasm> {
                             wasm_encoder::EntityType::Function(idx)
                         }
                         TypeRef::Memory(memory) => {
-                            log::info!(
-                                "  (import \"{}\" \"{}\" (memory (;0;) {}",
-                                import.module, import.name, memory.initial
-                            );
-                            if let Some(max) = memory.maximum {
-                                log::info!(" {}", max)
-                            }
-                            if memory.shared {
-                                log::info!(" shared")
-                            }
-                            log::info!("))");
                             self.llvm.create_memory(memory, true)?;
                             wasm_encoder::EntityType::Memory(wasm_encoder::MemoryType {
                                 minimum: memory.initial,
@@ -116,13 +92,6 @@ impl<'wasm> CoreWasmContext<'wasm> {
                             })
                         }
                         TypeRef::Global(global) => {
-                            log::info!(
-                                "  (import \"{}\" \"{}\" (global (;{};) (mut {}))",
-                                import.module,
-                                import.name,
-                                self.global_count,
-                                global.content_type.to_string().to_ascii_lowercase()
-                            );
                             self.llvm.create_import_global(&global)?;
                             self.global_count += 1;
                             wasm_encoder::EntityType::Global(wasm_encoder::GlobalType {
@@ -131,14 +100,6 @@ impl<'wasm> CoreWasmContext<'wasm> {
                             })
                         }
                         TypeRef::Table(table) => {
-                            log::info!(
-                                "  (import \"{}\" \"{}\" (table (;{};) {}",
-                                import.module, import.name, self.table_count, table.initial
-                            );
-                            if let Some(max) = table.maximum {
-                                log::info!(" {}", max)
-                            }
-                            log::info!(" funcref))");
                             self.llvm.create_import_table(&table)?;
                             self.table_count += 1;
                             wasm_encoder::EntityType::Table(wasm_encoder::TableType {
@@ -152,6 +113,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     encoding_imports.import(import.module, import.name, encoding_import);
                 }
                 self.encoding.section(&encoding_imports);
+                log::debug!("Import section parsed");
             }
             Payload::FunctionSection(funcs) => {
                 let mut encoding_funcs = wasm_encoder::FunctionSection::new();

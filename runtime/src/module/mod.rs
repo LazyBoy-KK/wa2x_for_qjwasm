@@ -9,9 +9,6 @@ mod loader;
 mod metadata;
 mod parse;
 
-#[cfg(feature = "jit")]
-use wasm_llvm::inkwell::execution_engine::ExecutionEngine;
-
 use crate::*;
 
 #[derive(Clone)]
@@ -118,32 +115,10 @@ pub(crate) type AOTLibrary = libloading::os::unix::Library;
 #[cfg(windows)]
 pub(crate) type AOTLibrary = libloading::os::windows::Library;
 
-#[cfg(feature = "jit")]
-pub(crate) struct ExecutionEnginePtr(usize);
-
-#[cfg(feature = "jit")]
-impl ExecutionEnginePtr {
-    pub fn new(engine: ExecutionEngine) -> Self {
-        let box_engine = Box::new(engine);
-        let ptr = Box::into_raw(box_engine) as usize;
-        Self(ptr)
-    }
-}
-
-#[cfg(feature = "jit")]
-impl Drop for ExecutionEnginePtr {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = Box::from_raw(self.0 as *mut ExecutionEngine);
-        }
-    }
-}
-
 enum Library {
     AOTLibrary(AOTLibrary),
-    // ExecutionEngine pointer
     #[cfg(feature = "jit")]
-    ExecutionEngine(ExecutionEnginePtr),
+    JITLibrary(jit::JITLibrary),
 }
 
 pub(crate) struct ModuleInner {
