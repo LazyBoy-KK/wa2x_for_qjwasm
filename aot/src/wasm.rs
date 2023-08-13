@@ -42,7 +42,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 Encoding::Component => bail!("Unexpected WebAssembly component version {}", num),
             },
             Payload::TypeSection(tys) => {
-                log::info!("Type section:");
+                log::debug!("Type section parsed");
                 let mut encoding_types = wasm_encoder::TypeSection::new();
                 for ty in tys {
                     let ty = ty?;
