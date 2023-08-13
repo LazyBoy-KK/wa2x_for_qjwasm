@@ -16,7 +16,7 @@ impl Module {
             std::slice::from_raw_parts(ptr, len)
         };
         let mut metadata = Module::from_wasm_metadata_bytes(engine, metadata_slice)?;
-        let execution_engine = module.create_jit_execution_engine(inkwell::OptimizationLevel::None).
+        let execution_engine = module.create_jit_execution_engine(inkwell::OptimizationLevel::Default).
             map_err(|e| anyhow!("{}", e.to_string()))?;
 
         for import in &mut metadata.imports {
