@@ -247,7 +247,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 log::debug!("Element section parsed");
             }
             Payload::DataCountSection { .. } => {
-                log::info!("Data sections parsed");
+                log::debug!("Data sections parsed");
             }
             Payload::CodeSectionStart { .. } => {
                 self.llvm.finish_store_setup()?;
