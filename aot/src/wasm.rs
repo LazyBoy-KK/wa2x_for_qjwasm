@@ -251,7 +251,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
             }
             Payload::CodeSectionStart { .. } => {
                 self.llvm.finish_store_setup()?;
-                log::info!("CodeSection start parsed");
+                log::debug!("CodeSection start parsed");
             }
             Payload::CodeSectionEntry(code) => {
                 let locals = code.get_locals_reader()?;
