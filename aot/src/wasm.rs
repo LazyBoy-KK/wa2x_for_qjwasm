@@ -258,7 +258,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 let ops = code.get_operators_reader()?;
                 self.llvm.compile_function(locals, ops)?;
                 self.func_count += 1;
-                log::info!("CodeSection entry parsed");
+                log::debug!("CodeSection parsed: func{}", self.func_count);
             }
             Payload::DataSection(datas) => {
                 let mut encoding_datas = wasm_encoder::DataSection::new();
