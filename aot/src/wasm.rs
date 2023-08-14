@@ -244,7 +244,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     });
                 }
                 self.encoding.section(&encoding_elements);
-                log::info!("Element section parsed");
+                log::debug!("Element section parsed");
             }
             Payload::DataCountSection { .. } => {
                 log::info!("Data sections parsed");
