@@ -193,7 +193,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     encoding_export.export(export.name, map_export_type(export.kind), export.index);
                 }
                 self.encoding.section(&encoding_export);
-                log::info!("Export section parsed");
+                log::debug!("Export section parsed");
             }
             Payload::StartSection { func, .. } => {
                 self.encoding.section(&wasm_encoder::StartSection {
