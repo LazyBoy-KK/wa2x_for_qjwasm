@@ -1,6 +1,6 @@
 use crate::{module::Module, Engine};
 use color_eyre::{eyre::anyhow, eyre::bail, Result};
-use std::{ffi::c_void, path::Path, ptr::NonNull, sync::Arc};
+use std::{ffi::c_void, mem::ManuallyDrop, path::Path, ptr::NonNull, sync::Arc};
 use wasmparser::ExternalKind;
 
 use super::ModuleInner;
@@ -9,16 +9,16 @@ use wasm_llvm::inkwell;
 pub(crate) struct JITLibrary {
     _llvm_ctx: wasm_llvm::inkwell::context::Context,
     _module: *mut wasm_llvm::llvm_sys::LLVMModule,
-    _execution_engine: Option<inkwell::execution_engine::ExecutionEngine<'static>>,
+    _execution_engine: ManuallyDrop<inkwell::execution_engine::ExecutionEngine<'static>>,
     _metadata: Vec<u8>,
 }
 
 impl Drop for JITLibrary {
     fn drop(&mut self) {
-        if let Some(execution_engine) = self._execution_engine.take() {
-            drop(execution_engine);
+        unsafe { 
+            ManuallyDrop::drop(&mut self._execution_engine);
+            wasm_llvm::llvm_sys::core::LLVMDisposeModule(self._module);
         }
-        unsafe { wasm_llvm::llvm_sys::core::LLVMDisposeModule(self._module); }
     }
 }
 
@@ -78,7 +78,7 @@ impl Module {
                 library: super::Library::JITLibrary(JITLibrary {
                     _llvm_ctx: llvm_ctx,
                     _module: module.as_mut_ptr(),
-                    _execution_engine: Some(unsafe { std::mem::transmute(execution_engine) }),
+                    _execution_engine: ManuallyDrop::new(unsafe { std::mem::transmute(execution_engine) }),
                     _metadata: metadata_buf,
                 }),
             }),
