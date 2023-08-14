@@ -283,7 +283,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     });
                 }
                 self.encoding.section(&encoding_datas);
-                log::info!("DataSection parsed")
+                log::debug!("DataSection parsed")
             }
             Payload::CustomSection(custom) => {
                 let name = custom.name();
