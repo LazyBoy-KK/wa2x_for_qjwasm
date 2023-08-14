@@ -42,6 +42,6 @@ features = [
 default = ["std", "external_aot", "wat"]
 wat = ["dep:wat", "std"]
 std = []
-jit = ["wasm-llvm"]
+jit = ["dep:wasm-llvm"]
 external_aot = []
 elf_loader = []
