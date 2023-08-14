@@ -161,7 +161,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     });
                 }
                 self.encoding.section(&encoding_memory);
-                log::info!("Memory section parsed");
+                log::debug!("Memory section parsed");
 
             }
             Payload::TagSection(_) => {
