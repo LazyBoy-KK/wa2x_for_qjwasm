@@ -119,7 +119,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     encoding_funcs.function(func);
                 }
                 self.encoding.section(&encoding_funcs);
-                log::info!("Function section parsed");
+                log::debug!("Function section parsed");
             }
             Payload::TableSection(tables) => {
                 let mut encoding_tables = wasm_encoder::TableSection::new();
