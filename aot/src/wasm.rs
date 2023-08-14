@@ -199,7 +199,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 self.encoding.section(&wasm_encoder::StartSection {
                     function_index: func,
                 });
-                log::info!("Start section parsed");
+                log::debug!("Start section parsed");
             }
             Payload::ElementSection(elems) => {
                 let mut encoding_elements = wasm_encoder::ElementSection::new();
