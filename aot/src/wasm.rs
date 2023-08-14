@@ -145,7 +145,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     }
                 }
                 self.encoding.section(&encoding_tables);
-                log::info!("Table section parsed");
+                log::debug!("Table section parsed");
 
             }
             Payload::MemorySection(memories) => {
