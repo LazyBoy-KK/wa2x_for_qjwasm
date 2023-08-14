@@ -182,7 +182,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     );
                 }
                 self.encoding.section(&encoding_global);
-                log::info!("Global section parsed");
+                log::debug!("Global section parsed");
 
             }
             Payload::ExportSection(exports) => {
