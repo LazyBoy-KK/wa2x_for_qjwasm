@@ -100,10 +100,7 @@ impl Module {
                 let code_gen_ctx = wasm_llvm::CodeGenContext::new(opt)?;
                 code_gen_ctx.run_on(&module)?;
                 let mut output = path.as_ref().to_path_buf();
-                let extension = code_gen_ctx
-                    .format
-                    .extension(wasm_llvm::EnvOs::from(&code_gen_ctx.triple));
-                output.set_extension(extension);
+                output.set_extension(std::env::consts::DLL_EXTENSION);
                 code_gen_ctx.output_module(&module, &lib.metadata, &output)?;
                 Ok(())
             }
