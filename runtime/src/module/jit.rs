@@ -3,21 +3,21 @@ use color_eyre::{eyre::anyhow, eyre::bail, Result};
 use std::{ffi::c_void, mem::ManuallyDrop, path::Path, ptr::NonNull, sync::Arc};
 use wasmparser::ExternalKind;
 
-use super::ModuleInner;
+use super::{Library, ModuleInner};
 use wasm_llvm::inkwell;
 
 pub(crate) struct JITLibrary {
     _llvm_ctx: wasm_llvm::inkwell::context::Context,
-    _module: *mut wasm_llvm::llvm_sys::LLVMModule,
+    module: *mut wasm_llvm::llvm_sys::LLVMModule,
     _execution_engine: ManuallyDrop<inkwell::execution_engine::ExecutionEngine<'static>>,
-    _metadata: Vec<u8>,
+    metadata: Vec<u8>,
 }
 
 impl Drop for JITLibrary {
     fn drop(&mut self) {
-        unsafe { 
+        unsafe {
             ManuallyDrop::drop(&mut self._execution_engine);
-            wasm_llvm::llvm_sys::core::LLVMDisposeModule(self._module);
+            wasm_llvm::llvm_sys::core::LLVMDisposeModule(self.module);
         }
     }
 }
@@ -77,9 +77,11 @@ impl Module {
                 metadata,
                 library: super::Library::JITLibrary(JITLibrary {
                     _llvm_ctx: llvm_ctx,
-                    _module: module.as_mut_ptr(),
-                    _execution_engine: ManuallyDrop::new(unsafe { std::mem::transmute(execution_engine) }),
-                    _metadata: metadata_buf,
+                    module: module.as_mut_ptr(),
+                    _execution_engine: ManuallyDrop::new(unsafe {
+                        std::mem::transmute(execution_engine)
+                    }),
+                    metadata: metadata_buf,
                 }),
             }),
         })
@@ -87,6 +89,23 @@ impl Module {
 
     // available with jit
     pub fn serialize(&self, path: impl AsRef<Path>) -> Result<()> {
-        todo!()
+        match &self.inner.library {
+            Library::AOTLibrary(_) => {
+                bail!("Module created from aot file can't be seralized again")
+            }
+            Library::JITLibrary(lib) => {
+                let module = inkwell::module::Module::new_clone(lib.module);
+                let opt = wasm_llvm::CompileOptions::default();
+                let code_gen_ctx = wasm_llvm::CodeGenContext::new(opt)?;
+                code_gen_ctx.run_on(&module)?;
+                let mut output = path.as_ref().to_path_buf();
+                let extension = code_gen_ctx
+                    .format
+                    .extension(wasm_llvm::EnvOs::from(&code_gen_ctx.triple));
+                output.set_extension(extension);
+                code_gen_ctx.output_module(&module, &lib.metadata, &output)?;
+                Ok(())
+            }
+        }
     }
 }

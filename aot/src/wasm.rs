@@ -146,7 +146,6 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 }
                 self.encoding.section(&encoding_tables);
                 log::debug!("Table section parsed");
-
             }
             Payload::MemorySection(memories) => {
                 let mut encoding_memory = wasm_encoder::MemorySection::new();
@@ -162,7 +161,6 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 }
                 self.encoding.section(&encoding_memory);
                 log::debug!("Memory section parsed");
-
             }
             Payload::TagSection(_) => {
                 todo!("WebAssembly Tag is not supported")
@@ -183,7 +181,6 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 }
                 self.encoding.section(&encoding_global);
                 log::debug!("Global section parsed");
-
             }
             Payload::ExportSection(exports) => {
                 let mut encoding_export = wasm_encoder::ExportSection::new();

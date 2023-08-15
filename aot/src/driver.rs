@@ -147,9 +147,9 @@ impl CodeGenContext {
                 String::new()
             }
         });
-        eprintln!("> Target triple: {}", triple.to_string());
-        eprintln!("> Target CPU: {}", cpu);
-        eprintln!("> Target features: {}", features);
+        log::debug!("Target triple: {}", triple.to_string());
+        log::debug!("Target CPU: {}", cpu);
+        log::debug!("Target features: {}", features);
         let target = Target::from_triple(&triple).map_err(|e| eyre!("{}", e.to_string()))?;
         let level = match opt.level {
             Some(0) => OptimizationLevel::None,
@@ -193,7 +193,7 @@ impl CodeGenContext {
 
     pub fn compile(&self, input: &Path, mut output: PathBuf) -> Result<()> {
         let ctx = inkwell::context::Context::create();
-        eprintln!("> Read {:?}", input);
+        log::debug!("Read {:?}", input);
         let buf = std::fs::read(&input)?;
         let extension = self.format.extension(EnvOs::from(&self.triple));
         output.set_extension(extension);
@@ -203,7 +203,7 @@ impl CodeGenContext {
             .to_string_lossy()
             .to_string();
         let (module, metadata) = Self::parse_raw(&ctx, filename, &buf)?;
-        Self::run_on(&self.pm, &module)?;
+        self.run_on(&module)?;
         self.output_module(&module, &metadata, &output)?;
         Ok(())
     }
@@ -278,10 +278,10 @@ impl CodeGenContext {
         Ok(())
     }
 
-    pub fn run_on(pmb: &PassManagerBuilder, module: &Module<'_>) -> Result<()> {
-        eprintln!("> Run LLVM Pass on module");
+    pub fn run_on(&self, module: &Module<'_>) -> Result<()> {
+        log::debug!("Run LLVM Pass on module");
         let pm = PassManager::create(());
-        pmb.populate_module_pass_manager(&pm);
+        self.pm.populate_module_pass_manager(&pm);
         pm.run_on(&module);
         if let Err(e) = module.verify() {
             bail!(
@@ -294,7 +294,7 @@ impl CodeGenContext {
     }
 
     pub fn output_module(&self, module: &Module<'_>, metadata: &[u8], path: &Path) -> Result<()> {
-        eprintln!("> Write output to {:?}", path);
+        log::debug!("Write output to {:?}", path);
         match self.format {
             Format::BC => {
                 if !module.write_bitcode_to_path(path) {
