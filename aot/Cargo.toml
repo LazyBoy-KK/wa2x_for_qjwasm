@@ -5,7 +5,7 @@ edition = "2021"
 license = "Apache-2.0 WITH LLVM-exception"
 
 [dependencies]
-inkwell = { git = "https://github.com/LazyBoy-KK/inkwell.git", features = ["llvm16-0"], branch = "new_clone_module"}
+inkwell = { git = "https://github.com/LazyBoy-KK/inkwell.git", features = ["llvm16-0"], branch = "new_module"}
 color-eyre = "0.6"
 wasmparser = "0.107"
 llvm-sys = { version = "160.0", features = ["prefer-dynamic"]}

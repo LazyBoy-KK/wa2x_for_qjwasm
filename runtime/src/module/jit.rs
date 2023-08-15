@@ -94,7 +94,8 @@ impl Module {
                 bail!("Module created from aot file can't be seralized again")
             }
             Library::JITLibrary(lib) => {
-                let module = inkwell::module::Module::new_clone(lib.module);
+                let module = inkwell::module::Module::try_from(lib.module)
+                    .map_err(|e| anyhow!("{}", e.to_string()))?;
                 let opt = wasm_llvm::CompileOptions::default();
                 let code_gen_ctx = wasm_llvm::CodeGenContext::new(opt)?;
                 code_gen_ctx.run_on(&module)?;
