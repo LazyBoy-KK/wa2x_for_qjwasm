@@ -1,2 +1,14 @@
 /target
 /Cargo.lock
+*.o
+*.so
+*.a
+*.lib
+*.dll
+*.dylib
+*.asm
+*.ll
+*.s
+*.aot
+*.wasm
+*.wat

@@ -4,15 +4,7 @@ members = [
     'old_wamr_runtime',
     'macros',
     'clear_icache',
-    'testllvm',
     'aot',
     'runtime',
     'testsuite'
 ]
-
-[profile.release]
-debug = true
-
-[patch.crates-io]
-llvm-sys = { path = "third_party/llvm-sys.rs" }
-inkwell = { path = "third_party/inkwell" }

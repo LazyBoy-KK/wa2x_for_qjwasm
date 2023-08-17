@@ -19,8 +19,8 @@ use color_eyre::{
 use crate::{
     engine::PAGE_SIZE,
     module::{
-        DataKind, ElementKind, Module, Offset, VMGlobal, VMMemoryVisibility, VMOffsets,
-        VMStoredGlobal, VMTable, Val,
+        DataKind, ElementKind, ImportFunc, Module, Offset, VMGlobal, VMMemory, VMMemoryVisibility,
+        VMOffsets, VMStoredGlobal, VMTable, Val,
     },
     *,
 };
@@ -142,7 +142,7 @@ impl InstanceInner {
             },
         });
         let inst = &mut *ptr;
-        inst.init_vmctx()?;
+        inst.init_vmctx()?; // FIXME: dealloc memory if failed
         Ok(NonNull::new(ptr).unwrap())
     }
 
@@ -348,14 +348,95 @@ impl InstanceInner {
         }
     }
 
-    /// this function don't set import item, this include:
+    /// initialize external memory:
+    ///
     /// import memory: mem.vis == VMMemoryVisibility::Import
     /// shared memory: mem.vis == VMMemoryVisibility::Shared (shared memory must import to work)
-    // import table: index < import_table_count (alaways indirect)
-    // import mutable global: index < import_global_count (indirect)
-    // import const global: index < import_global_count (direct)
-    // import indirect functions: module.offsets().import_funcs.addr == None
-    // those should set before call this function
+    ///
+    /// possible source:
+    /// 1. exported and defined in vmctx. note that most module export its memory.
+    /// 2. external managed. e.g. shared memory.
+    unsafe fn init_import_memory(&mut self, ty: &VMMemory, memory: &VMMemoryInstance) {
+        match ty.vis {
+            VMMemoryVisibility::Defined => unreachable!(),
+            VMMemoryVisibility::Import => {
+                if let VMMemoryInstance::Defined(mem) = memory {
+                    let base_ptr: *mut *const u8 =
+                        unsafe { self.vmctx_plus_offset_mut(ty.memory_base) };
+                    let page_num: *mut *mut u32 =
+                        unsafe { self.vmctx_plus_offset_mut(ty.page_num) };
+                    base_ptr.write(mem.base);
+                    page_num.write(mem.page_num)
+                } else {
+                    unreachable!()
+                }
+            }
+            VMMemoryVisibility::Shared => {
+                if let VMMemoryInstance::Shared(mem) = memory {
+                    let base_ptr: *mut *const u8 =
+                        unsafe { self.vmctx_plus_offset_mut(ty.memory_base) };
+                    let page_num: *mut *const AtomicU32 =
+                        unsafe { self.vmctx_plus_offset_mut(ty.page_num) };
+                    base_ptr.write(mem.base);
+                    let page_num_ptr = Arc::into_raw(mem.page_num.clone());
+                    page_num.write(page_num_ptr)
+                } else {
+                    unreachable!()
+                }
+            }
+        }
+    }
+
+    /// initialize import global:
+    ///
+    /// import mutable global: index < import_global_count (indirect)
+    /// import const global: index < import_global_count (direct)
+    ///
+    /// possible source:
+    /// 1. exported and defined in vmctx
+    /// 2. external managed
+    /// 3. const value from somewhere
+    unsafe fn init_import_global(&mut self, ty: &VMStoredGlobal, global: &VMGlobalInstance) {
+        if ty.indirect {
+            let ptr: *mut *mut u8 = self.vmctx_plus_offset_mut(ty.offset);
+            ptr.write(global.ptr)
+        } else {
+            // const import
+            let val = global.read();
+            // set import to false to allow write
+            let mut target_global = self.get_global(&ty, false);
+            target_global.write(val).unwrap()
+        }
+    }
+
+    /// initialize import table:
+    ///
+    /// import table: index < import_table_count (alaways indirect)
+    ///
+    /// possible source:
+    /// 1. exported and defined in vmctx
+    /// 2. external managed
+    unsafe fn init_import_table(&mut self, ty: &VMTable, table: &VMIndirectTableInstance) {
+        debug_assert!(ty.indirect);
+        let types_ptr: *mut *mut u32 = self.vmctx_plus_offset_mut(ty.types);
+        let ptrs_ptr: *mut *mut usize = self.vmctx_plus_offset_mut(ty.ptrs);
+        let len_ptr: *mut *mut u32 = self.vmctx_plus_offset_mut(ty.len_pos);
+        types_ptr.write(table.types);
+        ptrs_ptr.write(table.ptrs);
+        len_ptr.write(table.len);
+    }
+
+    /// initialize import function:
+    ///
+    /// import indirect functions: module.offsets().import_funcs.addr == None
+    /// this function don't check type or abi.
+    unsafe fn init_import_func(&mut self, ty: &ImportFunc, func: NonNull<c_void>) {
+        debug_assert!(ty.addr.is_none());
+        let addr: *mut *const c_void = self.vmctx_plus_offset_mut(ty.offset);
+        addr.write(func.as_ptr())
+    }
+
+    /// this function don't set import item, those should be initilized by init_import_* before call this function.
     unsafe fn init_vmctx(&mut self) -> Result<()> {
         let module = self.module.clone();
         // init defined memory
@@ -406,7 +487,18 @@ impl InstanceInner {
                 ElementKind::Active { index, offset } => {
                     let offset = match offset {
                         Offset::Const(o) => *o,
-                        Offset::Global(_) => todo!("import global"),
+                        Offset::Global(idx) => {
+                            let global_ty = &module.offsets().globals[*idx as usize];
+                            match global_ty {
+                                VMGlobal::Stored(global_ty) => {
+                                    debug_assert!(global_ty.indirect);
+                                    let ptr: *const *const u32 =
+                                        self.vmctx_plus_offset(global_ty.offset);
+                                    ptr.read().read()
+                                }
+                                _ => bail!("invalid const expression"),
+                            }
+                        }
                     };
                     self.init_table(
                         elem_index as u32,
@@ -425,7 +517,18 @@ impl InstanceInner {
                 DataKind::Active { offset } => {
                     let offset = match offset {
                         Offset::Const(o) => *o,
-                        Offset::Global(_) => todo!("import global"),
+                        Offset::Global(idx) => {
+                            let global_ty = &module.offsets().globals[*idx as usize];
+                            match global_ty {
+                                VMGlobal::Stored(global_ty) => {
+                                    debug_assert!(global_ty.indirect);
+                                    let ptr: *const *const u32 =
+                                        self.vmctx_plus_offset(global_ty.offset);
+                                    ptr.read().read()
+                                }
+                                _ => bail!("invalid const expression"),
+                            }
+                        }
                     };
                     self.init_memory(data_index as u32, data.data.len() as u32, 0, offset)?;
                 }
