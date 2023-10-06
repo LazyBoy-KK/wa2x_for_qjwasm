@@ -84,8 +84,10 @@ pub enum MemoryMode {
 #[derive(Debug)]
 /// the index of Store struct
 struct Store<'ctx> {
-    module: u32,   // Arc<Module>
-    instance: u32, // Box<InstanceInner>
+    module: u32,
+    // Arc<Module>
+    instance: u32,
+    // Box<InstanceInner>
     memory: Option<AOTMemory>,
     globals: Vec<AOTGlobal>,
     import_funcs: Vec<ImportFunc<'ctx>>,
@@ -390,7 +392,8 @@ impl<'ctx> ModuleContext<'ctx> {
 
         struct StructTypeBuilder<'ctx> {
             types: Vec<BasicTypeEnum<'ctx>>,
-        };
+        }
+        ;
         impl<'ctx> StructTypeBuilder<'ctx> {
             fn add(&mut self, ty: BasicTypeEnum<'ctx>) -> u32 {
                 let now = self.types.len();
@@ -821,6 +824,25 @@ impl<'ctx> ModuleContext<'ctx> {
             // memarg.offset is added as unsigned 64bit integer on 64bit system
             let rhs = self.ctx.i64_type().const_int(memarg.offset, false);
             offset64 = self.builder.build_int_add(offset64, rhs, "addr_offset");
+        }
+        let access_size = self.ctx.i64_type().const_int(size as u64, false);
+        offset64 = self.builder.build_int_add(offset64, access_size, "addr_offset");
+        if self.store.memory_mode == MemoryMode::Branch {
+            // get memory_size (64KB * page_num)
+            //the parameter may be wrong!
+            let _ = self.visit_memory_size(0, 0);
+            let page_num = self
+                .frame_mut()
+                .pop()
+                .context("get memory size")?
+                .get_i32()?;
+            let page_size = self.ctx.i64_type().const_int(2u64.pow(16), false);
+            let memory_size = self.builder.build_int_mul(page_num, page_size, "memory_size");
+            // check
+            let outofbound =
+                self.builder
+                    .build_int_compare(IntPredicate::UGE, offset64, memory_size, "memory_outofbound");
+            self.trap_if(outofbound, TrapEnum::MemoryOutOfBounds)?;
         }
         let val = unsafe {
             self.builder
@@ -3750,6 +3772,25 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let src = self.frame_pop().context("memory.src")?.get_i32()?;
         let dst = self.frame_pop().context("memory.copy.dst")?.get_i32()?;
         let base = self.get_memory_base()?;
+        // check
+        if self.store.memory_mode == MemoryMode::Branch {
+            let _ = self.visit_memory_size(0, 0);
+            let page_num = self
+                .frame_mut()
+                .pop()
+                .context("get memory size")?
+                .get_i32()?;
+            let page_size = self.ctx.i64_type().const_int(2u64.pow(16), false);
+            let memory_size = self.builder.build_int_mul(page_num, page_size, "memory_size");
+            let outofbound_src =
+                self.builder
+                    .build_int_compare(IntPredicate::UGE, src, memory_size, "memory_outofbound_src");
+            let outofbound_dst =
+                self.builder
+                    .build_int_compare(IntPredicate::UGE, dst, memory_size, "memory_outofbound_dst");
+            self.trap_if(outofbound_src, TrapEnum::MemoryOutOfBounds)?;
+            self.trap_if(outofbound_dst, TrapEnum::MemoryOutOfBounds)?;
+        }
         let src_ptr = unsafe {
             self.builder
                 .build_gep(self.ctx.i8_type(), base, &[src], "memory.copy.src")
@@ -3774,6 +3815,21 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             .build_int_truncate(val, self.ctx.i8_type(), "memory.fill.val");
         let dest = self.frame_pop().context("memory.fill")?.get_i32()?;
         let base = self.get_memory_base()?;
+        // check
+        if self.store.memory_mode == MemoryMode::Branch {
+            let _ = self.visit_memory_size(0, 0);
+            let page_num = self
+                .frame_mut()
+                .pop()
+                .context("get memory size")?
+                .get_i32()?;
+            let page_size = self.ctx.i64_type().const_int(2u64.pow(16), false);
+            let memory_size = self.builder.build_int_mul(page_num, page_size, "memory_size");
+            let outofbound =
+                self.builder
+                    .build_int_compare(IntPredicate::UGE, dest, memory_size, "memory_outofbound");
+            self.trap_if(outofbound, TrapEnum::MemoryOutOfBounds)?;
+        }
         let dest = unsafe {
             self.builder
                 .build_gep(self.ctx.i8_type(), base, &[dest], "memory.fill.dst")
