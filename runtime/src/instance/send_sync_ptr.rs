@@ -1,7 +1,10 @@
+// Copyright (C) 2023 韩朴宇.
+// Copyright (C) 2018-2023 The Wasmtime Project Developers.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
 // vendor from wasmtime 12.0
 // commit de4ede08265e8e984a8fd34be5c0986e13b646b0
-use std::fmt;
-use std::ptr::NonNull;
+use core::{fmt, ptr::NonNull};
 
 /// A helper type in Wasmtime to store a raw pointer to `T` while automatically
 /// inferring the `Send` and `Sync` traits for the container based on the

@@ -1,10 +1,14 @@
-use crate::{module::Module, Engine};
-use color_eyre::{eyre::anyhow, eyre::bail, Result};
+// Copyright (C) 2023 韩朴宇.
+// Copyright (C) 2023 胡昀霏.
+// Copyright (C) 2018-2023 The Wasmtime Project Developers.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
 use std::{ffi::c_void, mem::ManuallyDrop, path::Path, ptr::NonNull, sync::Arc};
-use wasmparser::ExternalKind;
+
+use wasm_llvm::inkwell;
 
 use super::{Library, ModuleInner};
-use wasm_llvm::inkwell;
+use crate::{module::Module, Engine, ExternalKind};
 
 pub(crate) struct JITLibrary {
     _llvm_ctx: wasm_llvm::inkwell::context::Context,

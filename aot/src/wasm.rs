@@ -1,11 +1,9 @@
-/*
- * Copyright (C) 2023 韩朴宇.  All rights reserved.
- * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
- */
+// Copyright (C) 2023 韩朴宇.  All rights reserved.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 use color_eyre::{eyre::bail, Result};
 use inkwell::context::Context as LLVMContext;
-use wasmparser::{Encoding, Parser, Payload, TableInit, TypeRef};
+use wasmparser::{Encoding, Parser, Payload, RecGroup, TableInit, TypeRef};
 
 use crate::ModuleContext;
 
@@ -46,7 +44,11 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 for ty in tys {
                     let ty = ty?;
                     match ty {
-                        wasmparser::Type::Func(fty) => {
+                        RecGroup::Single(subty) => {
+                            let fty = match subty.structural_type {
+                                wasmparser::StructuralType::Func(functy) => functy,
+                                _ => todo!("unimplemented phase 3 proposal: GC"),
+                            };
                             let mut params = vec![];
                             for p in fty.params() {
                                 params.push(map_val_type(*p))
@@ -58,7 +60,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                             self.llvm.types.push(fty);
                             encoding_types.function(params, results);
                         }
-                        wasmparser::Type::Array(aty) => todo!("unimplemented phase 3 proposal: GC"),
+                        _ => todo!("unimplemented phase 3 proposal: GC"),
                     }
                 }
                 self.encoding.section(&encoding_types);
@@ -227,13 +229,13 @@ impl<'wasm> CoreWasmContext<'wasm> {
                                 encoding_funcs = funcs.into_iter().try_collect()?;
                                 wasm_encoder::Elements::Functions(&encoding_funcs)
                             }
-                            wasmparser::ElementItems::Expressions(exprs) => {
+                            wasmparser::ElementItems::Expressions(ty, exprs) => {
                                 encoding_exprs = vec![];
                                 for e in exprs {
                                     encoding_exprs.push(map_const_expr(e?))
                                 }
                                 wasm_encoder::Elements::Expressions(
-                                    map_ref_type(elem.ty),
+                                    map_ref_type(ty),
                                     &encoding_exprs,
                                 )
                             }
@@ -247,7 +249,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 log::debug!("Data sections parsed");
             }
             Payload::CodeSectionStart { .. } => {
-                self.llvm.finish_store_setup()?;
+                self.llvm.finish_vmctx_setup()?;
                 log::debug!("CodeSection start parsed");
             }
             Payload::CodeSectionEntry(code) => {

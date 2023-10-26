@@ -1,17 +1,15 @@
-/*
- * Copyright (C) 2023 韩朴宇.  All rights reserved.
- * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
- */
+// Copyright (C) 2023 韩朴宇.  All rights reserved.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 use std::{
     path::{Path, PathBuf},
     process::Command,
+    sync::OnceLock,
 };
 
 use clap::{Parser, ValueEnum};
 use color_eyre::{
-    eyre::eyre,
-    eyre::{bail, ContextCompat},
+    eyre::{bail, eyre, ContextCompat},
     Result,
 };
 use inkwell::{
@@ -20,6 +18,7 @@ use inkwell::{
     targets::{FileType, Target, TargetMachine, TargetTriple},
     OptimizationLevel,
 };
+use tempfile::NamedTempFile;
 
 use crate::{utils, wasm::CoreWasmContext};
 
@@ -38,6 +37,17 @@ pub struct CompileOptions {
     pub level: Option<u8>,
     #[arg(long, value_enum, default_value = "dylib")]
     pub format: Format,
+    /// temp directory for linker input (when output format is dylib)
+    #[arg(long)]
+    pub tmpdir: Option<PathBuf>,
+    /// override the default linker (ld for Linux, cc for macOS, link.exe for
+    /// Windows)
+    #[arg(long)]
+    pub linker: Option<String>,
+    /// override the default linker flags. eg. "-shared -undefined
+    /// dynamic_lookup" for macOS
+    #[arg(long)]
+    pub ldflags: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, ValueEnum, Clone, Copy, Default)]
@@ -122,10 +132,14 @@ pub struct CodeGenContext {
     pub format: Format,
     pub os: EnvOs,
     pub features: String,
+    pub tmpdir: Option<PathBuf>,
+    pub linker: Option<String>,
+    pub ldflags: Vec<String>,
 }
 
 impl CodeGenContext {
     pub fn new(opt: CompileOptions) -> Result<Self> {
+        Self::init();
         let (triple, os) = if let Some(t) = &opt.target {
             let triple = TargetTriple::create(t);
             let os = EnvOs::from(&triple);
@@ -164,6 +178,11 @@ impl CodeGenContext {
             .context("can't create target machine")?;
         let pm = PassManagerBuilder::create();
         pm.set_optimization_level(level);
+        let ldflags = if let Some(flags) = opt.ldflags {
+            flags.split_whitespace().map(ToOwned::to_owned).collect()
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             pm,
             tm,
@@ -171,7 +190,25 @@ impl CodeGenContext {
             format: opt.format,
             os,
             features,
+            tmpdir: opt.tmpdir,
+            linker: opt.linker,
+            ldflags,
         })
+    }
+
+    fn init() {
+        static INITIALIZED: OnceLock<()> = OnceLock::new();
+        INITIALIZED.get_or_init(|| {
+            let config = inkwell::targets::InitializationConfig::default();
+            #[cfg(feature = "target-x86")]
+            inkwell::targets::Target::initialize_x86(&config);
+            #[cfg(feature = "target-arm")]
+            inkwell::targets::Target::initialize_arm(&config);
+            #[cfg(feature = "target-aarch64")]
+            inkwell::targets::Target::initialize_aarch64(&config);
+            #[cfg(feature = "target-riscv")]
+            inkwell::targets::Target::initialize_riscv(&config);
+        });
     }
 
     pub fn parse_raw<'wasm, 'a: 'wasm>(
@@ -194,7 +231,7 @@ impl CodeGenContext {
     pub fn compile(&self, input: &Path, mut output: PathBuf) -> Result<()> {
         let ctx = inkwell::context::Context::create();
         log::debug!("Read {:?}", input);
-        let buf = std::fs::read(&input)?;
+        let mut buf = std::fs::read(&input)?;
         let extension = self.format.extension(EnvOs::from(&self.triple));
         output.set_extension(extension);
         let filename = input
@@ -202,6 +239,11 @@ impl CodeGenContext {
             .context("can't get filename")?
             .to_string_lossy()
             .to_string();
+        #[cfg(feature = "wat")]
+        // wasm binary is not valid UTF-8 string
+        if let Ok(wat) = core::str::from_utf8(&buf) {
+            buf = wat::parse_str(wat)?;
+        }
         let (module, metadata) = Self::parse_raw(&ctx, filename, &buf)?;
         self.run_on(&module)?;
         self.output_module(&module, &metadata, &output)?;
@@ -320,21 +362,30 @@ impl CodeGenContext {
                     .map_err(|e| eyre!(e.to_string()))?
             }
             Format::Dylib => {
-                let object_tmp = tempfile::NamedTempFile::new()?;
-                let metadata_tmp = tempfile::NamedTempFile::new()?;
+                let (object_tmp, metadata_tmp) = if let Some(dir) = self.tmpdir.as_deref() {
+                    (NamedTempFile::new_in(dir)?, NamedTempFile::new_in(dir)?)
+                } else {
+                    (NamedTempFile::new()?, NamedTempFile::new()?)
+                };
                 self.create_metadata_object(metadata, metadata_tmp.path())?;
                 self.tm
                     .write_to_file(module, FileType::Object, object_tmp.path())
                     .map_err(|e| eyre!(e.to_string()))?;
                 let mut cmd = match self.os {
                     EnvOs::Linux => {
-                        let mut cmd = Command::new("ld");
-                        cmd.arg("--hash-style=gnu")
-                            .arg("--eh-frame-hdr")
-                            .arg("-znow")
-                            .arg("-zrelro")
-                            .arg("-shared")
-                            .arg(object_tmp.path())
+                        let mut cmd = Command::new(self.linker.as_deref().unwrap_or("ld"));
+                        if self.ldflags.is_empty() {
+                            cmd.arg("--hash-style=gnu")
+                                .arg("--eh-frame-hdr")
+                                .arg("-znow")
+                                .arg("-zrelro")
+                                .arg("-shared");
+                        } else {
+                            for arg in &self.ldflags {
+                                cmd.arg(arg);
+                            }
+                        }
+                        cmd.arg(object_tmp.path())
                             .arg(metadata_tmp.path())
                             .arg("-o")
                             .arg(path);
@@ -343,11 +394,15 @@ impl CodeGenContext {
                     EnvOs::Apple => {
                         // We need cc to find dyld_stub_binder and other files from
                         // macOS/iOS SDK
-                        let mut cmd = Command::new("cc");
-                        cmd.arg("-shared")
-                            .arg("-undefined")
-                            .arg("dynamic_lookup")
-                            .arg(object_tmp.path())
+                        let mut cmd = Command::new(self.linker.as_deref().unwrap_or("cc"));
+                        if self.ldflags.is_empty() {
+                            cmd.arg("-shared").arg("-undefined").arg("dynamic_lookup");
+                        } else {
+                            for arg in &self.ldflags {
+                                cmd.arg(arg);
+                            }
+                        }
+                        cmd.arg(object_tmp.path())
                             .arg(metadata_tmp.path())
                             .arg("-o")
                             .arg(path);

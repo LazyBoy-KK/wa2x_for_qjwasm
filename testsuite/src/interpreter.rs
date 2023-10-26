@@ -1,9 +1,13 @@
-use anyhow::{anyhow, bail, Context, Result};
-use std::{fs, path::Path};
-use wasmtime::{
-    Engine, ExternRef, Global, Instance, Linker, MemoryType, Module, Mutability, Store, TableType,
-    Val, ValType,
+use color_eyre::{
+    eyre::bail,
+    eyre::{anyhow, Context},
+    Result,
 };
+use runtime::{
+    Config, Engine, Global, GlobalType, Instance, Linker, Memory, MemoryType, Module, RefType,
+    Store, TableType, Val, ValType, Table, Mutability,
+};
+use std::{fs, path::Path};
 use wast::{
     core::{HeapType, NanPattern, WastArgCore, WastRetCore},
     token::{Float32, Float64, Id, Span},
@@ -19,7 +23,8 @@ pub struct WastInterpreter {
 
 impl WastInterpreter {
     pub fn new() -> Result<Self> {
-        let engine = Engine::default();
+        let mut config = Config::default();
+        let engine = Engine::new(config)?;
         let store = Store::new(&engine, ());
         let mut linker = Linker::new(&engine);
         linker.allow_shadowing(true);
@@ -131,8 +136,17 @@ impl WastInterpreter {
                 ValType::I64 => results.push(Val::I64(Default::default())),
                 ValType::F32 => results.push(Val::F32(Default::default())),
                 ValType::F64 => results.push(Val::F64(Default::default())),
-                ValType::FuncRef => results.push(Val::FuncRef(Default::default())),
-                ValType::ExternRef => results.push(Val::ExternRef(Default::default())),
+                ValType::Ref(refty) => {
+                    if refty.is_func_ref() {
+                        todo!("ref")
+                    } else if refty.is_extern_ref() {
+                        todo!("ref")
+                    } else {
+                        todo!("ref")
+                    }
+                }
+                // ValType::FuncRef => results.push(Val::FuncRef(Default::default())),
+                // ValType::ExternRef => results.push(Val::ExternRef(Default::default())),
                 ValType::V128 => todo!(),
             }
         }
@@ -416,8 +430,8 @@ fn record_err(
 
 fn convert_heap_ty(ty: HeapType) -> Val {
     match ty {
-        HeapType::Extern => Val::ExternRef(None),
-        HeapType::Func => Val::FuncRef(None),
+        // HeapType::Extern => Val::ExternRef(None),
+        // HeapType::Func => Val::FuncRef(None),
         _ => unreachable!(),
     }
 }
@@ -427,11 +441,11 @@ fn map_wast_arg_core_to_runtime_val(arg: WastArgCore) -> Val {
     match arg {
         WastArgCore::I32(x) => Val::I32(x),
         WastArgCore::I64(x) => Val::I64(x),
-        WastArgCore::F32(x) => Val::F32(x.bits),
-        WastArgCore::F64(x) => Val::F64(x.bits),
+        WastArgCore::F32(x) => Val::F32(f32::from_bits(x.bits)),
+        WastArgCore::F64(x) => Val::F64(f64::from_bits(x.bits)),
         WastArgCore::V128(_) => todo!(),
         WastArgCore::RefNull(ty) => convert_heap_ty(ty),
-        WastArgCore::RefExtern(x) => Val::ExternRef(Some(ExternRef::new(x))),
+        WastArgCore::RefExtern(x) => todo!("ref"),
     }
 }
 
@@ -468,54 +482,45 @@ fn check_result(result: &Val, answer: &WastRetCore) -> Result<()> {
         WastRetCore::V128(_) => todo!(),
         WastRetCore::RefNull(heap_type) => match heap_type {
             Some(HeapType::Func) => {
-                if result.ty() != ValType::FuncRef {
-                    bail!(
-                        "expected value type {}, found {}",
-                        ValType::FuncRef,
-                        result.ty()
-                    );
+                if result.ty() != ValType::Ref(RefType::FUNCREF) {
+                    bail!("expected Funcref, found {}", result.ty());
                 }
-                let val = result.funcref().unwrap();
-                if val.is_some() {
-                    bail!("expected null func reference");
-                }
+                todo!()
+                // let val = result.funcref().unwrap();
+                // if val.is_some() {
+                //     bail!("expected null func reference");
+                // }
             }
             Some(HeapType::Extern) => {
-                if result.ty() != ValType::ExternRef {
-                    bail!(
-                        "expected value type {}, found {}",
-                        ValType::ExternRef,
-                        result.ty()
-                    );
+                if result.ty() != ValType::Ref(RefType::EXTERNREF) {
+                    bail!("expected ExternRef, found {}", result.ty());
                 }
-                let val = result.externref().unwrap();
-                if val.is_some() {
-                    bail!("expected null extern reference");
-                }
+                todo!()
+                // let val = result.externref().unwrap();
+                // if val.is_some() {
+                //     bail!("expected null extern reference");
+                // }
             }
             _ => todo!(),
         },
         WastRetCore::RefExtern(x) => {
-            if result.ty() != ValType::ExternRef {
-                bail!(
-                    "expected value type {}, found {}",
-                    ValType::ExternRef,
-                    result.ty()
-                );
+            if result.ty() != ValType::Ref(RefType::EXTERNREF) {
+                bail!("expected ExternRef, found {}", result.ty());
             }
-            let val = result.externref().unwrap();
-            if let Some(extern_ref) = val {
-                let data = extern_ref.data().downcast_ref::<u32>();
-                if let Some(inner) = data {
-                    if *inner != *x {
-                        bail!("expected externref {}, found {}", x, inner);
-                    }
-                } else {
-                    bail!("expected data type u32 in externref");
-                }
-            } else {
-                bail!("expected non-null externref, found null reference");
-            }
+            todo!()
+            // let val = result.externref().unwrap();
+            // if let Some(extern_ref) = val {
+            //     let data = extern_ref.data().downcast_ref::<u32>();
+            //     if let Some(inner) = data {
+            //         if *inner != *x {
+            //             bail!("expected externref {}, found {}", x, inner);
+            //         }
+            //     } else {
+            //         bail!("expected data type u32 in externref");
+            //     }
+            // } else {
+            //     bail!("expected non-null externref, found null reference");
+            // }
         }
         _ => todo!(),
     }
@@ -617,30 +622,34 @@ fn check_f64(val: &Val, answer: &NanPattern<Float64>) -> Result<()> {
 // The `print` functions are assumed to print their respective argument values to stdout (followed by a newline) and can be used to produce observable output.
 pub fn init_spectest(mut store: &mut Store<()>, linker: &mut Linker<()>) -> Result<()> {
     // define global
-    let global_ty = wasmtime::GlobalType::new(ValType::I32, Mutability::Const);
-    let global = wasmtime::Global::new(&mut store, global_ty, Val::I32(666))?;
+    let global_ty = GlobalType::new(ValType::I32, Mutability::Const);
+    let global = Global::new(&mut store, global_ty, Val::I32(666))?;
     linker.define(&mut store, "spectest", "global_i32", global)?;
 
-    let global_ty = wasmtime::GlobalType::new(ValType::I64, Mutability::Const);
-    let global = wasmtime::Global::new(&mut store, global_ty, Val::I64(666))?;
+    let global_ty = GlobalType::new(ValType::I64, Mutability::Const);
+    let global = Global::new(&mut store, global_ty, Val::I64(666))?;
     linker.define(&mut store, "spectest", "global_i64", global)?;
 
-    let global_ty = wasmtime::GlobalType::new(ValType::F32, Mutability::Const);
-    let global = wasmtime::Global::new(&mut store, global_ty, Val::F32(0x4426_8000))?;
+    let global_ty = GlobalType::new(ValType::F32, Mutability::Const);
+    let global = Global::new(&mut store, global_ty, Val::F32(f32::from_bits(0x4426_8000)))?;
     linker.define(&mut store, "spectest", "global_f32", global)?;
 
-    let global_ty = wasmtime::GlobalType::new(ValType::F64, Mutability::Const);
-    let global = wasmtime::Global::new(&mut store, global_ty, Val::F64(0x4084_d000_0000_0000))?;
+    let global_ty = GlobalType::new(ValType::F64, Mutability::Const);
+    let global = Global::new(
+        &mut store,
+        global_ty,
+        Val::F64(f64::from_bits(0x4084_d000_0000_0000)),
+    )?;
     linker.define(&mut store, "spectest", "global_f64", global)?;
 
     // define table
-    let table_ty = TableType::new(ValType::FuncRef, 10, Some(20));
-    let table = wasmtime::Table::new(&mut store, table_ty, Val::FuncRef(None))?;
+    let table_ty = TableType::new(RefType::FUNCREF, 10, Some(20));
+    let table = Table::new(&mut store, table_ty, Val::FuncRef(None))?;
     linker.define(&mut store, "spectest", "table", table)?;
 
     // define memory
     let memory_ty = MemoryType::new(1, Some(2));
-    let memory = wasmtime::Memory::new(&mut store, memory_ty)?;
+    let memory = Memory::new(&mut store, memory_ty)?;
     linker.define(&mut store, "spectest", "memory", memory)?;
 
     // define func

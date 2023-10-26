@@ -1,18 +1,18 @@
-/*
- * Copyright (C) 2023 韩朴宇.  All rights reserved.
- * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
- */
-use crate::function::FrameValue;
-use inkwell::context::Context as LLVMContext;
-use inkwell::values::FunctionValue;
+// Copyright (C) 2023 韩朴宇.  All rights reserved.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+use inkwell::{context::Context as LLVMContext, values::FunctionValue};
 use wasmparser::{FuncType, ValType};
+
+use crate::function::FrameValue;
 
 #[derive(Debug, Clone)]
 pub struct ImportFunc<'ctx> {
     pub(crate) ty: FuncType,
-    /// linked through store instead of system PLT/GOT
+    /// linked through vmctx instead of system PLT/GOT
     pub(crate) indirect: bool,
-    /// index of ptr in store
+    /// index of ptr in vmctx struct
+    /// type: VMFuncRef
     pub(crate) index: u32,
     pub(crate) ptr: FunctionValue<'ctx>,
 }
@@ -29,12 +29,12 @@ pub enum MemoryVisibility {
 
 #[derive(Debug)]
 pub struct AOTMemory {
-    /// index of memory_base in store.
+    /// index of memory_base in vmctx struct.
     /// type: ptr
     pub(crate) memory_base: u32,
-    /// index of page_num in store.
+    /// index of page_num in vmctx struct.
     /// type: u32 for wasm32.
-    pub(crate) page_num: u32, // index in store.
+    pub(crate) page_num: u32,
     /// how to access page_num
     /// Private: page_num is u32
     /// Export: page_num is &mut u32
@@ -56,40 +56,44 @@ impl Val {
             Val::I32(i) => FrameValue::I32(ctx.i32_type().const_int(*i as _, false)),
             Val::I64(i) => FrameValue::I64(ctx.i64_type().const_int(*i as _, false)),
             Val::F32(f) => FrameValue::F32(ctx.f32_type().const_float(*f as _)),
-            Val::F64(f) => FrameValue::F64(ctx.f64_type().const_float(*f))
+            Val::F64(f) => FrameValue::F64(ctx.f64_type().const_float(*f)),
         }
     }
 }
 
 #[derive(Debug)]
 pub enum AOTGlobal {
-    Mut(StoreGlobal),
+    Mut(MutGlobal),
     Const(Val),
-    ConstImport(StoreGlobal)
+    ConstImport(MutGlobal),
 }
 
 #[derive(Debug)]
-pub struct StoreGlobal {
-    /// index of this global in store
+pub struct MutGlobal {
+    /// index of this global in vmctx struct
     pub(crate) index: u32,
     /// type of this global
     pub(crate) ty: ValType,
     /// this global is import or export and mutable
+    /// true: index is *mut Val
+    /// false: index is Val
     pub(crate) indirect: bool,
 }
 
 #[derive(Debug, Clone)]
 // TODO: only funcref (nullable function reference) is supported
 pub struct AOTTable {
-    /// index of type array in store
-    pub(crate) types: u32, // [len x i32]
-    /// index of pointer array in store
-    pub(crate) ptrs: u32, // [len x ptr]
-    /// index of length in store
+    /// index of funcref array in vmctx struct
+    pub(crate) index: u32,
+    /// index of pointer to length in vmctx struct
     /// only when indirect
-    pub(crate) len: u32,
-    /// indirect: value is accessed via indirect pointer
+    pub(crate) len_ptr: u32,
+    /// indirect: table is accessed via indirect pointer
     /// when initial != maximum or is import or export
+    /// true: index is pointer to {ptr,ptr,ptr}
+    /// false: index is [{ptr,ptr,ptr} x i32]
     pub(crate) indirect: bool,
+    /// initial size of this table
+    /// maximum of this table if !indirect
     pub(crate) initial: u32,
 }

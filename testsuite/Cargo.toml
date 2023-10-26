@@ -4,6 +4,6 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-wasmtime = "11.0.1"
-anyhow = "1"
-wast = "62"
+runtime = { path = "../runtime" }
+color-eyre = "0.6"
+wast = "63"

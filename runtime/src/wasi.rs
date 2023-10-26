@@ -1,9 +1,15 @@
+// Copyright (C) 2023 韩朴宇.  All rights reserved.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
 use std::{
     env,
     time::{Instant, SystemTime},
 };
 
-use crate::instance::{InstanceInner, MemPtr, VMContext};
+use crate::{
+    instance::{InstanceInner, MemPtr, VMContext},
+    Caller,
+};
 
 macros::register_function! {
     pub WASI_SYMBOL_MAP = [
@@ -13,10 +19,10 @@ macros::register_function! {
         fd_close,
         fd_fdstat_get,
         fd_seek,
+        fd_write,
         random_get,
         environ_sizes_get,
         environ_get,
-        fd_write,
         proc_exit
     ]
 }
@@ -31,11 +37,16 @@ pub struct WasiState {
 impl WasiState {
     pub fn new() -> Self {
         Self {
-            args: env::args().collect(),
-            envs: env::vars().collect(),
+            args: vec![],//env::args().collect(),
+            envs: vec![],//env::vars().collect(),
             now: Instant::now(),
         }
     }
+}
+
+pub trait WasiCtx {
+    fn get(&self) -> &WasiState;
+    fn get_mut(&mut self) -> &mut WasiState;
 }
 
 #[no_mangle]
@@ -45,14 +56,15 @@ unsafe extern "C" fn args_sizes_get(
     argc: MemPtr<u32>,
     argv_buf_size: MemPtr<u32>,
 ) -> i32 {
-    InstanceInner::from_vmctx(vmctx, |inst| {
-        let args = &inst.wasi.as_ref().args;
+    Caller::with(vmctx, |caller: Caller<'_, WasiState>| {
+        let args = &caller.data().args;
         let argc_val = args.len();
         let argv_buf_size_val: usize = args.iter().map(|arg| arg.len() + 1).sum();
-        let mem = inst.get_memory().unwrap();
-        mem.get(argc).write(argc_val.try_into().unwrap());
-        mem.get(argv_buf_size)
-            .write(argv_buf_size_val.try_into().unwrap());
+        let inner = caller.inner();
+        let mem = inner.get_memory().unwrap();
+        // let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+        mem.set(argc, argc_val.try_into().unwrap());
+        mem.set(argv_buf_size, argv_buf_size_val.try_into().unwrap());
         0i32
     })
 }
@@ -64,10 +76,12 @@ unsafe extern "C" fn args_get(
     argv: MemPtr<u32>,
     argv_buf: MemPtr<u8>,
 ) -> i32 {
-    InstanceInner::from_vmctx(vmctx, |inst| {
-        let args = &inst.wasi.as_ref().args;
+    Caller::with(vmctx, |caller: Caller<'_, WasiState>| {
+        let args = &caller.data().args;
         let mut argv_buf_guest = argv_buf.guest_addr();
-        let mem = inst.get_memory().unwrap();
+        // let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+        let inner = caller.inner();
+        let mem = inner.get_memory().unwrap();
         let mut argv_buf = mem.get(argv_buf);
         let mut argv = mem.get(argv);
         for arg in args {
@@ -91,7 +105,7 @@ unsafe extern "C" fn clock_time_get(
     _precision: i64,
     rp: MemPtr<u64>,
 ) -> i32 {
-    InstanceInner::from_vmctx(vmctx, |inst| {
+    Caller::with(vmctx, |caller: Caller<'_, WasiState>| {
         const CLOCKID_REALTIME: i32 = 0;
         const CLOCKID_MONOTONIC: i32 = 1;
 
@@ -100,10 +114,11 @@ unsafe extern "C" fn clock_time_get(
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos() as u64,
-            CLOCKID_MONOTONIC => inst.wasi.now.elapsed().as_nanos() as u64,
+            CLOCKID_MONOTONIC => caller.data().now.elapsed().as_nanos() as u64,
             _ => todo!("Not supported"),
         };
-        let mem = inst.get_memory().unwrap();
+        let inner = caller.inner();
+        let mem = inner.get_memory().unwrap();
         mem.get(rp).write(time);
         0i32
     })
@@ -160,8 +175,9 @@ unsafe extern "C" fn fd_seek(
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.random_get"]
 unsafe extern "C" fn random_get(vmctx: *mut VMContext, ptr: MemPtr<u8>, size: u32) -> i32 {
-    InstanceInner::from_vmctx(vmctx, |inst| {
-        let mem = inst.get_memory().unwrap();
+    Caller::with(vmctx, |caller: Caller<'_, WasiState>| {
+        let inner = caller.inner();
+        let mem = inner.get_memory().unwrap();
         let buf = unsafe { std::slice::from_raw_parts_mut(mem.get(ptr), size as usize) };
         getrandom::getrandom(buf).unwrap();
         0i32
@@ -175,9 +191,10 @@ unsafe extern "C" fn environ_sizes_get(
     number: MemPtr<u32>,
     size: MemPtr<u32>,
 ) -> i32 {
-    InstanceInner::from_vmctx(vmctx, |inst| {
-        let envs = &inst.wasi.as_ref().envs;
-        let mem = inst.get_memory().unwrap();
+    Caller::with(vmctx, |caller: Caller<'_, WasiState>| {
+        let envs = &caller.data().envs;
+        let inner = caller.inner();
+        let mem = inner.get_memory().unwrap();
         let num_val = envs.len();
         let size_val: usize = envs.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
         unsafe {
@@ -195,9 +212,10 @@ unsafe extern "C" fn environ_get(
     env_ptr: MemPtr<u32>,
     env_buf_ptr: MemPtr<u8>,
 ) -> i32 {
-    InstanceInner::from_vmctx(vmctx, |inst| {
-        let envs = &inst.wasi.as_ref().envs;
-        let mem = inst.get_memory().unwrap();
+    Caller::with(vmctx, |caller: Caller<'_, WasiState>| {
+        let envs = &caller.data().envs;
+        let inner = caller.inner();
+        let mem = inner.get_memory().unwrap();
         let mut env_buf_guest = env_buf_ptr.guest_addr();
         let mut env_ptr = mem.get(env_ptr);
         let mut env_buf_ptr = mem.get(env_buf_ptr);
@@ -230,8 +248,9 @@ unsafe extern "C" fn fd_write(
     if fd > 2 {
         todo!("Unsupported fd: {}", fd);
     }
-    InstanceInner::from_vmctx(vmctx, |inst| {
-        let mem = inst.get_memory().unwrap();
+    Caller::with(vmctx, |caller: Caller<'_, WasiState>| {
+        let inner = caller.inner();
+        let mem = inner.get_memory().unwrap();
         let mut size = 0u32;
         unsafe {
             let iov =

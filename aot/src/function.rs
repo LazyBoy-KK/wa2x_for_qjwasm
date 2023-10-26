@@ -1,9 +1,7 @@
-/*
- * Copyright (C) 2023 韩朴宇.  All rights reserved.
- * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
- */
+// Copyright (C) 2023 韩朴宇.  All rights reserved.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-use std::{fmt::Display, cell::OnceCell};
+use std::{cell::OnceCell, fmt::Display};
 
 use color_eyre::eyre::{bail, Result};
 use inkwell::{
@@ -49,6 +47,7 @@ impl<'ctx> FrameValue<'ctx> {
             _ => unreachable!("exception value, found block frame"),
         }
     }
+
     pub(crate) fn into_val(self) -> BasicValueEnum<'ctx> {
         match self {
             FrameValue::I32(int) => int.into(),
@@ -59,36 +58,42 @@ impl<'ctx> FrameValue<'ctx> {
             _ => unreachable!("exception value, found block frame"),
         }
     }
+
     pub(crate) fn get_i32(self) -> Result<IntValue<'ctx>> {
         match self {
             FrameValue::I32(int) => Ok(int),
             _ => bail!("mismatch frame type"),
         }
     }
+
     pub(crate) fn get_i64(self) -> Result<IntValue<'ctx>> {
         match self {
             FrameValue::I64(int) => Ok(int),
             _ => bail!("mismatch frame type"),
         }
     }
+
     pub(crate) fn get_f32(self) -> Result<FloatValue<'ctx>> {
         match self {
             FrameValue::F32(float) => Ok(float),
             _ => bail!("mismatch frame type"),
         }
     }
+
     pub(crate) fn get_f64(self) -> Result<FloatValue<'ctx>> {
         match self {
             FrameValue::F64(float) => Ok(float),
             _ => bail!("mismatch frame type"),
         }
     }
+
     pub(crate) fn get_v128(self) -> Result<VectorValue<'ctx>> {
         match self {
             FrameValue::V128(vector) => Ok(vector),
             _ => bail!("mismatch frame type"),
         }
     }
+
     pub(crate) fn get_block(self) -> Result<Box<BlockFrameItem<'ctx>>> {
         match self {
             FrameValue::Block(b) => Ok(b),

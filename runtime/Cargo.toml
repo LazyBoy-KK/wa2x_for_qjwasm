@@ -1,33 +1,57 @@
 [package]
 name = "runtime"
-version = "0.1.0"
+version = "0.2.0"
+description = "A wasm runtime"
+authors = ["韩朴宇 <w12101111@outlook.com>"]
 edition = "2021"
+license = "Apache-2.0 WITH LLVM-exception"
 
 [dependencies]
-getrandom = "0.2"
-wasmparser = "0.107"
-color-eyre = "0.6"
-libloading = "0.8.0"
-log = "0.4"
-env_logger = "0.10.0"
 cfg-if = '1.0'
-tempfile = "3.6.0"
 sptr = "0.3.2"
-wat = {version = "1.0", optional = true }
-wasm-llvm = { path = "../aot", optional = true }
+
+# wasi
+getrandom = { version = "0.2", optional = true }
+# libloading
+libloading = { version = "0.8.0", optional = true }
+# wat
+wat = { version = "1.0", optional = true }
+# jit
+wasm-llvm = { path = "../aot", default-features = false, optional = true }
+# external_aot
+tempfile = { version = "3.6.0", optional = true }
+# ffi
+libffi = { version = "3.2.0", optional = true }
+
+[dependencies.wasmparser]
+git = 'https://github.com/12101111/wasm-tools.git'
+branch = "no_std"
+default-features = false
 
 [dependencies.macros]
 path = '../macros'
+
+[dependencies.hashbrown]
+version = '0.14'
+default-features = false
+features = ['ahash', 'inline-more']
+
+[dependencies.snafu]
+version = '0.7'
+default-features = false
+features = ['rust_1_61', 'unstable-core-error']
 
 [dependencies.phf]
 version = '0.11'
 default-features = false
 features = ['macros']
+optional = true
 
 [target."cfg(unix)".dependencies.nix]
-version = '0.26'
+version = '0.27'
 default-features = false
 features = ['mman']
+optional = true
 
 [target."cfg(windows)".dependencies.windows-sys]
 version = '0.48'
@@ -35,13 +59,19 @@ features = [
     'Win32_Foundation',
     'Win32_System_Memory',
     'Win32_System_Diagnostics_Debug',
-    'Win32_System_Threading'
+    'Win32_System_Threading',
 ]
+optional = true
 
 [features]
-default = ["std", "external_aot", "wat"]
-wat = ["dep:wat", "std"]
-std = []
-jit = ["dep:wasm-llvm"]
-external_aot = []
+default = ["std", "external_aot", "wat", "mmap", "wasi", "libloading"]
+wat = ["dep:wat", "wasm-llvm?/wat"]
+ffi = ["dep:libffi"]
 elf_loader = []
+
+std = ["snafu/std"]
+libloading = ["std", "dep:libloading"]
+mmap = ["std", "dep:nix", "dep:windows-sys"]
+jit = ["std", "dep:wasm-llvm"]
+external_aot = ["std", "libloading", "dep:tempfile"]
+wasi = ["dep:getrandom", "dep:phf"]

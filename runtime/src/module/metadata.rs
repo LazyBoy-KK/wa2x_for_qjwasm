@@ -1,9 +1,9 @@
-use wasmparser::{Encoding, ExternalKind, Operator, Payload};
+// Copyright (C) 2023 韩朴宇.  All rights reserved.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-use color_eyre::{
-    eyre::{bail, ensure},
-    Result,
-};
+use alloc::vec;
+
+use wasmparser::{Encoding, ExternalKind, Operator, Payload, RecGroup};
 
 use super::*;
 use crate::*;
@@ -13,27 +13,35 @@ impl Metadata {
     pub(crate) fn parse_section(&mut self, payload: Payload<'static>) -> Result<()> {
         match payload {
             Payload::Version { num, encoding, .. } => match encoding {
-                Encoding::Module => log::trace!("WebAssembly core module version {num}"),
-                Encoding::Component => bail!("WebAssembly component version {num} is WIP"),
+                Encoding::Module => {}
+                Encoding::Component => panic!("WebAssembly component version {num} is WIP"),
             },
             Payload::TypeSection(tys) => {
                 for ty in tys {
-                    match ty? {
-                        wasmparser::Type::Func(fty) => self.func_types.push(fty),
-                        wasmparser::Type::Array(_) => {
-                            bail!("unimplemented phase 3 proposal: GC")
+                    match ty.context(BinarySnafu)? {
+                        RecGroup::Single(subty) => {
+                            let functy = match subty.structural_type {
+                                wasmparser::StructuralType::Func(functy) => functy,
+                                _ => return Err(Box::new(Error::WIP { proposal: "GC" })),
+                            };
+                            self.func_types.push(functy)
+                        }
+                        _ => {
+                            return Err(Box::new(Error::WIP { proposal: "GC" }));
                         }
                     }
                 }
             }
             Payload::ImportSection(imports) => {
                 for import in imports {
-                    let import = import?;
+                    let import = import.context(BinarySnafu)?;
                     match import.ty {
                         wasmparser::TypeRef::Memory(memory) => {
                             ensure!(
                                 self.offsets.memory.is_none(),
-                                "multi-memory is not supported"
+                                WIPSnafu {
+                                    proposal: "multi-memory"
+                                }
                             );
                             let vis = if memory.shared {
                                 VMMemoryVisibility::Shared
@@ -51,7 +59,11 @@ impl Metadata {
                                 page_num: 0,
                                 vis,
                                 initial: memory.initial as u32,
-                                maximum: memory.maximum.map(|m| m as u32),
+                                maximum: if let Some(max) = memory.maximum {
+                                    NonZeroU32::new(max as u32)
+                                } else {
+                                    None
+                                },
                             });
                         }
                         wasmparser::TypeRef::Global(global) => {
@@ -61,7 +73,7 @@ impl Metadata {
                                 index: self.offsets.globals.len() as u32,
                                 ty: ExternalKind::Global,
                             });
-                            self.offsets.globals.push(VMGlobal::Stored(VMStoredGlobal {
+                            self.offsets.globals.push(VMGlobal::Mut(VMStoredGlobal {
                                 offset: 0,
                                 ty: global.content_type,
                                 indirect: global.mutable,
@@ -89,15 +101,18 @@ impl Metadata {
                                 ty: ExternalKind::Table,
                             });
                             self.offsets.tables.push(VMTable {
-                                types: 0,
-                                ptrs: 0,
-                                len_pos: 0,
+                                index: 0,
+                                len_ptr: 0,
                                 indirect: true,
                                 initial: table.initial,
-                                maximum: table.maximum,
+                                maximum: if let Some(max) = table.maximum {
+                                    NonZeroU32::new(max)
+                                } else {
+                                    None
+                                },
                             })
                         }
-                        wasmparser::TypeRef::Tag(_) => bail!("unimplemented import type: Tag"),
+                        wasmparser::TypeRef::Tag(_) => panic!("unimplemented import type: Tag"),
                     }
                     self.offsets.import_global_count = self.offsets.globals.len() as u32;
                     self.offsets.import_table_count = self.offsets.tables.len() as u32
@@ -105,7 +120,7 @@ impl Metadata {
             }
             Payload::FunctionSection(funcs) => {
                 for func in funcs {
-                    let type_index = func?;
+                    let type_index = func.context(BinarySnafu)?;
                     self.funcs.push(InternalFunc {
                         type_index,
                         addr: None,
@@ -114,29 +129,36 @@ impl Metadata {
             }
             Payload::TableSection(tables) => {
                 for table in tables {
-                    let table = table?;
+                    let table = table.context(BinarySnafu)?;
                     let indirect = table.ty.maximum != Some(table.ty.initial);
                     self.offsets.tables.push(VMTable {
-                        types: 0,
-                        ptrs: 0,
-                        len_pos: 0,
+                        index: 0,
+                        len_ptr: 0,
                         indirect, // reset if export
                         initial: table.ty.initial,
-                        maximum: table.ty.maximum,
+                        maximum: if let Some(max) = table.ty.maximum {
+                            NonZeroU32::new(max)
+                        } else {
+                            None
+                        },
                     });
-                    if let wasmparser::TableInit::Expr(_) = table.init {
-                        bail!("unimplemented stage 3 proposal: function-references")
-                    }
                 }
             }
             Payload::MemorySection(memories) => {
                 for memory in memories {
-                    let memory = memory?;
+                    let memory = memory.context(BinarySnafu)?;
                     ensure!(
                         self.offsets.memory.is_none(),
-                        "multi-memory is not supported"
+                        WIPSnafu {
+                            proposal: "multi-memory"
+                        }
                     );
-                    ensure!(!memory.memory64, "memory64 is not supported");
+                    ensure!(
+                        !memory.memory64,
+                        WIPSnafu {
+                            proposal: "memory64"
+                        }
+                    );
                     let vis = if memory.shared {
                         VMMemoryVisibility::Shared
                     } else {
@@ -147,15 +169,24 @@ impl Metadata {
                         page_num: 0,
                         vis,
                         initial: memory.initial as u32,
-                        maximum: memory.maximum.map(|m| m as u32),
+                        maximum: if let Some(max) = memory.maximum {
+                            NonZeroU32::new(max as u32)
+                        } else {
+                            None
+                        },
                     })
                 }
             }
             Payload::GlobalSection(globals) => {
                 for global in globals {
-                    let global = global?;
+                    let global = global.context(BinarySnafu)?;
                     let ty = global.ty.content_type;
-                    let init = match global.init_expr.get_operators_reader().read()? {
+                    let init = match global
+                        .init_expr
+                        .get_operators_reader()
+                        .read()
+                        .context(BinarySnafu)?
+                    {
                         Operator::I32Const { value } if ty == ValType::I32 => Val::I32(value),
                         Operator::I64Const { value } if ty == ValType::I64 => Val::I64(value),
                         Operator::F32Const { value } if ty == ValType::F32 => {
@@ -169,10 +200,10 @@ impl Metadata {
                         }
                         Operator::RefNull { .. } => todo!("ref"),
                         Operator::RefFunc { .. } => todo!("ref"),
-                        _ => bail!("Invalid const expression"),
+                        _ => return Error::invalid_const_expr(),
                     };
                     let global = if global.ty.mutable {
-                        VMGlobal::Stored(VMStoredGlobal {
+                        VMGlobal::Mut(VMStoredGlobal {
                             offset: 0,
                             ty,
                             indirect: false,
@@ -186,13 +217,13 @@ impl Metadata {
             }
             Payload::ExportSection(exports) => {
                 for export in exports {
-                    let export = export?;
+                    let export = export.context(BinarySnafu)?;
                     match export.kind {
                         ExternalKind::Table => {
                             self.offsets.tables[export.index as usize].indirect = true
                         }
                         ExternalKind::Global => {
-                            if let VMGlobal::Stored(global) =
+                            if let VMGlobal::Mut(global) =
                                 &mut self.offsets.globals[export.index as usize]
                             {
                                 global.indirect = true;
@@ -215,21 +246,24 @@ impl Metadata {
             }
             Payload::ElementSection(elems) => {
                 for elem in elems {
-                    let elem = elem?;
-                    ensure!(elem.ty.is_func_ref(), "Only func ref is supported");
+                    let elem = elem.context(BinarySnafu)?;
                     let kind = match elem.kind {
                         wasmparser::ElementKind::Active {
                             table_index,
                             offset_expr,
                         } => {
                             let table_index = table_index.unwrap_or(0);
-                            let offset = match offset_expr.get_operators_reader().read()? {
+                            let offset = match offset_expr
+                                .get_operators_reader()
+                                .read()
+                                .context(BinarySnafu)?
+                            {
                                 Operator::I32Const { value } => Offset::Const(value as u32),
                                 Operator::GlobalGet { global_index } => {
                                     // type is checked in validation
                                     Offset::Global(global_index)
                                 }
-                                _ => bail!("Invalid const expression"),
+                                _ => return Error::invalid_const_expr(),
                             };
                             ElementKind::Active {
                                 index: table_index,
@@ -243,17 +277,28 @@ impl Metadata {
                     };
                     let items = match elem.items {
                         wasmparser::ElementItems::Functions(items) => {
-                            items.into_iter().try_collect()?
+                            items.into_iter().try_collect().context(BinarySnafu)?
                         }
-                        wasmparser::ElementItems::Expressions(exprs) => {
+                        wasmparser::ElementItems::Expressions(ty, exprs) => {
+                            ensure!(
+                                ty.is_func_ref(),
+                                WIPSnafu {
+                                    proposal: "reference-types"
+                                }
+                            );
                             let mut items = vec![];
                             for expr in exprs {
-                                match expr?.get_operators_reader().read()? {
+                                match expr
+                                    .context(BinarySnafu)?
+                                    .get_operators_reader()
+                                    .read()
+                                    .context(BinarySnafu)?
+                                {
                                     Operator::RefFunc { function_index } => {
                                         items.push(function_index)
                                     }
                                     Operator::RefNull { .. } => items.push(u32::MAX),
-                                    _ => bail!("Invalid const expression"),
+                                    _ => return Error::invalid_const_expr(),
                                 }
                             }
                             items
@@ -264,20 +309,29 @@ impl Metadata {
             }
             Payload::DataSection(datas) => {
                 for data in datas {
-                    let data = data?;
+                    let data = data.context(BinarySnafu)?;
                     let kind = match data.kind {
                         wasmparser::DataKind::Active {
                             memory_index,
                             offset_expr,
                         } => {
-                            ensure!(memory_index == 0, "multi-memory is not supported");
-                            let offset = match offset_expr.get_operators_reader().read()? {
+                            ensure!(
+                                memory_index == 0,
+                                WIPSnafu {
+                                    proposal: "multi-memory"
+                                }
+                            );
+                            let offset = match offset_expr
+                                .get_operators_reader()
+                                .read()
+                                .context(BinarySnafu)?
+                            {
                                 Operator::I32Const { value } => Offset::Const(value as u32),
                                 Operator::GlobalGet { global_index } => {
                                     // type is checked in validation
                                     Offset::Global(global_index)
                                 }
-                                _ => bail!("Invalid const expression"),
+                                _ => return Error::invalid_const_expr(),
                             };
                             DataKind::Active { offset }
                         }

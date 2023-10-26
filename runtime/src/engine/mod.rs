@@ -1,12 +1,18 @@
-use std::{path::PathBuf, sync::Arc};
+// Copyright (C) 2023 韩朴宇.  All rights reserved.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-use color_eyre::Result;
+use alloc::sync::Arc;
+use core::num::NonZeroU32;
+#[cfg(feature = "std")]
+use std::path::PathBuf;
+
+use crate::Result;
 
 mod memory;
 
 pub(crate) use memory::PAGE_SIZE;
 
-#[derive(Debug, Default)]
+#[derive(Default, Debug)]
 pub struct Config {
     #[cfg(any(feature = "jit", feature = "external_aot"))]
     pub(crate) enable_cache: bool,
@@ -31,15 +37,16 @@ struct EngineInner {
 
 impl Engine {
     pub fn new(config: Config) -> Result<Engine> {
-        // init signal handler
-        // init compiler
+        // TODO: init signal handler
         let inner = Arc::new(EngineInner { config });
         Ok(Engine { inner })
     }
+
     pub fn config(&self) -> &Config {
         &self.inner.config
     }
-    pub fn table_size_limit(&self) -> u32 {
-        u16::MAX as u32
+
+    pub const fn table_size_limit(&self) -> NonZeroU32 {
+        NonZeroU32::new(u16::MAX as u32).unwrap()
     }
 }

@@ -1,20 +1,53 @@
 [package]
 name = "wasm-llvm"
-version = "0.1.0"
+version = "0.2.0"
+description = "A wasm to LLVM AOT compiler"
+authors = ["韩朴宇 <w12101111@outlook.com>"]
 edition = "2021"
 license = "Apache-2.0 WITH LLVM-exception"
 
 [dependencies]
-inkwell = { git = "https://github.com/LazyBoy-KK/inkwell.git", features = ["llvm16-0"], branch = "new_module"}
 color-eyre = "0.6"
-wasmparser = "0.107"
-llvm-sys = { version = "160.0", features = ["prefer-dynamic"]}
 clap = { version = "4.3.9", features = ["derive"] }
 tempfile = "3.6.0"
-wast = "62.0.0"
-wasm-encoder = "0.31"
-object = { version = "0.31", features = ["write"] }
+wat = { version = "1.0", optional = true }
+wasm-encoder = "0.32"
+object = { version = "0.32", features = ["write"] }
 log = "0.4"
+
+[dependencies.llvm-sys]
+version = "160.0"
+features = ["disable-alltargets-init"]
+
+[dependencies.inkwell]
+git = 'https://github.com/12101111/inkwell.git'
+branch = "new_module"
+default-features = false
+features = ["llvm16-0", "disable-alltargets-init"]
+
+[dependencies.wasmparser]
+git = 'https://github.com/12101111/wasm-tools.git'
+branch = "no_std"
 
 [build-dependencies]
 cc = "1.0"
+
+[features]
+default = ["wat", "prefer-dynamic", "target-all"]
+wat = ["dep:wat"]
+prefer-dynamic = ["llvm-sys/prefer-dynamic"]
+force-dynamic = ["llvm-sys/force-dynamic"]
+prefer-static = ["llvm-sys/prefer-static"]
+force-static = ["llvm-sys/force-static"]
+no-llvm-linking = ["llvm-sys/no-llvm-linking"]
+no-libffi-linking = ["inkwell/no-libffi-linking"]
+target-x86 = ["inkwell/target-x86"]
+target-arm = ["inkwell/target-arm"]
+target-aarch64 = ["inkwell/target-aarch64"]
+target-riscv = ["inkwell/target-riscv"]
+target-all = [
+    "target-x86",
+    "target-arm",
+    "target-aarch64",
+    "target-riscv",
+]

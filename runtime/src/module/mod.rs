@@ -1,7 +1,15 @@
-use std::{
-    collections::HashMap, ffi::c_void, hint::unreachable_unchecked, mem::size_of, ptr::NonNull,
-    sync::Arc,
+// Copyright (C) 2023 韩朴宇.  All rights reserved.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use core::{
+    ffi::c_void,
+    mem::{align_of, size_of},
+    num::NonZeroU32,
+    ptr::NonNull,
 };
+
+use hashbrown::HashMap;
 
 #[cfg(feature = "jit")]
 mod jit;
@@ -59,18 +67,14 @@ impl Module {
             }
             ExternalKind::Global => {
                 let global = &self.inner.metadata.offsets.globals[index];
-                ExternType::Global(GlobalType {
-                    content_type: global.ty(),
-                    mutable: global.mutablity(),
-                })
+                ExternType::Global(GlobalType::new(global.ty(), global.mutablity().into()))
             }
             ExternalKind::Memory => {
                 let memory = self.inner.metadata.offsets.memory.as_ref().unwrap();
                 ExternType::Memory(MemoryType {
-                    memory64: false,
                     shared: memory.vis == VMMemoryVisibility::Shared,
-                    initial: memory.initial as u64,
-                    maximum: memory.maximum.map(|m| m as u64),
+                    initial: memory.initial,
+                    maximum: memory.maximum,
                 })
             }
             ExternalKind::Table => {
@@ -110,12 +114,13 @@ impl Module {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "libloading"))]
 pub(crate) type AOTLibrary = libloading::os::unix::Library;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "libloading"))]
 pub(crate) type AOTLibrary = libloading::os::windows::Library;
 
 enum Library {
+    #[cfg(feature = "libloading")]
     AOTLibrary(AOTLibrary),
     #[cfg(feature = "jit")]
     JITLibrary(jit::JITLibrary),
@@ -124,7 +129,7 @@ enum Library {
 pub(crate) struct ModuleInner {
     engine: Engine,
     metadata: Metadata,
-    library: Library,
+    _library: Library,
 }
 
 #[derive(Debug, Default)]
@@ -175,10 +180,12 @@ impl VMOffset {
         self.add_offset(size_of::<T>() as u32)
     }
 
-    fn add_array(&mut self, len: u32, width: u32) -> u32 {
-        debug_assert!(width.is_power_of_two());
-        let val = (self.0 + (width - 1)) / width * width;
-        self.0 = val + width * len;
+    #[inline]
+    fn add_array<T>(&mut self, len: u32) -> u32 {
+        let align = align_of::<T>() as u32;
+        debug_assert!(align.is_power_of_two());
+        let val = (self.0 + (align - 1)) / align * align;
+        self.0 = val + size_of::<T>() as u32 * len;
         val
     }
 
@@ -188,7 +195,7 @@ impl VMOffset {
 }
 
 impl VMOffsets {
-    // keep sync with finish_store_setup
+    // keep sync with finish_vmctx_setup
     pub(crate) fn fill_offset(&mut self) {
         let mut size = VMOffset::new();
         if let Some(mem) = &mut self.memory {
@@ -202,11 +209,11 @@ impl VMOffsets {
         }
         for g in &mut self.globals {
             match g {
-                VMGlobal::Stored(stored) => {
-                    if stored.indirect {
-                        stored.offset = size.add_size::<usize>();
+                VMGlobal::Mut(global) => {
+                    if global.indirect {
+                        global.offset = size.add_size::<usize>();
                     } else {
-                        stored.offset = size.add_offset(stored.size());
+                        global.offset = size.add_offset(global.size());
                     }
                 }
                 VMGlobal::Const(_) => {}
@@ -219,12 +226,11 @@ impl VMOffsets {
         }
         for table in &mut self.tables {
             if table.indirect {
-                table.types = size.add_size::<usize>();
-                table.ptrs = size.add_size::<usize>();
-                table.len_pos = size.add_size::<usize>();
+                table.index = size.add_size::<usize>();
+                table.len_ptr = size.add_size::<usize>();
             } else {
-                table.types = size.add_array(table.initial, size_of::<u32>() as u32);
-                table.ptrs = size.add_array(table.initial, size_of::<usize>() as u32);
+                table.index = size.add_array::<crate::instance::VMFuncRef>(table.initial);
+                table.len_ptr = 0;
             }
         }
         self.size = size;
@@ -242,12 +248,15 @@ impl<'module> ImportType<'module> {
     pub fn module(&self) -> &str {
         self.module
     }
+
     pub fn name(&self) -> &str {
         self.name
     }
+
     pub fn ty(&self) -> ExternType {
         self.ty.clone()
     }
+
     pub fn index(&self) -> u32 {
         self.index
     }
@@ -263,20 +272,142 @@ impl<'module> ExportType<'module> {
     pub fn name(&self) -> &str {
         self.name
     }
+
     pub fn ty(&self) -> ExternType {
         self.ty.clone()
     }
+
     pub fn index(&self) -> u32 {
         self.index
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ExternType {
     Func(FuncType),
     Global(GlobalType),
     Table(TableType),
     Memory(MemoryType),
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum Mutability {
+    Const,
+    Var,
+}
+
+impl From<bool> for Mutability {
+    fn from(value: bool) -> Self {
+        if value {
+            Mutability::Var
+        } else {
+            Mutability::Const
+        }
+    }
+}
+
+impl From<Mutability> for bool {
+    fn from(mutability: Mutability) -> Self {
+        mutability == Mutability::Var
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub struct GlobalType(wasmparser::GlobalType);
+
+impl GlobalType {
+    pub fn new(content: ValType, mutability: Mutability) -> Self {
+        Self(wasmparser::GlobalType {
+            content_type: content,
+            mutable: mutability.into(),
+        })
+    }
+
+    pub fn content(&self) -> ValType {
+        self.0.content_type
+    }
+
+    pub fn mutability(&self) -> Mutability {
+        self.0.mutable.into()
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub struct TableType {
+    /// The table's element type.
+    pub element_type: RefType,
+    /// Initial size of this table, in elements.
+    pub initial: u32,
+    /// Optional maximum size of the table, in elements.
+    pub maximum: Option<NonZeroU32>,
+}
+
+impl TableType {
+    pub fn new(ty: RefType, initial: u32, maximum: Option<u32>) -> TableType {
+        Self {
+            element_type: ty,
+            initial,
+            maximum: maximum.map(|v| NonZeroU32::new(v).unwrap()),
+        }
+    }
+
+    pub fn element(&self) -> RefType {
+        self.element_type
+    }
+
+    pub fn minimum(&self) -> u32 {
+        self.initial
+    }
+
+    pub fn maximum(&self) -> Option<u32> {
+        self.maximum.map(|v| v.get())
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub struct MemoryType {
+    /// Whether or not this is a "shared" memory, indicating that it should be
+    /// send-able across threads and the `maximum` field is always present for
+    /// valid types.
+    ///
+    /// This is part of the threads proposal in WebAssembly.
+    pub shared: bool,
+
+    /// Initial size of this memory, in wasm pages.
+    pub initial: u32,
+
+    /// Optional maximum size of this memory, in wasm pages.
+    pub maximum: Option<NonZeroU32>,
+}
+
+impl MemoryType {
+    pub fn new(initial: u32, maximum: Option<u32>) -> MemoryType {
+        Self {
+            shared: false,
+            initial,
+            maximum: maximum.map(|v| NonZeroU32::new(v).unwrap()),
+        }
+    }
+
+    pub fn shared(initial: u32, maximum: u32) -> MemoryType {
+        Self {
+            shared: true,
+            initial,
+            maximum: Some(NonZeroU32::new(maximum).unwrap()),
+        }
+    }
+
+    pub fn is_shared(&self) -> bool {
+        self.shared
+    }
+
+    pub fn minimum(&self) -> u32 {
+        self.initial
+    }
+
+    pub fn maximum(&self) -> Option<u32> {
+        self.maximum.map(|v| v.get())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -313,10 +444,10 @@ pub(crate) enum VMMemoryVisibility {
 
 #[derive(Debug, Clone)]
 pub(crate) struct VMMemory {
-    /// offset of memory_base in store.
+    /// offset of memory_base in vmctx.
     /// type: usize
     pub memory_base: u32,
-    /// offset of page_num in store.
+    /// offset of page_num in vmctx.
     /// type: u32 for wasm32.
     pub page_num: u32,
     /// how to access page_num
@@ -327,24 +458,25 @@ pub(crate) struct VMMemory {
     /// Initial size of this memory, in wasm pages.
     pub initial: u32,
     /// Optional maximum size of this memory, in wasm pages.
-    pub maximum: Option<u32>,
+    pub maximum: Option<NonZeroU32>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum VMGlobal {
-    Stored(VMStoredGlobal),
+    Mut(VMStoredGlobal),
     Const(VMConstGlobal),
 }
 
 impl VMGlobal {
     fn ty(&self) -> ValType {
         match self {
-            VMGlobal::Stored(s) => s.ty,
+            VMGlobal::Mut(s) => s.ty,
             VMGlobal::Const(c) => c.val.ty(),
         }
     }
+
     fn mutablity(&self) -> bool {
-        matches!(self, VMGlobal::Stored(_))
+        matches!(self, VMGlobal::Mut(_))
     }
 }
 
@@ -378,9 +510,41 @@ pub enum Val {
     I64(i64),
     F32(f32),
     F64(f64),
+    V128(u128),
+    FuncRef(Option<Func>)
+}
+
+macro_rules! val_enum_impl {
+    ($val: ident, $({$var: ident, $ty: ty, $get: ident, $unwrap: ident, $unchecked: ident}),*) => {$(
+        #[inline]
+        pub fn $get(&self) -> Option<$ty> {
+            match self {
+                Val::$var(val) => Some(*val),
+                _ => None
+            }
+        }
+
+        #[inline]
+        pub fn $unwrap(&self) -> $ty {
+            self.$get().expect(concat!("expected ", stringify!($ty)))
+        }
+
+        #[inline]
+        pub unsafe fn $unchecked(&self) -> $ty {
+            self.$get().unwrap_unchecked()
+        }
+    )*};
 }
 
 impl Val {
+    val_enum_impl! {
+        val,
+        {I32, i32, i32, unwrap_i32, get_i32_unchecked},
+        {I64, i64, i64, unwrap_i64, get_i64_unchecked},
+        {F32, f32, f32, unwrap_f32, get_f32_unchecked},
+        {F64, f64, f64, unwrap_f64, get_f64_unchecked}
+    }
+
     pub fn zero(ty: ValType) -> Val {
         match ty {
             ValType::I32 => Val::I32(0),
@@ -390,44 +554,30 @@ impl Val {
             _ => todo!(),
         }
     }
+
+    pub fn null() -> Val {
+        todo!("ref")
+    }
+
     pub fn ty(&self) -> ValType {
         match self {
             Val::I32(_) => ValType::I32,
             Val::I64(_) => ValType::I64,
             Val::F32(_) => ValType::F32,
             Val::F64(_) => ValType::F64,
+            Val::V128(_) => ValType::V128,
+            Val::FuncRef(_) => ValType::Ref(RefType::FUNCREF)
         }
     }
 
-    #[inline]
-    pub unsafe fn get_i32_unchecked(&self) -> i32 {
+    pub unsafe fn into_raw_boxed(self) -> *mut u8 {
         match self {
-            Val::I32(val) => *val,
-            _ => unreachable_unchecked(),
-        }
-    }
-
-    #[inline]
-    pub unsafe fn get_i64_unchecked(&self) -> i64 {
-        match self {
-            Val::I64(val) => *val,
-            _ => unreachable_unchecked(),
-        }
-    }
-
-    #[inline]
-    pub unsafe fn get_f32_unchecked(&self) -> f32 {
-        match self {
-            Val::F32(val) => *val,
-            _ => unreachable_unchecked(),
-        }
-    }
-
-    #[inline]
-    pub unsafe fn get_f64_unchecked(&self) -> f64 {
-        match self {
-            Val::F64(val) => *val,
-            _ => unreachable_unchecked(),
+            Val::I32(v) => Box::leak(Box::new(v)) as *mut _ as *mut u8,
+            Val::I64(v) => Box::leak(Box::new(v)) as *mut _ as *mut u8,
+            Val::F32(v) => Box::leak(Box::new(v)) as *mut _ as *mut u8,
+            Val::F64(v) => Box::leak(Box::new(v)) as *mut _ as *mut u8,
+            Val::V128(v) => Box::leak(Box::new(v)) as *mut _ as *mut u8,
+            _ => todo!("funcref")
         }
     }
 }
@@ -447,23 +597,18 @@ pub(crate) struct InternalFunc {
 
 #[derive(Debug, Clone)]
 pub(crate) struct VMTable {
-    /// offset of type array in store
-    /// type: [len x u32] when !indirect
+    /// offset of type array in vmctx
+    /// type: [len x {ptr, ptr, u32}] when !indirect
     /// type: ptr when indirect
-    pub types: u32,
-    /// offset of pointer array in store
-    /// type: [len x usize] when !indirect
+    pub index: u32,
     /// type: ptr when indirect
-    pub ptrs: u32,
-    /// index of length in store
-    /// only when indirect
-    pub len_pos: u32,
+    pub len_ptr: u32,
     /// indirect: value is accessed via indirect pointer
     /// when initial != maximum or is import or export
     pub indirect: bool,
     /// initial length
     pub initial: u32,
-    pub maximum: Option<u32>,
+    pub maximum: Option<NonZeroU32>,
 }
 
 #[derive(Debug)]
@@ -494,7 +639,7 @@ pub(crate) enum Offset {
     /// A i32.const value
     Const(u32),
     /// A global.get value
-    /// This store the index of global
+    /// This contain the index of global
     Global(u32),
 }
 

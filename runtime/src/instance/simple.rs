@@ -1,3 +1,6 @@
+// Copyright (C) 2023 韩朴宇.  All rights reserved.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
 //! 本模块提供一个简化版本的Instance
 //!
 //! # 缺失的功能
@@ -11,7 +14,6 @@
 //!
 //! 2. 本模块不需要指定导入项
 //! 3. 本模块不支持调用未知签名的函数
-//!
 
 /// Simple Instance don't import any memory/global/table
 pub struct Instance {}

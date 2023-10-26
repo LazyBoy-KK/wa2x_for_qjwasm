@@ -1,13 +1,13 @@
-/*
- * Copyright (C) 2023 韩朴宇.  All rights reserved.
- * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
- */
+// Copyright (C) 2023 韩朴宇.  All rights reserved.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+use std::path::PathBuf;
 
 use clap::Parser;
-use std::path::PathBuf;
 use wasm_llvm::*;
 
 #[derive(Debug, Parser)]
+#[command(author, version, about)]
 struct CliOptions {
     #[command(flatten)]
     compile: CompileOptions,
@@ -25,13 +25,15 @@ struct CliOptions {
 fn main() {
     color_eyre::install().unwrap();
     let opt = CliOptions::parse();
-    let config = inkwell::targets::InitializationConfig::default();
-    inkwell::targets::Target::initialize_all(&config);
     if opt.intput.len() > 1 && opt.output.as_deref().is_some_and(|p| !p.is_dir()) {
         eprintln!("Can't write multiple output to single file");
         return;
     }
     let cg = CodeGenContext::new(opt.compile.clone()).unwrap();
+    if opt.intput.is_empty() {
+        use clap::CommandFactory;
+        CliOptions::command().print_help().unwrap();
+    }
     for input in opt.intput {
         let input = input.canonicalize().unwrap();
         let mut output = opt

@@ -11,5 +11,5 @@ EXPORTS
     wasi_snapshot_preview1.environ_get
     wasi_snapshot_preview1.fd_write
     wasi_snapshot_preview1.proc_exit
-    wasm_memory_grow
-    wasm_trap
+    wa2x_memory_grow
+    wa2x_trap
