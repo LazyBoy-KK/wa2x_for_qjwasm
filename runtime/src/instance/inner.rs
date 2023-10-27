@@ -300,7 +300,7 @@ impl InstanceInner {
             let base_ptr: *const *const u8 = unsafe { self.vmctx_plus_offset(0) };
             let base = unsafe { base_ptr.read() };
             let raw = match mem.vis {
-                VMMemoryVisibility::Defined => {
+                VMMemoryVisibility::Private => {
                     let page_num: *const u32 = unsafe { self.vmctx_plus_offset(mem.page_num) };
                     VMRawMemoryInstance::Defined(VMDefinedMemoryInstance {
                         base,
@@ -402,7 +402,7 @@ impl InstanceInner {
     /// 2. external managed. e.g. shared memory.
     unsafe fn init_import_memory(&mut self, ty: &VMMemory, memory: &VMRawMemoryInstance) {
         match ty.vis {
-            VMMemoryVisibility::Defined => unreachable!(),
+            VMMemoryVisibility::Private => unreachable!(),
             VMMemoryVisibility::Import => {
                 if let VMRawMemoryInstance::Defined(mem) = memory {
                     let base_ptr: *mut *const u8 =
@@ -483,7 +483,7 @@ impl InstanceInner {
         let module = self.module.clone();
         // init defined memory
         if let Some(mem) = &module.offsets().memory {
-            if mem.vis == VMMemoryVisibility::Defined {
+            if mem.vis == VMMemoryVisibility::Private {
                 let initial = mem.initial;
                 let base = module.engine().setup_memory(initial)?;
                 let base_ptr: *mut *mut u8 = unsafe { self.vmctx_plus_offset_mut(mem.memory_base) };
@@ -637,15 +637,17 @@ impl InstanceInner {
             if funcidx < import_func_len {
                 let func = &module.offsets().import_funcs[funcidx];
                 dst[idx].type_index = func.type_index;
+                dst[idx].vmctx = self.vmctx();
                 dst[idx].native_call = match func.addr {
                     Some(ptr) => ptr,
                     None => self
                         .vmctx_plus_offset::<NonNull<c_void>>(func.offset)
                         .read(),
-                }
+                };
             } else {
                 let func = &module.metadata().funcs[funcidx - import_func_len];
                 dst[idx].type_index = func.type_index;
+                dst[idx].vmctx = self.vmctx();
                 dst[idx].native_call = match func.addr {
                     Some(ptr) => ptr,
                     None => {
@@ -966,7 +968,7 @@ pub(crate) struct VMFuncRef {
 }
 
 #[derive(Debug)]
-pub(crate) struct VMTableInstance {
+pub struct VMTableInstance {
     /// Raw Table Instance
     pub raw: VMRawTableInstance,
     /// Initial size of this table, in elements.
@@ -1021,7 +1023,7 @@ impl VMTableInstance {
 }
 
 #[derive(Debug)]
-pub(crate) enum VMRawTableInstance {
+pub enum VMRawTableInstance {
     /// Table Instance for defined non growable table
     ///
     /// the lifetime is associated to instance's vmctx

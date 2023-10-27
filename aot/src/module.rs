@@ -6,6 +6,10 @@ use wasmparser::{FuncType, ValType};
 
 use crate::function::FrameValue;
 
+pub(crate) const VMFUNCREF_NATIVE_CALL: u32 = 0;
+pub(crate) const VMFUNCREF_VMCTX: u32 = 1;
+pub(crate) const VMFUNCREF_TYPE_INDEX: u32 = 2;
+
 #[derive(Debug, Clone)]
 pub struct ImportFunc<'ctx> {
     pub(crate) ty: FuncType,

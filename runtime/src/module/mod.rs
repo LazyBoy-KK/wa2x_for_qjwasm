@@ -201,7 +201,7 @@ impl VMOffsets {
         if let Some(mem) = &mut self.memory {
             // FIXME: SoftMMU have different layout
             mem.memory_base = size.add_size::<usize>();
-            mem.page_num = if mem.vis == VMMemoryVisibility::Defined {
+            mem.page_num = if mem.vis == VMMemoryVisibility::Private {
                 size.add_size::<u32>()
             } else {
                 size.add_size::<usize>()
@@ -220,8 +220,9 @@ impl VMOffsets {
             }
         }
         for impfunc in &mut self.import_funcs {
+            // indirect import function
             if impfunc.addr.is_none() {
-                impfunc.offset = size.add_size::<usize>();
+                impfunc.offset = size.add_size::<crate::instance::VMFuncRef>();
             }
         }
         for table in &mut self.tables {
@@ -435,7 +436,7 @@ pub(crate) struct ExportItem {
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum VMMemoryVisibility {
     /// memory is not shared (in threads proposal) and not import or export
-    Defined,
+    Private,
     /// memory is import, but is not shared (in threads proposal)
     Import,
     /// memory is both import, export and shared (in threads proposal)
@@ -596,7 +597,7 @@ pub(crate) struct InternalFunc {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct VMTable {
+pub struct VMTable {
     /// offset of type array in vmctx
     /// type: [len x {ptr, ptr, u32}] when !indirect
     /// type: ptr when indirect

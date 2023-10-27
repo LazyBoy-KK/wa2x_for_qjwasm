@@ -162,7 +162,7 @@ impl Metadata {
                     let vis = if memory.shared {
                         VMMemoryVisibility::Shared
                     } else {
-                        VMMemoryVisibility::Defined
+                        VMMemoryVisibility::Private
                     };
                     self.offsets.memory = Some(VMMemory {
                         memory_base: 0,
