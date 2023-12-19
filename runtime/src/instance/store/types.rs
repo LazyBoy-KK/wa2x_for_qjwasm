@@ -655,6 +655,7 @@ impl Instance {
                             if type_check {
                                 module.type_check(ty, import_ty.type_index)?;
                             }
+                            let func = array_call.as_ref();
                             // TODO: array call
                             todo!()
                         }

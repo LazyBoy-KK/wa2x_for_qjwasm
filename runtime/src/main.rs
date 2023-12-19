@@ -3,81 +3,94 @@
 #![allow(unused_mut)]
 
 use runtime::wasi::WasiState;
-use runtime::{wasi, Linker, AsContextMut, Result};
+use runtime::{wasi, AsContextMut, Linker, Result};
 use std::ffi::c_void;
 use std::ptr::{null_mut, NonNull};
 use wasmparser::{FuncType, ValType};
 
 use runtime::{Config, Engine, Func, Instance, Module, Store};
 
-fn link_wasi(engine: &Engine, mut store: impl AsContextMut<Data = WasiState>) -> Result<Linker<WasiState>> {
+fn link_wasi(
+    engine: &Engine,
+    mut store: impl AsContextMut<Data = WasiState>,
+) -> Result<Linker<WasiState>> {
     let mut linker = Linker::<WasiState>::new(engine);
     let args_sizes_get = Func::from_native_call(
         &mut store,
         NonNull::new(wasi::args_sizes_get as *mut c_void).unwrap(),
         FuncType::new([ValType::I32, ValType::I32], [ValType::I32]),
     );
-    linker.define(&mut store, "wasi_snapshot_preview1", "args_sizes_get", args_sizes_get)?;
+    linker.define("wasi_snapshot_preview1", "args_sizes_get", args_sizes_get)?;
     let args_get = Func::from_native_call(
         &mut store,
         NonNull::new(wasi::args_get as *mut c_void).unwrap(),
         FuncType::new([ValType::I32, ValType::I32], [ValType::I32]),
     );
-    linker.define(&mut store, "wasi_snapshot_preview1", "args_get", args_get)?;
+    linker.define("wasi_snapshot_preview1", "args_get", args_get)?;
     let clock_time_get = Func::from_native_call(
         &mut store,
         NonNull::new(wasi::clock_time_get as *mut c_void).unwrap(),
         FuncType::new([ValType::I32, ValType::I64, ValType::I32], [ValType::I32]),
     );
-    linker.define(&mut store, "wasi_snapshot_preview1", "clock_time_get", clock_time_get)?;
+    linker.define("wasi_snapshot_preview1", "clock_time_get", clock_time_get)?;
     let fd_close = Func::from_native_call(
         &mut store,
         NonNull::new(wasi::fd_close as *mut c_void).unwrap(),
         FuncType::new([ValType::I32], [ValType::I32]),
     );
-    linker.define(&mut store, "wasi_snapshot_preview1", "fd_close", fd_close)?;
+    linker.define("wasi_snapshot_preview1", "fd_close", fd_close)?;
     let fd_fdstat_get = Func::from_native_call(
         &mut store,
         NonNull::new(wasi::fd_fdstat_get as *mut c_void).unwrap(),
         FuncType::new([ValType::I32, ValType::I32], [ValType::I32]),
     );
-    linker.define(&mut store, "wasi_snapshot_preview1", "fd_fdstat_get", fd_fdstat_get)?;
+    linker.define("wasi_snapshot_preview1", "fd_fdstat_get", fd_fdstat_get)?;
     let fd_seek = Func::from_native_call(
         &mut store,
         NonNull::new(wasi::fd_seek as *mut c_void).unwrap(),
-        FuncType::new([ValType::I32, ValType::I64, ValType::I32, ValType::I32], [ValType::I32]),
+        FuncType::new(
+            [ValType::I32, ValType::I64, ValType::I32, ValType::I32],
+            [ValType::I32],
+        ),
     );
-    linker.define(&mut store, "wasi_snapshot_preview1", "fd_seek", fd_seek)?;
+    linker.define("wasi_snapshot_preview1", "fd_seek", fd_seek)?;
     let fd_write = Func::from_native_call(
         &mut store,
         NonNull::new(wasi::fd_write as *mut c_void).unwrap(),
-        FuncType::new([ValType::I32, ValType::I32, ValType::I32, ValType::I32], [ValType::I32]),
+        FuncType::new(
+            [ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+            [ValType::I32],
+        ),
     );
-    linker.define(&mut store, "wasi_snapshot_preview1", "fd_write", fd_write)?;
+    linker.define("wasi_snapshot_preview1", "fd_write", fd_write)?;
     let random_get = Func::from_native_call(
         &mut store,
         NonNull::new(wasi::random_get as *mut c_void).unwrap(),
         FuncType::new([ValType::I32, ValType::I32], [ValType::I32]),
     );
-    linker.define(&mut store, "wasi_snapshot_preview1", "random_get", random_get)?;
+    linker.define("wasi_snapshot_preview1", "random_get", random_get)?;
     let environ_sizes_get = Func::from_native_call(
         &mut store,
         NonNull::new(wasi::environ_sizes_get as *mut c_void).unwrap(),
         FuncType::new([ValType::I32, ValType::I32], [ValType::I32]),
     );
-    linker.define(&mut store, "wasi_snapshot_preview1", "environ_sizes_get", environ_sizes_get)?;
+    linker.define(
+        "wasi_snapshot_preview1",
+        "environ_sizes_get",
+        environ_sizes_get,
+    )?;
     let environ_get = Func::from_native_call(
         &mut store,
         NonNull::new(wasi::environ_get as *mut c_void).unwrap(),
         FuncType::new([ValType::I32, ValType::I32], [ValType::I32]),
     );
-    linker.define(&mut store, "wasi_snapshot_preview1", "environ_get", environ_get)?;
+    linker.define("wasi_snapshot_preview1", "environ_get", environ_get)?;
     let proc_exit = Func::from_native_call(
         &mut store,
         NonNull::new(wasi::proc_exit as *mut c_void).unwrap(),
         FuncType::new([ValType::I32], []),
     );
-    linker.define(&mut store, "wasi_snapshot_preview1", "proc_exit", proc_exit)?;
+    linker.define("wasi_snapshot_preview1", "proc_exit", proc_exit)?;
     Ok(linker)
 }
 

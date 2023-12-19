@@ -1100,6 +1100,14 @@ impl VMFuncRef {
         }
     }
 
+    pub unsafe fn is_wasm_function(&self) -> bool {
+        InstanceInner::is_vmctx(self.vmctx.cast())
+    }
+
+    pub unsafe fn is_array_call_function(&self) -> bool {
+        VMArrayCallContext::is_vmctx(self.vmctx.cast())
+    }
+
     pub unsafe fn call(&self, params: &[Val], results: &mut [Val]) -> Result<()> {
         let ty = self.ty().as_ref().unwrap();
         if params.len() != ty.params().len() || results.len() != ty.results().len() {
@@ -1110,6 +1118,24 @@ impl VMFuncRef {
                 return Err(Box::new(Error::TypeMismatch));
             }
         }
+        if InstanceInner::is_vmctx(self.vmctx.cast()) {
+            self.call_unchecked(ty, params, results)?;
+        } else if VMArrayCallContext::is_vmctx(self.vmctx.cast()) {
+            // A array call function must be a import function
+            // So it don't support to be called as native wasm function
+            panic!("You can't call array call import without store")
+        } else {
+            unreachable!()
+        }
+        Ok(())
+    }
+
+    pub unsafe fn call_unchecked(
+        &self,
+        ty: &FuncType,
+        params: &[Val],
+        results: &mut [Val],
+    ) -> Result<()> {
         let len = params.len().max(results.len());
         let mut buf = Vec::with_capacity(len);
         for val in params {
@@ -1117,24 +1143,17 @@ impl VMFuncRef {
         }
         buf.resize_with(len, || ValRaw::i32(0));
 
-        if InstanceInner::is_vmctx(self.vmctx.cast()) {
-            let trampoline = InstanceInner::from_vmctx(self.vmctx, |inst| {
-                inst.module.metadata().trampoline.a2w[self.type_index as usize]
-            });
-            let trampoline: unsafe extern "C-unwind" fn(*const VMFuncRef, *mut ValRaw) =
-                core::mem::transmute(trampoline.unwrap());
-            let buf_ptr = buf.as_mut_ptr();
-            let vmctx = self.vmctx;
-            crate::catch_unwind(vmctx, || unsafe { trampoline(self, buf_ptr) })?;
+        let trampoline = InstanceInner::from_vmctx(self.vmctx, |inst| {
+            inst.module.metadata().trampoline.a2w[self.type_index as usize]
+        });
+        let trampoline: unsafe extern "C-unwind" fn(*const VMFuncRef, *mut ValRaw) =
+            core::mem::transmute(trampoline.unwrap());
+        let buf_ptr = buf.as_mut_ptr();
+        let vmctx = self.vmctx;
+        crate::catch_unwind(vmctx, || unsafe { trampoline(self, buf_ptr) })?;
 
-            for (i, ty) in ty.results().into_iter().enumerate() {
-                results[i] = buf[i].get_val(*ty);
-            }
-        } else if VMArrayCallContext::is_vmctx(self.vmctx.cast()) {
-            // TODO: array call
-            todo!()
-        } else {
-            unreachable!()
+        for (i, ty) in ty.results().into_iter().enumerate() {
+            results[i] = buf[i].get_val(*ty);
         }
         Ok(())
     }
@@ -1142,16 +1161,17 @@ impl VMFuncRef {
 
 #[repr(C)]
 pub struct VMArrayCall {
-    func: Box<dyn Any + Send + Sync + 'static>,
+    // stored in store
+    func: &'static (dyn Any + Send + Sync),
     padding: usize,
     magic: usize,
     ctx: VMArrayCallContext,
 }
 
 impl VMArrayCall {
-    pub fn new(func: Box<dyn Any + Send + Sync + 'static>, ctx: VMArrayCallContext) -> Self {
+    pub fn new(func: &'static (dyn Any + Send + Sync), ctx: VMArrayCallContext) -> Self {
         Self {
-            func: Box::new(func),
+            func,
             padding: 0,
             magic: MAGIC_ARRAY_CALL,
             ctx,

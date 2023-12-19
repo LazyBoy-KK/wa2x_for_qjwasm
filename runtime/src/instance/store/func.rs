@@ -2,11 +2,17 @@
 // Copyright (C) 2018-2023 The Wasmtime Project Developers.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-use core::{any::Any, ffi::c_void, marker::PhantomData, ptr::NonNull};
+use core::{
+    any::Any,
+    ffi::c_void,
+    marker::PhantomData,
+    ptr::{null_mut, NonNull},
+};
 
 use super::*;
 use crate::{
-    instance::inner::VMArrayCall, AsContext, AsContextMut, Error, FuncType, Result, VMFuncRef, Val,
+    instance::inner::VMArrayCall, AsContext, AsContextMut, Error, FuncType, Result, VMContext,
+    VMFuncRef, Val,
 };
 
 pub enum StoredFuncRef {
@@ -45,6 +51,13 @@ impl VMFuncRef {
     }
 }
 
+impl StoreArena {
+    // TODO: for Func.call on Func from Func.new
+    fn get_default_instance(&mut self) -> *mut VMContext {
+        todo!("create a empty module and empty instance")
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Func(pub(crate) Stored<StoredFuncRef>);
 
@@ -54,6 +67,7 @@ impl Func {
         ty: FuncType,
         func: impl Fn(Caller<'_, T>, &[Val], &mut [Val]) -> Result<()> + Send + Sync + 'static,
     ) -> Self {
+        let new = Box::new(func);
         let func = StoredFuncRef::HostArrayCall {
             array_call: Box::new(func),
             ty,
@@ -61,7 +75,6 @@ impl Func {
         Self::from_raw(&mut store.as_context_mut().0.arena, func)
     }
 
-    #[deprecated]
     pub fn from_native_call(
         mut store: impl AsContextMut,
         native_call: NonNull<c_void>,
@@ -89,16 +102,37 @@ impl Func {
         store[self.0].ty()
     }
 
-    pub fn call(
+    // TODO: typed func
+    pub fn call<T>(
         &self,
-        mut store: impl AsContextMut,
+        mut store: impl AsContextMut<Data = T>,
         params: &[Val],
         results: &mut [Val],
     ) -> Result<()> {
         let store = store.as_context_mut();
+        let ty = self.ty(&store);
+        if params.len() != ty.params().len() || results.len() != ty.results().len() {
+            return Err(Box::new(Error::TypeMismatch));
+        }
+        for (val, t) in params.into_iter().zip(ty.params()) {
+            if val.ty() != *t {
+                return Err(Box::new(Error::TypeMismatch));
+            }
+        }
         match &store[self.0] {
-            StoredFuncRef::Wasm(f) => unsafe { f.call(params, results) },
-            _ => todo!(),
+            StoredFuncRef::Wasm(f) => unsafe { f.call_unchecked(&ty, params, results) },
+            StoredFuncRef::HostArrayCall { array_call, ty } => {
+                if let Some(func) = array_call
+                    .downcast_ref::<Box<dyn Fn(Caller<'_, T>, &[Val], &mut [Val]) -> Result<()>>>()
+                {
+                    let caller = store.0.arena.get_default_instance();
+                    unsafe {
+                        Caller::with(caller, |caller| func(caller, params, results))?;
+                    }
+                }
+                Ok(())
+            }
+            _ => todo!("typed func"),
         }
     }
 

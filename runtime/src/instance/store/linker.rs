@@ -2,7 +2,7 @@
 // Copyright (C) 2018-2023 The Wasmtime Project Developers.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-use alloc::{borrow::Cow, sync::Arc, vec::Vec, boxed::Box};
+use alloc::{borrow::Cow, boxed::Box, sync::Arc, vec::Vec};
 use core::marker::PhantomData;
 
 use hashbrown::{hash_map::Entry, HashMap};
@@ -70,12 +70,10 @@ impl<T> Linker<T> {
 
     pub fn define(
         &mut self,
-        store: impl AsContext<Data = T>,
         module: &str,
         name: &str,
         item: impl Into<Extern>,
     ) -> Result<&mut Self> {
-        let store = store.as_context();
         let key = self.import_key(module, Some(name));
         self.insert(key, item.into())?;
         Ok(self)
@@ -116,15 +114,16 @@ impl<T> Linker<T> {
         idx
     }
 
-    // TODO: host call
     pub fn func_new(
         &mut self,
+        store: impl AsContextMut<Data = T>,
         module: &str,
         name: &str,
         ty: FuncType,
         func: impl Fn(Caller<'_, T>, &[Val], &mut [Val]) -> Result<()> + Send + Sync + 'static,
     ) -> Result<&mut Self> {
-        todo!()
+        let func = Func::new(store, ty, func);
+        self.define(module, name, func)
     }
 
     // TODO: new_unchecked
