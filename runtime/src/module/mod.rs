@@ -13,6 +13,7 @@ use hashbrown::HashMap;
 
 #[cfg(feature = "jit")]
 mod jit;
+#[cfg(feature = "elf_loader")]
 mod loader;
 mod metadata;
 mod parse;
@@ -39,7 +40,7 @@ impl Module {
     pub fn exports<'module>(
         &'module self,
     ) -> impl ExactSizeIterator<Item = ExportType<'module>> + 'module {
-        self.inner.metadata.exports.values().map(|ext| ExportType {
+        self.inner.metadata.exports.iter().map(|ext| ExportType {
             name: ext.name,
             index: ext.index,
             ty: self.map_item_to_type(ext.ty, ext.index as usize),
@@ -47,11 +48,9 @@ impl Module {
     }
 
     pub fn get_export(&self, name: &str) -> Option<ExternType> {
-        if let Some(ext) = self.inner.metadata.exports.get(name) {
-            Some(self.map_item_to_type(ext.ty, ext.index as usize))
-        } else {
-            None
-        }
+        let idx = self.inner.metadata.export2idx.get(name)?;
+        let ext = &self.inner.metadata.exports[*idx as usize];
+        Some(self.map_item_to_type(ext.ty, ext.index as usize))
     }
 
     fn map_item_to_type(&self, ty: ExternalKind, index: usize) -> ExternType {
@@ -112,6 +111,15 @@ impl Module {
     pub(crate) fn offsets(&self) -> &VMOffsets {
         &self.metadata().offsets
     }
+
+    pub(crate) fn type_check(&self, ty: &FuncType, index: u32) -> Result<()> {
+        let res =self.metadata().func_types.get(index as usize).map(|t| t == ty);
+        if res != Some(true) {
+            Error::type_mismatch()
+        } else {
+            Ok(())
+        }
+    }
 }
 
 #[cfg(all(unix, feature = "libloading"))]
@@ -119,26 +127,30 @@ pub(crate) type AOTLibrary = libloading::os::unix::Library;
 #[cfg(all(windows, feature = "libloading"))]
 pub(crate) type AOTLibrary = libloading::os::windows::Library;
 
-enum Library {
+pub(crate) enum Library {
     #[cfg(feature = "libloading")]
     AOTLibrary(AOTLibrary),
     #[cfg(feature = "jit")]
     JITLibrary(jit::JITLibrary),
+    #[cfg(feature = "elf_loader")]
+    ELFLibrary(loader::ELFLibrary),
 }
 
 pub(crate) struct ModuleInner {
     engine: Engine,
     metadata: Metadata,
-    _library: Library,
+    library: Library,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct Metadata {
     pub offsets: VMOffsets,
     pub func_types: Vec<FuncType>,
+    pub trampoline: Trampoline,
     pub imports: Vec<ImportItem>,
     pub funcs: Vec<InternalFunc>,
-    pub exports: HashMap<&'static str, ExportItem>,
+    pub export2idx: HashMap<&'static str, u32>,
+    pub exports: Vec<ExportItem>,
     pub start_func: Option<u32>,
     pub elems: Vec<ElementItem>,
     pub datas: Vec<DataItem>,
@@ -148,7 +160,7 @@ pub(crate) struct Metadata {
 /// This struct computes offsets to fields within `VMContext` and other
 /// related structs that JIT code accesses directly.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct VMOffsets {
+pub struct VMOffsets {
     pub size: VMOffset,
     pub memory: Option<VMMemory>,
     pub globals: Vec<VMGlobal>,
@@ -160,7 +172,7 @@ pub(crate) struct VMOffsets {
 
 #[derive(Debug, Clone, Default)]
 #[repr(transparent)]
-pub(crate) struct VMOffset(u32);
+pub struct VMOffset(u32);
 
 impl VMOffset {
     pub fn new() -> VMOffset {
@@ -177,7 +189,7 @@ impl VMOffset {
 
     #[inline]
     fn add_size<T>(&mut self) -> u32 {
-        self.add_offset(size_of::<T>() as u32)
+        self.add_array::<T>(1)
     }
 
     #[inline]
@@ -220,22 +232,30 @@ impl VMOffsets {
             }
         }
         for impfunc in &mut self.import_funcs {
-            // indirect import function
-            if impfunc.addr.is_none() {
-                impfunc.offset = size.add_size::<crate::instance::VMFuncRef>();
-            }
+            impfunc.offset = match impfunc.linkage {
+                ImportFuncLinkage::Address => size.add_size::<usize>(),
+                ImportFuncLinkage::FuncRef => size.add_size::<VMFuncRef>(),
+            };
         }
         for table in &mut self.tables {
             if table.indirect {
                 table.index = size.add_size::<usize>();
                 table.len_ptr = size.add_size::<usize>();
             } else {
-                table.index = size.add_array::<crate::instance::VMFuncRef>(table.initial);
+                table.index = size.add_array::<VMFuncRef>(table.initial);
                 table.len_ptr = 0;
             }
         }
         self.size = size;
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Trampoline {
+    /// unsafe extern "C-unwind" fn(*const VMFuncRef, *mut ValRaw)
+    pub a2w: Vec<Option<NonNull<c_void>>>,
+    /// unsafe extern "C-unwind" fn(*const VMArrayCallContext, ... )
+    pub w2a: Vec<Option<NonNull<c_void>>>,
 }
 
 pub struct ImportType<'module> {
@@ -412,7 +432,7 @@ impl MemoryType {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ImportItem {
+pub struct ImportItem {
     /// The module being imported from.
     pub module: &'static str,
     /// The name of the imported item.
@@ -424,7 +444,7 @@ pub(crate) struct ImportItem {
 }
 
 #[derive(Debug)]
-pub(crate) struct ExportItem {
+pub struct ExportItem {
     /// The name of the exported item.
     pub name: &'static str,
     /// The index of this exported item in VMOffsets
@@ -434,8 +454,8 @@ pub(crate) struct ExportItem {
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub(crate) enum VMMemoryVisibility {
-    /// memory is not shared (in threads proposal) and not import or export
+pub enum VMMemoryVisibility {
+    /// memory is not shared (in threads proposal) and not import. (Every memory should export)
     Private,
     /// memory is import, but is not shared (in threads proposal)
     Import,
@@ -444,7 +464,7 @@ pub(crate) enum VMMemoryVisibility {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct VMMemory {
+pub struct VMMemory {
     /// offset of memory_base in vmctx.
     /// type: usize
     pub memory_base: u32,
@@ -463,26 +483,26 @@ pub(crate) struct VMMemory {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum VMGlobal {
+pub enum VMGlobal {
     Mut(VMStoredGlobal),
     Const(VMConstGlobal),
 }
 
 impl VMGlobal {
-    fn ty(&self) -> ValType {
+    pub fn ty(&self) -> ValType {
         match self {
             VMGlobal::Mut(s) => s.ty,
             VMGlobal::Const(c) => c.val.ty(),
         }
     }
 
-    fn mutablity(&self) -> bool {
+    pub fn mutablity(&self) -> bool {
         matches!(self, VMGlobal::Mut(_))
     }
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct VMStoredGlobal {
+pub struct VMStoredGlobal {
     pub offset: u32,
     pub ty: ValType,
     pub indirect: bool,
@@ -501,8 +521,49 @@ impl VMStoredGlobal {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct VMConstGlobal {
+pub struct VMConstGlobal {
     pub val: Val,
+}
+
+#[repr(C)]
+pub union ValRaw {
+    pub i32: i32,
+    pub i64: i64,
+    pub f32: f32,
+    pub f64: f64,
+}
+
+macro_rules! val_raw_enum_impl {
+    ($({$var: ident, $ty: ty, $get_unchecked: ident}),*) => {$(
+        #[inline]
+        pub fn $get_unchecked(&self) -> $ty {
+            unsafe { self.$var }
+        }
+
+        #[inline]
+        pub fn $var(x: $ty) -> ValRaw {
+            Self { $var: x }
+        }
+    )*};
+}
+
+impl ValRaw {
+    val_raw_enum_impl!{
+        {i32, i32, get_i32_unchecked},
+        {i64, i64, get_i64_unchecked},
+        {f32, f32, get_f32_unchecked},
+        {f64, f64, get_f64_unchecked}
+    }
+
+    pub unsafe fn get_val(&self, ty: ValType) -> Val {
+        match ty {
+            ValType::I32 => Val::I32(self.i32),
+            ValType::I64 => Val::I64(self.i64),
+            ValType::F32 => Val::F32(self.f32),
+            ValType::F64 => Val::F64(self.f64),
+            _ => panic!("try to get Ref from ValRaw"),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -512,7 +573,7 @@ pub enum Val {
     F32(f32),
     F64(f64),
     V128(u128),
-    FuncRef(Option<Func>)
+    FuncRef(Option<Func>),
 }
 
 macro_rules! val_enum_impl {
@@ -543,7 +604,8 @@ impl Val {
         {I32, i32, i32, unwrap_i32, get_i32_unchecked},
         {I64, i64, i64, unwrap_i64, get_i64_unchecked},
         {F32, f32, f32, unwrap_f32, get_f32_unchecked},
-        {F64, f64, f64, unwrap_f64, get_f64_unchecked}
+        {F64, f64, f64, unwrap_f64, get_f64_unchecked},
+        {FuncRef, Option<Func>, func, unwrap_func, get_func_unchecked}
     }
 
     pub fn zero(ty: ValType) -> Val {
@@ -552,7 +614,7 @@ impl Val {
             ValType::I64 => Val::I64(0),
             ValType::F32 => Val::F32(0.),
             ValType::F64 => Val::F64(0.),
-            _ => todo!(),
+            _ => todo!("v128 or ref"),
         }
     }
 
@@ -567,33 +629,66 @@ impl Val {
             Val::F32(_) => ValType::F32,
             Val::F64(_) => ValType::F64,
             Val::V128(_) => ValType::V128,
-            Val::FuncRef(_) => ValType::Ref(RefType::FUNCREF)
+            Val::FuncRef(_) => ValType::Ref(RefType::FUNCREF),
         }
     }
 
-    pub unsafe fn into_raw_boxed(self) -> *mut u8 {
+    pub fn into_raw(self) -> ValRaw {
+        match self {
+            Val::I32(v) => ValRaw::i32(v),
+            Val::I64(v) => ValRaw::i64(v),
+            Val::F32(v) => ValRaw::f32(v),
+            Val::F64(v) => ValRaw::f64(v),
+            Val::V128(v) => todo!("v128"),
+            _ => todo!("funcref"),
+        }
+    }
+
+    pub fn into_raw_boxed(self) -> *mut u8 {
         match self {
             Val::I32(v) => Box::leak(Box::new(v)) as *mut _ as *mut u8,
             Val::I64(v) => Box::leak(Box::new(v)) as *mut _ as *mut u8,
             Val::F32(v) => Box::leak(Box::new(v)) as *mut _ as *mut u8,
             Val::F64(v) => Box::leak(Box::new(v)) as *mut _ as *mut u8,
             Val::V128(v) => Box::leak(Box::new(v)) as *mut _ as *mut u8,
-            _ => todo!("funcref")
+            _ => todo!("funcref"),
         }
     }
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ImportFunc {
+pub struct ImportFunc {
     pub type_index: u32,
     pub offset: u32,
+    pub linkage: ImportFuncLinkage,
+    #[cfg(feature = "plt_import")]
     pub addr: Option<NonNull<c_void>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportFuncLinkage {
+    #[cfg(feature = "plt_import")]
+    GOT,
+    Address,
+    FuncRef,
+}
+
+impl ImportFuncLinkage {
+    // FIXME: load from build.rs
+    fn from_module_name(module: &str) -> Self {
+        let is_wasi = module == "wasi_snapshot_preview1";
+        if is_wasi {
+            Self::Address
+        } else {
+            Self::FuncRef
+        }
+    }
 }
 
 #[derive(Debug)]
 pub(crate) struct InternalFunc {
     pub type_index: u32,
-    pub addr: Option<NonNull<c_void>>,
+    pub addr: NonNull<c_void>,
 }
 
 #[derive(Debug, Clone)]

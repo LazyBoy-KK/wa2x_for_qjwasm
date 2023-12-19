@@ -20,8 +20,8 @@ wat = { version = "1.0", optional = true }
 wasm-llvm = { path = "../aot", default-features = false, optional = true }
 # external_aot
 tempfile = { version = "3.6.0", optional = true }
-# ffi
-libffi = { version = "3.2.0", optional = true }
+#elf_loader
+elf = {version = "0.7.2", optional = true ,default-features = false}
 
 [dependencies.wasmparser]
 git = 'https://github.com/12101111/wasm-tools.git'
@@ -47,6 +47,18 @@ default-features = false
 features = ['macros']
 optional = true
 
+[dependencies.unwinding]
+version="0.2.0"
+default-features=false
+features=["hide-trace", "dwarf-expr", "fde-custom", "panic", "unwinder"]
+optional=true
+
+[dependencies.gimli]
+version = "0.28"
+default-features = false
+features = ["read-core"]
+optional=true
+
 [target."cfg(unix)".dependencies.nix]
 version = '0.27'
 default-features = false
@@ -54,7 +66,7 @@ features = ['mman']
 optional = true
 
 [target."cfg(windows)".dependencies.windows-sys]
-version = '0.48'
+version = '0.52'
 features = [
     'Win32_Foundation',
     'Win32_System_Memory',
@@ -65,13 +77,32 @@ optional = true
 
 [features]
 default = ["std", "external_aot", "wat", "mmap", "wasi", "libloading"]
-wat = ["dep:wat", "wasm-llvm?/wat"]
-ffi = ["dep:libffi"]
-elf_loader = []
 
+# parse wat
+wat = ["dep:wat", "wasm-llvm?/wat"]
+# enable std
 std = ["snafu/std"]
+# load aot file using system api (dlopen/LoadLibrary)
 libloading = ["std", "dep:libloading"]
+# protect memory using system api (mmap/VirtualAlloc)
 mmap = ["std", "dep:nix", "dep:windows-sys"]
+# compile wasm code using LLVM JIT
 jit = ["std", "dep:wasm-llvm"]
+# compile wasm code using external process
 external_aot = ["std", "libloading", "dep:tempfile"]
+# enable wasi
 wasi = ["dep:getrandom", "dep:phf"]
+# provide panic support using unwinding, which is needed for no_std
+unwinding = ["dep:unwinding"]
+# enable personality support using unwinding if you don't have one (usually no_std)
+personality = ["unwinding?/personality"]
+# see https://github.com/nbdd0121/unwinding/#unwinder
+fde-phdr-dl = ["unwinding?/fde-phdr-dl"]
+# see https://github.com/nbdd0121/unwinding/#baremetal
+fde-static = ["unwinding?/fde-static"]
+# see https://github.com/nbdd0121/unwinding/#baremetal
+fde-gnu-eh-frame-hdr = ["unwinding?/fde-gnu-eh-frame-hdr"]
+# load aot library using custom loader, which is needed for no_std
+elf_loader = ["dep:elf","dep:phf","dep:gimli"]
+# TODO: plt
+plt_import = []

@@ -11,7 +11,7 @@ color-eyre = "0.6"
 clap = { version = "4.3.9", features = ["derive"] }
 tempfile = "3.6.0"
 wat = { version = "1.0", optional = true }
-wasm-encoder = "0.32"
+wasm-encoder = "0.38"
 object = { version = "0.32", features = ["write"] }
 log = "0.4"
 

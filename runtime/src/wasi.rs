@@ -35,10 +35,19 @@ pub struct WasiState {
 }
 
 impl WasiState {
+	#[cfg(feature="std")]
     pub fn new() -> Self {
         Self {
-            args: vec![],//env::args().collect(),
-            envs: vec![],//env::vars().collect(),
+            args: env::args().collect(),
+            envs: env::vars().collect(),
+            now: Instant::now(),
+        }
+    }
+	#[cfg(not(feature="std"))]
+    pub fn new() -> Self {
+        Self {
+            args: vec![],
+            envs: vec![],
             now: Instant::now(),
         }
     }
@@ -51,7 +60,7 @@ pub trait WasiCtx {
 
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.args_sizes_get"]
-unsafe extern "C" fn args_sizes_get(
+pub unsafe extern "C" fn args_sizes_get(
     vmctx: *mut VMContext,
     argc: MemPtr<u32>,
     argv_buf_size: MemPtr<u32>,
@@ -71,7 +80,7 @@ unsafe extern "C" fn args_sizes_get(
 
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.args_get"]
-unsafe extern "C" fn args_get(
+pub unsafe extern "C" fn args_get(
     vmctx: *mut VMContext,
     argv: MemPtr<u32>,
     argv_buf: MemPtr<u8>,
@@ -99,7 +108,7 @@ unsafe extern "C" fn args_get(
 
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.clock_time_get"]
-unsafe extern "C" fn clock_time_get(
+pub unsafe extern "C" fn clock_time_get(
     vmctx: *mut VMContext,
     id: i32,
     _precision: i64,
@@ -126,7 +135,7 @@ unsafe extern "C" fn clock_time_get(
 
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.fd_close"]
-unsafe extern "C" fn fd_close(_vmctx: *mut VMContext, fd: i32) -> i32 {
+pub unsafe extern "C" fn fd_close(_vmctx: *mut VMContext, fd: i32) -> i32 {
     if fd != 1 && fd != 2 {
         todo!("Unsupported fd: {}", fd);
     }
@@ -135,7 +144,7 @@ unsafe extern "C" fn fd_close(_vmctx: *mut VMContext, fd: i32) -> i32 {
 
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.fd_fdstat_get"]
-unsafe extern "C" fn fd_fdstat_get(vmctx: *mut VMContext, fd: i32, rp: MemPtr<u8>) -> i32 {
+pub unsafe extern "C" fn fd_fdstat_get(vmctx: *mut VMContext, fd: i32, rp: MemPtr<u8>) -> i32 {
     if fd != 1 && fd != 2 {
         todo!("Unsupported fd: {}", fd);
     }
@@ -159,7 +168,7 @@ unsafe extern "C" fn fd_fdstat_get(vmctx: *mut VMContext, fd: i32, rp: MemPtr<u8
 
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.fd_seek"]
-unsafe extern "C" fn fd_seek(
+pub unsafe extern "C" fn fd_seek(
     _vmctx: *mut VMContext,
     fd: i32,
     _offset: i64,
@@ -174,7 +183,7 @@ unsafe extern "C" fn fd_seek(
 
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.random_get"]
-unsafe extern "C" fn random_get(vmctx: *mut VMContext, ptr: MemPtr<u8>, size: u32) -> i32 {
+pub unsafe extern "C" fn random_get(vmctx: *mut VMContext, ptr: MemPtr<u8>, size: u32) -> i32 {
     Caller::with(vmctx, |caller: Caller<'_, WasiState>| {
         let inner = caller.inner();
         let mem = inner.get_memory().unwrap();
@@ -186,7 +195,7 @@ unsafe extern "C" fn random_get(vmctx: *mut VMContext, ptr: MemPtr<u8>, size: u3
 
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.environ_sizes_get"]
-unsafe extern "C" fn environ_sizes_get(
+pub unsafe extern "C" fn environ_sizes_get(
     vmctx: *mut VMContext,
     number: MemPtr<u32>,
     size: MemPtr<u32>,
@@ -207,7 +216,7 @@ unsafe extern "C" fn environ_sizes_get(
 
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.environ_get"]
-unsafe extern "C" fn environ_get(
+pub unsafe extern "C" fn environ_get(
     vmctx: *mut VMContext,
     env_ptr: MemPtr<u32>,
     env_buf_ptr: MemPtr<u8>,
@@ -238,7 +247,7 @@ unsafe extern "C" fn environ_get(
 
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.fd_write"]
-unsafe extern "C" fn fd_write(
+pub unsafe extern "C" fn fd_write(
     vmctx: *mut VMContext,
     fd: i32,
     iovs_ptr: MemPtr<u32>,
@@ -267,12 +276,10 @@ unsafe extern "C" fn fd_write(
     })
 }
 
+pub struct ProcExitCode(pub i32);
+
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.proc_exit"]
-unsafe extern "C-unwind" fn proc_exit(_vmctx: *mut VMContext, code: i32) -> () {
-    if code != 0 {
-        panic!("module exit with code: {code}")
-    } else {
-        std::process::exit(0)
-    }
+pub unsafe extern "C-unwind" fn proc_exit(_vmctx: *mut VMContext, code: i32) -> () {
+    crate::panic_any(ProcExitCode(code))
 }

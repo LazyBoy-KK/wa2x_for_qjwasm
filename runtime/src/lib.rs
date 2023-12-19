@@ -6,6 +6,10 @@
 #![feature(const_option)]
 #![feature(ascii_char)]
 #![feature(offset_of)]
+#![feature(vec_into_raw_parts)]
+#![feature(get_many_mut)]
+
+#![cfg_attr(feature = "unwinding", feature(core_intrinsics))]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![allow(unused_variables)]
 #![allow(unused_imports)]
@@ -20,14 +24,16 @@ mod unwind;
 pub mod wasi;
 
 use alloc::string::String;
+use alloc::boxed::Box;
 
+use builtin::TrapEnum;
 pub use engine::{Config, Engine};
 pub use instance::*;
 pub use module::{
     ExportType, ExternType, GlobalType, ImportType, MemoryType, Module, Mutability, TableType, Val,
 };
 use snafu::prelude::*;
-pub(crate) use unwind::catch_unwind;
+pub(crate) use unwind::{catch_unwind, panic_any};
 use wasmparser::BinaryReaderError;
 pub(crate) use wasmparser::ExternalKind;
 pub use wasmparser::{FuncType, HeapType, RefType, ValType};
@@ -65,6 +71,11 @@ pub enum Error {
     LibloadingError {
         source: libloading::Error,
     },
+    #[cfg(feature = "elf_loader")]
+    #[snafu(display("ELF loader error: {msg}"))]
+    ELFLoaderError {
+        msg: String,
+    },
     #[snafu(display("Resolve symbol {symbol} failed, {msg}"))]
     SymbolMissing {
         symbol: String,
@@ -74,6 +85,17 @@ pub enum Error {
     MemoryOutofBound,
     TableOverflow,
     TypeMismatch,
+    InvalidValue,
+    UnResolvedImport,
+    LinkerError,
+    #[snafu(display("trap with reason: {reason:?}"))]
+    Trap {
+        reason: TrapEnum
+    },
+    #[cfg(feature = "jit")]
+    JITError {
+        msg: String
+    },
     #[snafu(display("Unknown Error"))]
     Unknown,
     #[cfg(all(feature = "mmap", unix))]
@@ -102,6 +124,18 @@ impl Error {
 
     pub fn unknown_format<T>() -> Result<T> {
         Err(Box::new(Error::UnknownFormat))
+    }
+
+    pub fn type_mismatch<T>() -> Result<T> {
+        Err(Box::new(Error::TypeMismatch))
+    }
+
+    pub fn unresolved_import<T>() -> Result<T> {
+        Err(Box::new(Error::UnResolvedImport))
+    }
+
+    pub fn linker_error<T>() -> Result<T> {
+        Err(Box::new(Error::LinkerError))
     }
 }
 

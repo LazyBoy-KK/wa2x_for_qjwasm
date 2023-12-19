@@ -1,29 +1,61 @@
-// Copyright (C) 2023 韩朴宇.  All rights reserved.
+// Copyright (C) 2023 韩朴宇.
+// Copyright (C) 2023 魏志豪.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-use core::num::NonZeroUsize;
+use alloc::boxed::Box;
+use core::{num::NonZeroUsize, sync::atomic::AtomicBool};
 
 pub const PAGE_SIZE: usize = 2usize.pow(16u32);
 
 use crate::{engine::Engine, instance::VMMemoryInstance, Error, Result};
 
 #[cfg(target_pointer_width = "64")]
-const MAX_MEM: NonZeroUsize = NonZeroUsize::new(8 * 1024 * 1024 * 1024).unwrap();
+pub const MAX_MEM: NonZeroUsize = NonZeroUsize::new(8 * 1024 * 1024 * 1024).unwrap();
+
+#[cfg(not(feature = "mmap"))]
+extern "C" {
+    static mut __wa2x_memory_start: u8;
+    static mut __wa2x_memory_end: u8;
+}
+
+#[cfg(not(feature="mmap"))]
+// FIXME: replace this with once_cell
+static MEM_USED: AtomicBool = AtomicBool::new(false);
 
 impl Engine {
     #[cfg(not(feature = "mmap"))]
     pub(crate) fn setup_memory(&self, initial: u32) -> Result<*mut u8> {
-        Err(Error::Unknown)
+        if MEM_USED.fetch_or(true, core::sync::atomic::Ordering::SeqCst) {
+            return Err(Box::new(Error::MemoryOverflow));
+        }
+        let addr = unsafe { &mut __wa2x_memory_start as *mut u8 };
+        Ok(addr)
     }
 
     #[cfg(not(feature = "mmap"))]
     pub(crate) unsafe fn grow(&self, memory: &VMMemoryInstance, size: u32) -> Result<u32> {
-        Err(Error::Unknown)
+        let current = memory.size();
+        let new = match current.checked_add(size) {
+            Some(new) => new,
+            None => return Error::memory_overflow(),
+        };
+        if let Some(max) = memory.maximum {
+            if new > max.get() {
+                return Error::memory_overflow();
+            }
+        }
+        let size = NonZeroUsize::new(new as usize * PAGE_SIZE).unwrap();
+        let wasm_memory_end = &__wa2x_memory_end as *const u8;
+        if (size.get() as isize) > wasm_memory_end.offset_from(memory.data_ptr().cast_const()) {
+			return Error::memory_overflow();
+        }
+        memory.set_page_num(new);
+        Ok(current)
     }
 
     #[cfg(not(feature = "mmap"))]
-    pub(crate) unsafe fn drop_memory(&self, memory: &VMMemoryInstance) {
-        Err(Error::Unknown)
+    pub(crate) unsafe fn drop_memory(&self, _base: *mut u8, _page_num: u32) {
+        MEM_USED.store(false, core::sync::atomic::Ordering::SeqCst)
     }
 
     #[cfg(all(unix, feature = "mmap"))]
@@ -47,10 +79,9 @@ impl Engine {
     }
 
     #[cfg(all(unix, feature = "mmap"))]
-    pub(crate) unsafe fn drop_memory(&self, memory: &VMMemoryInstance) {
+    pub(crate) unsafe fn drop_memory(&self, base: *mut u8, _page_num: u32) {
         use nix::sys::mman;
-
-        unsafe { mman::munmap(memory.data_ptr().cast(), MAX_MEM.get()).unwrap() }
+        mman::munmap(base.cast(), MAX_MEM.get()).unwrap()
     }
 
     #[cfg(all(unix, feature = "mmap"))]
@@ -76,10 +107,8 @@ impl Engine {
         let size = NonZeroUsize::new(new as usize * PAGE_SIZE).unwrap();
         let rw_flags = mman::ProtFlags::PROT_READ | mman::ProtFlags::PROT_WRITE;
         let addr = NonZeroUsize::new(memory.data_ptr() as usize).unwrap();
-        unsafe {
-            mman::mprotect(addr.get() as *mut c_void, size.get(), rw_flags).context(ErrnoSnafu)
-        }?;
-        unsafe { memory.set_page_num(new) };
+        mman::mprotect(addr.get() as *mut c_void, size.get(), rw_flags).context(ErrnoSnafu)?;
+        memory.set_page_num(new);
         Ok(current)
     }
 
@@ -114,7 +143,7 @@ impl Engine {
     }
 
     #[cfg(all(windows, feature = "mmap"))]
-    pub(crate) fn grow(&self, memory: &VMMemoryInstance, size: u32) -> Result<u32> {
+    pub(crate) unsafe fn grow(&self, memory: &VMMemoryInstance, size: u32) -> Result<u32> {
         use color_eyre::eyre::bail;
         use windows_sys::Win32::{Foundation::GetLastError, System::Memory};
         let current = memory.size();
@@ -137,12 +166,9 @@ impl Engine {
     }
 
     #[cfg(all(windows, feature = "mmap"))]
-    pub(crate) unsafe fn drop_memory(&self, memory: &VMMemoryInstance) {
+    pub(crate) unsafe fn drop_memory(&self, base: *mut u8, _page_num: u32) {
         use windows_sys::Win32::{Foundation::GetLastError, System::Memory};
 
-        unsafe {
-            Memory::VirtualFree(memory.data_ptr().cast(), MAX_MEM.get(), Memory::MEM_RELEASE)
-                .unwrap()
-        }
+        Memory::VirtualFree(base.cast(), MAX_MEM.get(), Memory::MEM_RELEASE).unwrap()
     }
 }

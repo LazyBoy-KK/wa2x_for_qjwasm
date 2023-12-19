@@ -12,17 +12,19 @@ use core::{
     sync::atomic::AtomicU32,
 };
 
-use crate::Result;
+use crate::{InstanceInner, Result, VMFuncRef};
 
 mod context;
 mod func;
+mod linker;
 mod types;
 
 pub use context::*;
 pub use func::*;
 pub use types::*;
+pub use linker::*;
 
-use super::{InstanceHandle, VMGlobalInstance, VMMemoryInstance};
+use super::{VMGlobalInstance, VMMemoryInstance};
 use crate::{Engine, GlobalType, MemoryType, VMTableInstance, Val};
 
 pub struct Store<T> {
@@ -71,6 +73,25 @@ pub(crate) struct StoreInner<T> {
 impl<T> Drop for Store<T> {
     fn drop(&mut self) {
         unsafe {
+            let externs = core::mem::take(&mut self.inner.arena.externs);
+            let engine = self.inner.engine.clone();
+            for item in &externs {
+                match item {
+                    ExternDefinedItem::Global(g) => {
+                        self.inner.arena.globals[g.0 as usize].drop_manually()
+                    }
+                    ExternDefinedItem::Table(t) => {
+                        self.inner.arena.tables[t.0 as usize].drop_manually()
+                    }
+                    ExternDefinedItem::Memory(m) => {
+                        self.inner.arena.memories[m.0 as usize].drop_manually(&engine)
+                    }
+                }
+            }
+            for inst in &mut self.inner.arena.instances {
+                inst.as_mut().drop_manually();
+                InstanceInner::dealloc(inst.as_mut())
+            }
             ManuallyDrop::drop(&mut self.inner.data);
             ManuallyDrop::drop(&mut self.inner)
         }
@@ -102,8 +123,15 @@ pub struct StoreArena {
     globals: Vec<VMGlobalInstance>,
     memories: Vec<VMMemoryInstance>,
     tables: Vec<VMTableInstance>,
-    funcs: Vec<StoreFunc>,
+    funcs: Vec<StoredFuncRef>,
     instances: Vec<InstanceHandle>,
+    externs: Vec<ExternDefinedItem>,
+}
+
+enum ExternDefinedItem {
+    Global(ArenaIdx),
+    Memory(ArenaIdx),
+    Table(ArenaIdx),
 }
 
 pub struct Stored<T> {
@@ -184,7 +212,7 @@ impl_stored_in_arena! {
     globals => VMGlobalInstance,
     memories => VMMemoryInstance,
     tables => VMTableInstance,
-    funcs => StoreFunc,
+    funcs => StoredFuncRef,
     instances => InstanceHandle
 }
 
@@ -197,6 +225,7 @@ impl StoreArena {
             tables: Vec::new(),
             funcs: Vec::new(),
             instances: Vec::new(),
+            externs: Vec::new(),
         }
     }
 

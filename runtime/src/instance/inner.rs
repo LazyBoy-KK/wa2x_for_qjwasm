@@ -7,15 +7,18 @@ use alloc::{
     boxed::Box,
     format,
     sync::Arc,
+    vec,
+    vec::Vec,
 };
 use core::{
     any::Any,
     ffi::c_void,
+    fmt::Debug,
     marker::PhantomData,
-    mem::{align_of, size_of},
+    mem::{align_of, offset_of, size_of},
     num::NonZeroU32,
     panic::RefUnwindSafe,
-    ptr::NonNull,
+    ptr::{null_mut, NonNull},
     sync::atomic::{AtomicU32, Ordering},
 };
 
@@ -23,39 +26,24 @@ use super::send_sync_ptr::SendSyncPtr;
 use crate::{
     engine::PAGE_SIZE,
     module::{
-        DataKind, ElementKind, ImportFunc, Module, Mutability, Offset, VMGlobal, VMMemory,
-        VMMemoryVisibility, VMOffsets, VMStoredGlobal, VMTable, Val,
+        DataKind, ElementKind, ImportFunc, ImportFuncLinkage, Module, Mutability, Offset,
+        VMConstGlobal, VMGlobal, VMMemory, VMMemoryVisibility, VMOffsets, VMStoredGlobal, VMTable,
+        Val, ValRaw,
     },
     *,
 };
 
-pub(crate) struct InstanceHandle {
-    pub(crate) instance: SendSyncPtr<InstanceInner>,
-}
-
-impl AsRef<InstanceInner> for InstanceHandle {
-    fn as_ref(&self) -> &InstanceInner {
-        unsafe { self.instance.as_ref() }
-    }
-}
-
-impl AsMut<InstanceInner> for InstanceHandle {
-    fn as_mut(&mut self) -> &mut InstanceInner {
-        unsafe { self.instance.as_mut() }
-    }
-}
+const MAGIC_ARRAY_CALL: usize = 0x1;
 
 // repr(C) here to ensure vmctx is last field
 #[repr(C)]
 pub struct InstanceInner {
-    module: Module,
+    pub(crate) module: Module,
     host_state: Box<dyn Any + Send + Sync + RefUnwindSafe>,
 
-    // 很显然, 我是不会写这么多英文的注释的, 下面的代码是来自wasmtime的.
-    // Rust里处理Unsized struct很麻烦且容易出UB, 尤其是alias rule方面的问题.
-    // 由于wasmtime出现过该问题导致的安全漏洞, 这里直接使用
-    // wasmtime runtime的代码, 防止出现类似的安全漏洞. 最好代码保持同步.
-    // 连Alex Crichton都搞不定的代码我们最好不要动.
+    // Don't delete this field even if rust support pointer provenance
+    // We use this field to check whether a pointer is a `vmctx``
+    // Bellow is note from wasmtime
     /// A pointer to the `vmctx` field at the end of the `Instance`.
     ///
     /// If you're looking at this a reasonable question would be "why do we need
@@ -109,7 +97,8 @@ pub struct InstanceInner {
 }
 
 impl InstanceInner {
-    pub fn new(module: Module) -> Result<NonNull<InstanceInner>> {
+    /// This function will panic if OOM
+    pub fn new(module: Module) -> NonNull<InstanceInner> {
         let layout = Self::vmctx_layout(module.offsets());
         unsafe {
             let ptr = alloc_zeroed(layout);
@@ -120,42 +109,15 @@ impl InstanceInner {
         }
     }
 
-    pub unsafe fn drop_manually(&mut self) {
-        if let Some(mem) = self.get_memory() {
-            unsafe { self.engine().drop_memory(&mem) }
-        }
-        core::ptr::drop_in_place(self);
-
-        let layout = Self::vmctx_layout(self.offsets());
-        unsafe { dealloc(self as *mut _ as _, layout) }
-    }
-
-    /// start wasi preview1 command module
-    // FIXME: remove this
-    #[deprecated]
-    #[cfg(feature = "std")]
-    pub fn start(&mut self) -> Result<()> {
-        let start = self
-            .module
-            .metadata()
-            .exports
-            .get("_start")
-            .expect("_start not found");
-        ensure!(
-            start.ty == ExternalKind::Func,
-            SymbolMissingSnafu {
-                symbol: "_start".to_owned(),
-                msg: "can't call _start"
-            }
-        );
-        let index = start.index;
-        let import_func_len = self.module.offsets().import_funcs.len();
-        let addr = self.module.metadata().funcs[index as usize - import_func_len]
-            .addr
-            .unwrap();
-        let func: extern "C-unwind" fn(*mut VMContext) = unsafe { core::mem::transmute(addr) };
-        crate::catch_unwind(|| func(self.vmctx()))?;
-        Ok(())
+    /// The pointer must valid and alloced by `InstanceInner::new`
+    /// User should call `drop_manually` if `init_vmctx` is called
+    pub unsafe fn dealloc(instance: *mut Self) {
+        let layout = {
+            let instance = instance.as_ref().unwrap_unchecked();
+            Self::vmctx_layout(instance.offsets())
+        };
+        core::ptr::drop_in_place(instance);
+        dealloc(instance.cast(), layout)
     }
 
     /// create instance in given address
@@ -163,7 +125,9 @@ impl InstanceInner {
     /// # Unsafety
     /// this pointer must be valid and have the same layout from
     /// Self::alloc_layout
-    pub unsafe fn new_in(module: Module, ptr: *mut u8) -> Result<NonNull<InstanceInner>> {
+    ///
+    /// the vmctx zone must fill with zero
+    pub unsafe fn new_in(module: Module, ptr: *mut u8) -> NonNull<InstanceInner> {
         let vmctx_ptr = ptr.add(size_of::<InstanceInner>()).cast::<VMContext>();
         let ptr = ptr.cast::<InstanceInner>();
         ptr.write(InstanceInner {
@@ -174,9 +138,7 @@ impl InstanceInner {
                 _maker: core::marker::PhantomPinned,
             },
         });
-        let inst = &mut *ptr;
-        inst.init_vmctx()?;
-        Ok(NonNull::new(ptr).unwrap())
+        NonNull::new(ptr).unwrap()
     }
 
     /// Converts the provided `*mut VMContext` to an `Instance` pointer and runs
@@ -193,7 +155,7 @@ impl InstanceInner {
     /// and that it's valid to acquire `&mut Instance` at this time. For example
     /// this can't be called twice on the same `VMContext` to get two active
     /// pointers to the same `Instance`.
-    pub(crate) unsafe fn from_vmctx<R>(
+    pub unsafe fn from_vmctx<R>(
         vmctx: *mut VMContext,
         f: impl FnOnce(&mut InstanceInner) -> R,
     ) -> R {
@@ -204,9 +166,17 @@ impl InstanceInner {
         f(&mut *ptr)
     }
 
+    pub unsafe fn is_vmctx(ctx: *mut ()) -> bool {
+        let ptr = ctx
+            .cast::<u8>()
+            .sub(core::mem::size_of::<usize>())
+            .cast::<usize>();
+        ptr.read() == ctx as usize
+    }
+
     /// Return a reference to the vmctx used by compiled wasm code.
     #[inline]
-    pub(crate) fn vmctx(&self) -> *mut VMContext {
+    pub fn vmctx(&self) -> *mut VMContext {
         use sptr::Strict;
         // The definition of this method is subtle but intentional. The goal
         // here is that effectively this should return `&mut self.vmctx`, but
@@ -239,7 +209,7 @@ impl InstanceInner {
     ///
     /// This method is unsafe because the `offset` must be within bounds of the
     /// `VMContext` object trailing this instance.
-    unsafe fn vmctx_plus_offset<T>(&self, offset: u32) -> *const T {
+    pub unsafe fn vmctx_plus_offset<T>(&self, offset: u32) -> *const T {
         self.vmctx()
             .cast::<u8>()
             .add(usize::try_from(offset).unwrap())
@@ -247,7 +217,7 @@ impl InstanceInner {
     }
 
     /// Dual of `vmctx_plus_offset`, but for mutability.
-    unsafe fn vmctx_plus_offset_mut<T>(&mut self, offset: u32) -> *mut T {
+    pub unsafe fn vmctx_plus_offset_mut<T>(&mut self, offset: u32) -> *mut T {
         self.vmctx()
             .cast::<u8>()
             .add(usize::try_from(offset).unwrap())
@@ -255,12 +225,17 @@ impl InstanceInner {
     }
 
     #[inline]
-    pub fn engine(&mut self) -> Engine {
+    pub fn engine(&self) -> Engine {
         self.module.engine()
     }
 
     #[inline]
-    fn offsets(&self) -> &VMOffsets {
+    pub fn module(&self) -> Module {
+        self.module.clone()
+    }
+
+    #[inline]
+    pub fn offsets(&self) -> &VMOffsets {
         &self.module.offsets()
     }
 
@@ -283,62 +258,50 @@ impl InstanceInner {
         Layout::from_size_align(size, align).unwrap()
     }
 
-    /// layout for indirect table
-    fn table_layout(len: u32) -> Layout {
-        Layout::from_size_align(
-            size_of::<VMFuncRef>() * len as usize,
-            align_of::<VMFuncRef>(),
-        )
-        .unwrap()
-    }
-
     pub fn get_memory(&self) -> Option<VMMemoryInstance> {
-        if let Some(mem) = &self.offsets().memory {
-            // memory_base is alaways at offset 0
-            // but mem.page_num is depend on the size of usize
-            debug_assert_eq!(mem.memory_base, 0);
-            let base_ptr: *const *const u8 = unsafe { self.vmctx_plus_offset(0) };
-            let base = unsafe { base_ptr.read() };
-            let raw = match mem.vis {
-                VMMemoryVisibility::Private => {
-                    let page_num: *const u32 = unsafe { self.vmctx_plus_offset(mem.page_num) };
-                    VMRawMemoryInstance::Defined(VMDefinedMemoryInstance {
-                        base,
-                        page_num: page_num.cast_mut(),
-                    })
-                }
-                VMMemoryVisibility::Import => {
-                    let page_num: *const *mut u32 = unsafe { self.vmctx_plus_offset(mem.page_num) };
-                    VMRawMemoryInstance::Defined(VMDefinedMemoryInstance {
-                        base,
-                        page_num: unsafe { page_num.read() },
-                    })
-                }
-                VMMemoryVisibility::Shared => {
-                    let page_num: *const *const AtomicU32 =
-                        unsafe { self.vmctx_plus_offset(mem.page_num) };
-                    let page_num = unsafe { page_num.read() };
-                    let page_num = unsafe { Arc::from_raw(page_num) };
-                    VMRawMemoryInstance::Shared(VMSharedMemoryInstance { base, page_num })
-                }
-            };
-            Some(VMMemoryInstance {
-                raw,
-                initial: mem.initial,
-                maximum: mem.maximum,
-            })
-        } else {
-            None
-        }
+        let mem = self.offsets().memory.as_ref()?;
+        // memory_base is alaways at offset 0
+        // but mem.page_num is depend on the size of usize
+        debug_assert_eq!(mem.memory_base, 0);
+        let base_ptr: *const *const u8 = unsafe { self.vmctx_plus_offset(0) };
+        let base: *const u8 = unsafe { base_ptr.read() };
+        let raw = match mem.vis {
+            VMMemoryVisibility::Private => {
+                let page_num: *const u32 = unsafe { self.vmctx_plus_offset(mem.page_num) };
+                VMRawMemoryInstance::Defined(VMStoreMemoryInstance {
+                    base,
+                    page_num: page_num.cast_mut(),
+                })
+            }
+            VMMemoryVisibility::Import => {
+                let page_num: *const *mut u32 = unsafe { self.vmctx_plus_offset(mem.page_num) };
+                VMRawMemoryInstance::Import(VMStoreMemoryInstance {
+                    base,
+                    page_num: unsafe { page_num.read() },
+                })
+            }
+            VMMemoryVisibility::Shared => {
+                let page_num: *const *const AtomicU32 =
+                    unsafe { self.vmctx_plus_offset(mem.page_num) };
+                let page_num = unsafe { page_num.read() };
+                let page_num = unsafe { Arc::from_raw(page_num) };
+                VMRawMemoryInstance::Shared(VMSharedMemoryInstance { base, page_num })
+            }
+        };
+        Some(VMMemoryInstance {
+            raw,
+            initial: mem.initial,
+            maximum: mem.maximum,
+        })
     }
 
-    pub unsafe fn get_global(&mut self, global: &VMStoredGlobal, import: bool) -> VMGlobalInstance {
+    pub unsafe fn get_global(&self, global: &VMStoredGlobal, import: bool) -> VMGlobalInstance {
         let ptr = if global.indirect {
             let ptr: *const *mut u8 = self.vmctx_plus_offset(global.offset);
             ptr.read()
         } else {
-            let ptr: *mut u8 = self.vmctx_plus_offset_mut(global.offset);
-            ptr
+            let ptr: *const u8 = self.vmctx_plus_offset(global.offset);
+            ptr.cast_mut()
         };
         VMGlobalInstance {
             ptr,
@@ -349,17 +312,17 @@ impl InstanceInner {
         }
     }
 
-    pub unsafe fn get_table(&mut self, table: &VMTable) -> VMTableInstance {
+    pub unsafe fn get_table(&self, table: &VMTable) -> VMTableInstance {
         let raw = if table.indirect {
-            let ptr_ptr: *const *mut VMFuncRef = self.vmctx_plus_offset_mut(table.index);
-            let len_ptr: *const *mut u32 = self.vmctx_plus_offset_mut(table.len_ptr);
+            let ptr_ptr: *const *mut VMFuncRef = self.vmctx_plus_offset(table.index);
+            let len_ptr: *const *mut VMIndirectTableVec = self.vmctx_plus_offset(table.len_ptr);
             let ptr = ptr_ptr.read();
-            let len = len_ptr.read();
-            VMRawTableInstance::FuncRefIndirect(VMIndirectTableInstance { ptr, len })
+            let len_cap = len_ptr.read();
+            VMRawTableInstance::FuncRefIndirect(VMIndirectTableInstance { ptr, len_cap })
         } else {
-            let ptr: *mut VMFuncRef = self.vmctx_plus_offset_mut(table.index);
+            let ptr: *const VMFuncRef = self.vmctx_plus_offset(table.index);
             VMRawTableInstance::FuncRefDirect(VMDirectTableInstance {
-                ptr,
+                ptr: ptr.cast_mut(),
                 len: table.initial,
             })
         };
@@ -370,23 +333,36 @@ impl InstanceInner {
         }
     }
 
-    pub fn get_func(&self, index: u32) -> NonNull<c_void> {
+    pub fn get_func(&self, index: u32) -> VMFuncRef {
         let import_func_count = self.offsets().import_funcs.len();
         if index < import_func_count as u32 {
-            let direct_addr = self.offsets().import_funcs[index as usize].addr;
-            match direct_addr {
-                Some(addr) => addr,
-                None => {
-                    let offset = self.offsets().import_funcs[index as usize].offset;
-                    unsafe {
-                        let ptr: *const NonNull<c_void> = self.vmctx_plus_offset(offset);
+            let import_func = &self.offsets().import_funcs[index as usize];
+            unsafe {
+                match import_func.linkage {
+                    ImportFuncLinkage::Address => {
+                        let addr: *const NonNull<c_void> =
+                            self.vmctx_plus_offset(import_func.offset);
+                        let addr = addr.read();
+                        VMFuncRef {
+                            native_call: addr,
+                            vmctx: self.vmctx(),
+                            type_index: import_func.type_index,
+                        }
+                    }
+                    ImportFuncLinkage::FuncRef => {
+                        let ptr: *const VMFuncRef = self.vmctx_plus_offset(import_func.offset);
                         ptr.read()
                     }
                 }
             }
         } else {
             let defined_index = index as usize - import_func_count;
-            self.module.metadata().funcs[defined_index].addr.unwrap()
+            let func = &self.module.metadata().funcs[defined_index];
+            VMFuncRef {
+                native_call: func.addr,
+                vmctx: self.vmctx(),
+                type_index: func.type_index,
+            }
         }
     }
 
@@ -400,11 +376,11 @@ impl InstanceInner {
     /// 1. exported and defined in vmctx. note that most module export its
     ///    memory.
     /// 2. external managed. e.g. shared memory.
-    unsafe fn init_import_memory(&mut self, ty: &VMMemory, memory: &VMRawMemoryInstance) {
+    pub unsafe fn init_import_memory(&mut self, ty: &VMMemory, memory: &VMRawMemoryInstance) {
         match ty.vis {
             VMMemoryVisibility::Private => unreachable!(),
             VMMemoryVisibility::Import => {
-                if let VMRawMemoryInstance::Defined(mem) = memory {
+                if let VMRawMemoryInstance::Import(mem) = memory {
                     let base_ptr: *mut *const u8 =
                         unsafe { self.vmctx_plus_offset_mut(ty.memory_base) };
                     let page_num: *mut *mut u32 =
@@ -440,7 +416,7 @@ impl InstanceInner {
     /// 1. exported and defined in vmctx
     /// 2. external managed
     /// 3. const value from somewhere
-    unsafe fn init_import_global(&mut self, ty: &VMStoredGlobal, global: &VMGlobalInstance) {
+    pub unsafe fn init_import_global(&mut self, ty: &VMStoredGlobal, global: &VMGlobalInstance) {
         if ty.indirect {
             let ptr: *mut *mut u8 = self.vmctx_plus_offset_mut(ty.offset);
             ptr.write(global.ptr)
@@ -459,29 +435,37 @@ impl InstanceInner {
     /// possible source:
     /// 1. exported and defined in vmctx
     /// 2. external managed
-    unsafe fn init_import_table(&mut self, ty: &VMTable, table: &VMIndirectTableInstance) {
+    pub unsafe fn init_import_table(&mut self, ty: &VMTable, table: &VMIndirectTableInstance) {
         debug_assert!(ty.indirect);
         let ptr_ptr: *mut *mut VMFuncRef = self.vmctx_plus_offset_mut(ty.index);
-        let len_ptr: *mut *mut u32 = self.vmctx_plus_offset_mut(ty.len_ptr);
+        let len_ptr: *mut *mut VMIndirectTableVec = self.vmctx_plus_offset_mut(ty.len_ptr);
         ptr_ptr.write(table.ptr);
-        len_ptr.write(table.len);
+        len_ptr.write(table.len_cap);
     }
 
     /// initialize import function:
     ///
-    /// import indirect functions: module.offsets().import_funcs.addr == None
     /// this function don't check type or abi.
-    unsafe fn init_import_func(&mut self, ty: &ImportFunc, func: NonNull<c_void>) {
-        debug_assert!(ty.addr.is_none());
-        let addr: *mut *const c_void = self.vmctx_plus_offset_mut(ty.offset);
-        addr.write(func.as_ptr())
+    pub unsafe fn init_import_func(&mut self, ty: &ImportFunc, func: VMFuncRef) {
+        debug_assert_eq!(ty.type_index, func.type_index);
+        match ty.linkage {
+            ImportFuncLinkage::Address => {
+                debug_assert_eq!(self.vmctx(), func.vmctx);
+                let addr: *mut NonNull<c_void> = self.vmctx_plus_offset_mut(ty.offset);
+                addr.write(func.native_call)
+            }
+            ImportFuncLinkage::FuncRef => {
+                let addr: *mut VMFuncRef = self.vmctx_plus_offset_mut(ty.offset);
+                addr.write(func)
+            }
+        }
     }
 
-    /// this function don't set import item, those should be initilized by
-    /// init_import_* before call this function.
-    unsafe fn init_vmctx(&mut self) -> Result<()> {
+    /// this function don't initialize import item, those should be initilized by
+    /// `init_import_*` **before** call this function.
+    pub unsafe fn init_vmctx(&mut self) -> Result<()> {
         let module = self.module.clone();
-        // init defined memory
+        // initialize defined memory
         if let Some(mem) = &module.offsets().memory {
             if mem.vis == VMMemoryVisibility::Private {
                 let initial = mem.initial;
@@ -492,7 +476,7 @@ impl InstanceInner {
                 page_num.write(initial);
             }
         }
-        // init defined global
+        // initialize defined global
         for global in module
             .offsets()
             .globals
@@ -504,6 +488,8 @@ impl InstanceInner {
                 VMGlobal::Const(_) => {}
             }
         }
+        // initialize defined indirect table
+        // direct table is initialized by element segments
         for table in module
             .offsets()
             .tables
@@ -511,16 +497,18 @@ impl InstanceInner {
             .skip(module.offsets().import_table_count as usize)
         {
             if table.indirect {
-                let layout = Self::table_layout(table.initial);
-                let ptr = alloc_zeroed(layout).cast::<VMFuncRef>();
+                let raw = VMIndirectTableInstance::from_vec(vec![
+                    VMFuncRef::null();
+                    table.initial as usize
+                ]);
                 let ptr_ptr: *mut *mut VMFuncRef = self.vmctx_plus_offset_mut(table.index);
-                let len_ptr: *mut *mut u32 = self.vmctx_plus_offset_mut(table.len_ptr);
-                ptr_ptr.write(ptr);
-                let len: &mut u32 = Box::leak(Box::new(table.initial));
-                len_ptr.write(len);
+                let len_ptr: *mut *mut VMIndirectTableVec =
+                    self.vmctx_plus_offset_mut(table.len_ptr);
+                ptr_ptr.write(raw.ptr);
+                len_ptr.write(raw.len_cap);
             }
         }
-        // init active element segments
+        // initialize active element segments
         for (elem_index, elem) in module.metadata().elems.iter().enumerate() {
             match &elem.kind {
                 ElementKind::Active { index, offset } => {
@@ -550,7 +538,7 @@ impl InstanceInner {
                 _ => {}
             }
         }
-        // 3.5 init active data segments
+        // initialize active data segments
         for (data_index, data) in module.metadata().datas.iter().enumerate() {
             match &data.kind {
                 DataKind::Active { offset } => {
@@ -574,19 +562,83 @@ impl InstanceInner {
                 _ => {}
             }
         }
-        // 3.6 run start function
+        // run start function
         if let Some(start) = module.metadata().start_func {
             let import_func_len = module.offsets().import_funcs.len();
-            let addr = module.metadata().funcs[start as usize - import_func_len]
-                .addr
-                .unwrap();
+            let addr = module.metadata().funcs[start as usize - import_func_len].addr;
             let func: extern "C-unwind" fn(*mut VMContext) = unsafe { core::mem::transmute(addr) };
-            crate::catch_unwind(|| func(self.vmctx()))?;
+            let vmctx = self.vmctx();
+            crate::catch_unwind(vmctx, || func(vmctx))?;
         }
         Ok(())
     }
 
-    unsafe fn init_memory(
+    /// drop memory alloced in init_vmctx
+    // keep sync with init_vmctx
+    // note that init_vmctx can failed, so some pointer/value maybe null/not initialized.
+    pub unsafe fn drop_manually(&mut self) {
+        let offsets = self.module.offsets();
+        // drop defined/shared memory
+        if let Some(mem) = &offsets.memory {
+            match mem.vis {
+                VMMemoryVisibility::Private => {
+                    let base = self.vmctx_plus_offset::<*mut u8>(mem.memory_base).read();
+                    let page_num = self.vmctx_plus_offset::<u32>(mem.page_num).read();
+                    if !base.is_null() {
+                        self.engine().drop_memory(base, page_num)
+                    }
+                }
+                VMMemoryVisibility::Shared => {
+                    let base = self.vmctx_plus_offset::<*mut u8>(mem.memory_base).read();
+                    let page_num = self
+                        .vmctx_plus_offset::<*const AtomicU32>(mem.page_num)
+                        .read();
+                    let page_num = Arc::from_raw(page_num);
+                    let mut mem = VMSharedMemoryInstance { base, page_num };
+                    mem.drop_manually(&self.engine())
+                }
+                // drop in store
+                VMMemoryVisibility::Import => {}
+            }
+        }
+        // drop defined global
+        for global in offsets
+            .globals
+            .iter()
+            .skip(offsets.import_global_count as usize)
+        {
+            match global {
+                VMGlobal::Mut(global) => {
+                    if global.indirect {
+                        let ptr = self.vmctx_plus_offset::<*mut u8>(global.offset).read();
+                        if !ptr.is_null() {
+                            VMGlobalInstance::drop_raw(global.ty, ptr)
+                        }
+                    }
+                }
+                VMGlobal::Const(_) => {}
+            }
+        }
+        // drop defined indirect table
+        for table in offsets
+            .tables
+            .iter()
+            .skip(offsets.import_table_count as usize)
+        {
+            if table.indirect {
+                let ptr = self.vmctx_plus_offset::<*mut VMFuncRef>(table.index).read();
+                if !ptr.is_null() {
+                    let len_cap = self
+                        .vmctx_plus_offset::<*mut VMIndirectTableVec>(table.len_ptr)
+                        .read();
+                    let mut table = VMIndirectTableInstance { ptr, len_cap };
+                    table.drop_manually();
+                }
+            }
+        }
+    }
+
+    pub unsafe fn init_memory(
         &mut self,
         data_index: u32,
         len: u32,
@@ -604,7 +656,7 @@ impl InstanceInner {
         Ok(())
     }
 
-    unsafe fn init_global(&mut self, global: &VMStoredGlobal) {
+    pub unsafe fn init_global(&mut self, global: &VMStoredGlobal) {
         if global.indirect {
             let addr = global.init.into_raw_boxed();
             self.vmctx_plus_offset_mut::<*mut u8>(global.offset)
@@ -614,7 +666,7 @@ impl InstanceInner {
         }
     }
 
-    unsafe fn init_table(
+    pub unsafe fn init_table(
         &mut self,
         elem_index: u32,
         table: u32,
@@ -636,59 +688,31 @@ impl InstanceInner {
             let funcidx = src[idx] as usize;
             if funcidx < import_func_len {
                 let func = &module.offsets().import_funcs[funcidx];
-                dst[idx].type_index = func.type_index;
-                dst[idx].vmctx = self.vmctx();
-                dst[idx].native_call = match func.addr {
-                    Some(ptr) => ptr,
-                    None => self
-                        .vmctx_plus_offset::<NonNull<c_void>>(func.offset)
-                        .read(),
-                };
+                match func.linkage {
+                    ImportFuncLinkage::Address => {
+                        dst[idx].type_index = func.type_index;
+                        dst[idx].vmctx = self.vmctx();
+                        dst[idx].native_call = self
+                            .vmctx_plus_offset::<NonNull<c_void>>(func.offset)
+                            .read()
+                    }
+                    ImportFuncLinkage::FuncRef => {
+                        dst[idx] = self.vmctx_plus_offset::<VMFuncRef>(func.offset).read()
+                    }
+                }
             } else {
                 let func = &module.metadata().funcs[funcidx - import_func_len];
                 dst[idx].type_index = func.type_index;
                 dst[idx].vmctx = self.vmctx();
-                dst[idx].native_call = match func.addr {
-                    Some(ptr) => ptr,
-                    None => {
-                        return Err(Box::new(Error::SymbolMissing {
-                            symbol: format!("func{funcidx}"),
-                            msg: "can't resolve defined function",
-                        }));
-                    }
-                }
+                dst[idx].native_call = func.addr;
             }
         }
         Ok(())
     }
-
-    pub unsafe fn table_grow(&mut self, table: u32, size: u32) -> Result<u32> {
-        let table = self.offsets().tables[table as usize].clone();
-        let ptr_ptr: *const *mut VMFuncRef = self.vmctx_plus_offset_mut(table.index);
-        let len_ptr: *const *mut u32 = self.vmctx_plus_offset_mut(table.len_ptr);
-        let ptr = ptr_ptr.read();
-        let len_ptr = len_ptr.read();
-        let len = len_ptr.read();
-        let new_size = len as usize + size as usize;
-        let maximum = table
-            .maximum
-            .unwrap_or_else(|| self.engine().table_size_limit());
-        if new_size > maximum.get() as usize {
-            return Error::table_overflow();
-        }
-        let layout = Self::table_layout(len);
-        let new_ptr = realloc(ptr.cast(), layout, new_size);
-        if new_ptr.is_null() {
-            return Error::table_overflow();
-        } else {
-            len_ptr.write(new_size as u32);
-            Ok(len)
-        }
-    }
 }
 
 #[repr(C, align(16))]
-pub(crate) struct VMContext {
+pub struct VMContext {
     _maker: core::marker::PhantomPinned,
 }
 
@@ -697,7 +721,7 @@ pub(crate) struct VMContext {
 /// For direct global, the lifetime is associated to instance's vmctx.
 /// For indirect global, the lifetime is associated to the Store it belong to.
 #[derive(Debug)]
-pub(crate) struct VMGlobalInstance {
+pub struct VMGlobalInstance {
     pub ptr: *mut u8,
     pub ty: GlobalType,
 }
@@ -705,19 +729,35 @@ pub(crate) struct VMGlobalInstance {
 impl VMGlobalInstance {
     pub fn new(ty: GlobalType, val: Val) -> Result<VMGlobalInstance> {
         ensure!(val.ty() == ty.content(), TypeMismatchSnafu);
-        let ptr = unsafe { val.into_raw_boxed() };
+        let ptr = val.into_raw_boxed();
         Ok(Self { ptr, ty })
+    }
+
+    pub fn ty(&self) -> GlobalType {
+        self.ty
+    }
+
+    pub fn type_check(&self, ty: &VMGlobal) -> Result<()> {
+        if ty.ty() != self.ty.content() {
+            Error::type_mismatch()
+        } else {
+            Ok(())
+        }
     }
 
     /// drop a VMGlobalInstance created from
     /// VMGlobalInstance::new/Val::into_boxed.
-    pub unsafe fn drop_manually(self) {
+    pub unsafe fn drop_manually(&mut self) {
+        Self::drop_raw(self.ty.content(), self.ptr)
+    }
+
+    pub unsafe fn drop_raw(ty: ValType, ptr: *mut u8) {
         // see Val::into_boxed
-        match self.ty.content() {
-            ValType::I32 => drop(Box::from_raw(self.ptr as *mut i32)),
-            ValType::I64 => drop(Box::from_raw(self.ptr as *mut i64)),
-            ValType::F32 => drop(Box::from_raw(self.ptr as *mut f32)),
-            ValType::F64 => drop(Box::from_raw(self.ptr as *mut f64)),
+        match ty {
+            ValType::I32 => drop(Box::from_raw(ptr as *mut i32)),
+            ValType::I64 => drop(Box::from_raw(ptr as *mut i64)),
+            ValType::F32 => drop(Box::from_raw(ptr as *mut f32)),
+            ValType::F64 => drop(Box::from_raw(ptr as *mut f64)),
             ValType::V128 => todo!("v128"),
             ValType::Ref(_) => todo!("ref"),
         }
@@ -743,7 +783,7 @@ impl VMGlobalInstance {
         Ok(())
     }
 
-    unsafe fn write_raw(ptr: *mut u8, val: Val) {
+    pub unsafe fn write_raw(ptr: *mut u8, val: Val) {
         match val.ty() {
             ValType::I32 => ptr.cast::<i32>().write(val.get_i32_unchecked()),
             ValType::I64 => ptr.cast::<i64>().write(val.get_i64_unchecked()),
@@ -755,7 +795,7 @@ impl VMGlobalInstance {
     }
 }
 
-pub(crate) struct VMMemoryInstance {
+pub struct VMMemoryInstance {
     /// base pointer and current size of this memory, in wasm pages.
     pub raw: VMRawMemoryInstance,
 
@@ -777,7 +817,7 @@ impl VMMemoryInstance {
                 page_num: Arc::new(AtomicU32::new(initial)),
             })
         } else {
-            VMRawMemoryInstance::Defined(VMDefinedMemoryInstance {
+            VMRawMemoryInstance::Import(VMStoreMemoryInstance {
                 base,
                 page_num: Box::leak(Box::new(initial)),
             })
@@ -794,6 +834,35 @@ impl VMMemoryInstance {
             shared: matches!(self.raw, VMRawMemoryInstance::Shared(_)),
             initial: self.initial,
             maximum: self.maximum,
+        }
+    }
+
+    pub fn type_check(&self, ty: &VMMemory) -> Result<()> {
+        let ty_shared = ty.vis == VMMemoryVisibility::Shared;
+        let self_shared = self.vis() == VMMemoryVisibility::Shared;
+        if ty_shared != self_shared {
+            return Error::type_mismatch();
+        }
+        if self.initial < ty.initial {
+            return Error::type_mismatch();
+        }
+        if let Some(ty_max) = ty.maximum {
+            if let Some(self_max) = self.maximum {
+                if self_max > ty_max {
+                    return Error::type_mismatch();
+                }
+            } else {
+                return Error::type_mismatch();
+            }
+        }
+        Ok(())
+    }
+
+    pub fn vis(&self) -> VMMemoryVisibility {
+        match self.raw {
+            VMRawMemoryInstance::Defined(_) => VMMemoryVisibility::Private,
+            VMRawMemoryInstance::Import(_) => VMMemoryVisibility::Import,
+            VMRawMemoryInstance::Shared(_) => VMMemoryVisibility::Shared,
         }
     }
 
@@ -840,7 +909,7 @@ impl VMMemoryInstance {
     #[inline]
     pub fn data_ptr(&self) -> *mut u8 {
         match &self.raw {
-            VMRawMemoryInstance::Defined(d) => d.base.cast_mut(),
+            VMRawMemoryInstance::Defined(d) | VMRawMemoryInstance::Import(d) => d.base.cast_mut(),
             VMRawMemoryInstance::Shared(s) => s.base.cast_mut(),
         }
     }
@@ -853,20 +922,33 @@ impl VMMemoryInstance {
     #[inline]
     pub fn size(&self) -> u32 {
         match &self.raw {
-            VMRawMemoryInstance::Defined(d) => unsafe { d.page_num.read() },
+            VMRawMemoryInstance::Defined(d) | VMRawMemoryInstance::Import(d) => unsafe {
+                d.page_num.read()
+            },
             VMRawMemoryInstance::Shared(s) => s.page_num.load(Ordering::Acquire),
         }
     }
 
-    pub(crate) unsafe fn set_page_num(&self, size: u32) {
+    pub unsafe fn set_page_num(&self, size: u32) {
         match &self.raw {
-            VMRawMemoryInstance::Defined(d) => unsafe { d.page_num.write(size) },
+            VMRawMemoryInstance::Defined(d) | VMRawMemoryInstance::Import(d) => unsafe {
+                d.page_num.write(size)
+            },
             VMRawMemoryInstance::Shared(s) => s.page_num.store(size, Ordering::Release),
         }
     }
 
-    pub unsafe fn drop_manually(self, engine: &Engine) {
-        engine.drop_memory(&self)
+    pub unsafe fn drop_manually(&mut self, engine: &Engine) {
+        match &self.raw {
+            VMRawMemoryInstance::Defined(mem) => {
+                engine.drop_memory(mem.base.cast_mut(), mem.page_num.read())
+            }
+            VMRawMemoryInstance::Import(mem) => {
+                let page_num = Box::from_raw(mem.page_num);
+                engine.drop_memory(mem.base.cast_mut(), *page_num);
+            }
+            VMRawMemoryInstance::Shared(mem) => {}
+        }
     }
 
     pub unsafe fn get<T>(&self, ptr: MemPtr<T>) -> *mut T {
@@ -895,12 +977,16 @@ impl VMMemoryInstance {
 }
 
 /// A pointer to Memory Instance
-pub(crate) enum VMRawMemoryInstance {
-    /// Memory Instance for both defined and import memory
+#[derive(Clone, Debug)]
+pub enum VMRawMemoryInstance {
+    /// Memory Instance for defined memory
     ///
-    /// For defined memory, the lifetime is associated to instance's vmctx.
-    /// For import memory, the lifetime is associated to the Store it belong to.
-    Defined(VMDefinedMemoryInstance),
+    /// The lifetime is associated to instance's vmctx.
+    Defined(VMStoreMemoryInstance),
+    /// Memory Instance for import memory
+    ///
+    /// The lifetime is associated to the Store it belong to.
+    Import(VMStoreMemoryInstance),
     /// Memory Instance for shared memory
     ///
     /// the lifetime is managed using atomic reference count on page_num
@@ -911,8 +997,8 @@ pub(crate) enum VMRawMemoryInstance {
 ///
 /// For defined memory, the lifetime is associated to instance's vmctx.
 /// For import memory, the lifetime is associated to the Store it belong to.
-#[derive(Debug)]
-pub(crate) struct VMDefinedMemoryInstance {
+#[derive(Clone, Debug)]
+pub struct VMStoreMemoryInstance {
     /// the base address of this memory
     ///
     /// it's a constant for each memory instance,
@@ -927,7 +1013,7 @@ pub(crate) struct VMDefinedMemoryInstance {
 ///
 /// the lifetime is managed using atomic reference count on page_num
 #[derive(Clone, Debug)]
-pub(crate) struct VMSharedMemoryInstance {
+pub struct VMSharedMemoryInstance {
     /// the base address of this memory
     ///
     /// it's a constant for each memory instance,
@@ -936,6 +1022,17 @@ pub(crate) struct VMSharedMemoryInstance {
 
     /// the arc pointer to the number of pages in this memory
     pub page_num: Arc<AtomicU32>,
+}
+
+impl VMSharedMemoryInstance {
+    pub unsafe fn drop_manually(&mut self, engine: &Engine) {
+        let page_num = core::mem::take(&mut self.page_num);
+        if let Some(page_num) = Arc::into_inner(page_num) {
+            unsafe {
+                engine.drop_memory(self.base.cast_mut(), page_num.load(Ordering::SeqCst));
+            }
+        }
+    }
 }
 
 #[repr(transparent)]
@@ -953,9 +1050,9 @@ impl<T> MemPtr<T> {
 }
 
 // TODO: add another field to this. make sure size is 4*usize, align is usize
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
-pub(crate) struct VMFuncRef {
+pub struct VMFuncRef {
     // ABI: pointer
     /// Pointer to function
     pub native_call: NonNull<c_void>,
@@ -964,7 +1061,154 @@ pub(crate) struct VMFuncRef {
     pub vmctx: *mut VMContext,
     // ABI: u32
     /// type index for this function.
+    ///
+    /// use u32::MAX as invalid value
     pub type_index: u32,
+}
+
+impl VMFuncRef {
+    pub unsafe fn ty(&self) -> *const FuncType {
+        unsafe {
+            if InstanceInner::is_vmctx(self.vmctx.cast()) {
+                return InstanceInner::from_vmctx(self.vmctx, |inst| {
+                    &inst.module.metadata().func_types[self.type_index as usize] as *const FuncType
+                });
+            }
+            if VMArrayCallContext::is_vmctx(self.vmctx.cast()) {
+                let vm_array_call = self.vmctx.cast::<VMArrayCallContext>().as_ref().unwrap();
+                return InstanceInner::from_vmctx(vm_array_call.vmctx, |inst| {
+                    &inst.module.metadata().func_types[self.type_index as usize] as *const FuncType
+                });
+            }
+            unreachable!()
+        }
+    }
+
+    pub fn type_check(&self, index: u32) -> Result<()> {
+        if self.type_index != index {
+            Error::type_mismatch()
+        } else {
+            Ok(())
+        }
+    }
+
+    pub const fn null() -> Self {
+        VMFuncRef {
+            native_call: NonNull::dangling(),
+            vmctx: core::ptr::null_mut(),
+            type_index: u32::MAX,
+        }
+    }
+
+    pub unsafe fn call(&self, params: &[Val], results: &mut [Val]) -> Result<()> {
+        let ty = self.ty().as_ref().unwrap();
+        if params.len() != ty.params().len() || results.len() != ty.results().len() {
+            return Err(Box::new(Error::TypeMismatch));
+        }
+        for (val, t) in params.into_iter().zip(ty.params()) {
+            if val.ty() != *t {
+                return Err(Box::new(Error::TypeMismatch));
+            }
+        }
+        let len = params.len().max(results.len());
+        let mut buf = Vec::with_capacity(len);
+        for val in params {
+            buf.push(val.into_raw())
+        }
+        buf.resize_with(len, || ValRaw::i32(0));
+
+        if InstanceInner::is_vmctx(self.vmctx.cast()) {
+            let trampoline = InstanceInner::from_vmctx(self.vmctx, |inst| {
+                inst.module.metadata().trampoline.a2w[self.type_index as usize]
+            });
+            let trampoline: unsafe extern "C-unwind" fn(*const VMFuncRef, *mut ValRaw) =
+                core::mem::transmute(trampoline.unwrap());
+            let buf_ptr = buf.as_mut_ptr();
+            let vmctx = self.vmctx;
+            crate::catch_unwind(vmctx, || unsafe { trampoline(self, buf_ptr) })?;
+
+            for (i, ty) in ty.results().into_iter().enumerate() {
+                results[i] = buf[i].get_val(*ty);
+            }
+        } else if VMArrayCallContext::is_vmctx(self.vmctx.cast()) {
+            // TODO: array call
+            todo!()
+        } else {
+            unreachable!()
+        }
+        Ok(())
+    }
+}
+
+#[repr(C)]
+pub struct VMArrayCall {
+    func: Box<dyn Any + Send + Sync + 'static>,
+    padding: usize,
+    magic: usize,
+    ctx: VMArrayCallContext,
+}
+
+impl VMArrayCall {
+    pub fn new(func: Box<dyn Any + Send + Sync + 'static>, ctx: VMArrayCallContext) -> Self {
+        Self {
+            func: Box::new(func),
+            padding: 0,
+            magic: MAGIC_ARRAY_CALL,
+            ctx,
+        }
+    }
+}
+
+// keep align same as VMContext
+// keep layout same as VMFuncRef
+#[derive(Debug, Clone)]
+#[repr(C, align(16))]
+pub struct VMArrayCallContext {
+    // ABI: pointer
+    /// Pointer to runtime side trampoline
+    pub trampoline: NonNull<c_void>,
+    // ABI: pointer
+    /// Pointer to VMContext
+    pub vmctx: *mut VMContext,
+    // ABI: u32
+    /// type index for this function.
+    ///
+    /// use u32::MAX as invalid value
+    pub type_index: u32,
+}
+
+impl VMArrayCallContext {
+    pub unsafe fn is_vmctx(ctx: *mut ()) -> bool {
+        let ptr = ctx
+            .cast::<u8>()
+            .sub(core::mem::size_of::<usize>())
+            .cast::<usize>();
+        ptr.read() == MAGIC_ARRAY_CALL
+    }
+}
+
+#[test]
+fn test_ctx_offset_size_align() {
+    assert_eq!(size_of::<Module>(), size_of::<usize>());
+    assert_eq!(align_of::<Module>(), size_of::<usize>());
+    assert_eq!(
+        size_of::<Box<dyn Any + Send + Sync + RefUnwindSafe>>(),
+        2 * size_of::<usize>()
+    );
+    assert_eq!(
+        align_of::<Box<dyn Any + Send + Sync + RefUnwindSafe>>(),
+        size_of::<usize>()
+    );
+    assert_eq!(size_of::<SendSyncPtr<VMContext>>(), size_of::<usize>());
+    assert_eq!(align_of::<SendSyncPtr<VMContext>>(), size_of::<usize>());
+    assert_eq!(
+        offset_of!(InstanceInner, vmctx_self_reference) + size_of::<usize>(),
+        offset_of!(InstanceInner, vmctx)
+    );
+    assert_eq!(
+        offset_of!(VMArrayCall, magic) + size_of::<usize>(),
+        offset_of!(VMArrayCall, ctx)
+    );
 }
 
 #[derive(Debug)]
@@ -978,9 +1222,18 @@ pub struct VMTableInstance {
 }
 
 impl VMTableInstance {
-    pub fn new(engine: &Engine, ty: TableType, init: Val) -> Result<Self> {
-        todo!("fill init");
-        todo!()
+    pub fn new(engine: &Engine, ty: TableType, init: VMFuncRef) -> Result<Self> {
+        if ty.element_type != RefType::FUNCREF {
+            return Err(Box::new(Error::WIP {
+                proposal: "only funcref table is support",
+            }));
+        }
+        let raw = vec![init; ty.initial as usize];
+        Ok(VMTableInstance {
+            raw: VMRawTableInstance::FuncRefIndirect(VMIndirectTableInstance::from_vec(raw)),
+            initial: ty.initial,
+            maximum: ty.maximum,
+        })
     }
 
     pub fn ty(&self) -> TableType {
@@ -991,34 +1244,83 @@ impl VMTableInstance {
         }
     }
 
-    pub fn get(&self, index: u32) -> Option<Val> {
-        todo!()
+    pub fn type_check(&self, ty: &VMTable) -> Result<()> {
+        if matches!(self.raw, VMRawTableInstance::FuncRefIndirect(_)) != ty.indirect {
+            return Error::type_mismatch();
+        }
+        if self.initial < ty.initial {
+            return Error::type_mismatch();
+        }
+        if let Some(ty_max) = ty.maximum {
+            if let Some(self_max) = self.maximum {
+                if self_max > ty_max {
+                    return Error::type_mismatch();
+                }
+            } else {
+                return Error::type_mismatch();
+            }
+        }
+        Ok(())
     }
 
-    pub fn set(&mut self, index: u32, val: Val) -> Result<()> {
-        todo!()
+    pub fn get(&self, index: u32) -> Option<VMFuncRef> {
+        self.raw.get().get(index as usize).map(|v| *v)
+    }
+
+    pub fn set(&mut self, index: u32, val: VMFuncRef) -> Result<()> {
+        if let Some(item) = self.raw.get_mut().get_mut(index as usize) {
+            *item = val;
+            Ok(())
+        } else {
+            Err(Box::new(Error::TableOverflow))
+        }
     }
 
     pub fn size(&self) -> u32 {
-        todo!()
+        self.raw.len()
     }
 
-    pub fn grow(&mut self, delta: u32, init: Val) -> Result<u32> {
-        todo!()
+    pub fn grow(&mut self, delta: u32, init: VMFuncRef) -> Result<u32> {
+        if let Some(max) = self.maximum {
+            if self.size() as usize + delta as usize > max.get() as usize {
+                return Error::table_overflow();
+            }
+        }
+        match &mut self.raw {
+            VMRawTableInstance::FuncRefIndirect(ref mut i) => i.grow(delta, init),
+            _ => unreachable!(),
+        }
     }
 
-    pub fn copy(
-        dst: &mut Self,
-        dst_index: u32,
-        src: &Self,
-        src_index: u32,
-        len: u32,
-    ) -> Result<()> {
-        todo!()
+    pub fn copy(&mut self, dst_index: u32, src: &Self, src_index: u32, len: u32) -> Result<()> {
+        if self.raw.ptr() == src.raw.ptr() {
+            return Err(Box::new(Error::InvalidValue));
+        }
+        let dst = self.raw.get_mut();
+        let src = &src.raw.get();
+        if dst.len() < dst_index as usize + len as usize
+            || src.len() < src_index as usize + len as usize
+        {
+            return Error::table_overflow();
+        }
+        let dst = &mut dst[dst_index as usize..dst_index as usize + len as usize];
+        let src = &src[src_index as usize..src_index as usize + len as usize];
+        dst.copy_from_slice(src);
+        Ok(())
     }
 
-    pub fn fill(&mut self, dst: u32, val: Val, len: u32) -> Result<()> {
-        todo!()
+    pub fn fill(&mut self, dst: u32, val: VMFuncRef, len: u32) -> Result<()> {
+        let raw = self.raw.get_mut();
+        if raw.len() < dst as usize + len as usize {
+            return Error::table_overflow();
+        }
+        let dst = &mut raw[dst as usize..dst as usize + len as usize];
+        dst.fill(val);
+        Ok(())
+    }
+
+    pub unsafe fn drop_manually(&mut self) {
+        self.raw.drop_manually()
     }
 }
 
@@ -1035,37 +1337,104 @@ pub enum VMRawTableInstance {
 }
 
 impl VMRawTableInstance {
+    pub fn len(&self) -> u32 {
+        match self {
+            VMRawTableInstance::FuncRefDirect(d) => d.len,
+            VMRawTableInstance::FuncRefIndirect(i) => i.len(),
+        }
+    }
+
+    pub fn ptr(&self) -> *mut VMFuncRef {
+        match self {
+            VMRawTableInstance::FuncRefDirect(d) => d.ptr,
+            VMRawTableInstance::FuncRefIndirect(i) => i.ptr,
+        }
+    }
+
     pub fn get(&self) -> &[VMFuncRef] {
-        let (ptr, len) = match &self {
-            Self::FuncRefDirect(d) => (d.ptr, d.len),
-            Self::FuncRefIndirect(i) => (i.ptr, unsafe { i.len.read() }),
-        };
-        unsafe { core::slice::from_raw_parts(ptr, len as usize) }
+        unsafe { core::slice::from_raw_parts(self.ptr(), self.len() as usize) }
     }
 
     pub fn get_mut(&mut self) -> &mut [VMFuncRef] {
-        let (ptr, len) = match &self {
-            Self::FuncRefDirect(d) => (d.ptr, d.len),
-            Self::FuncRefIndirect(i) => (i.ptr, unsafe { i.len.read() }),
-        };
-        unsafe { core::slice::from_raw_parts_mut(ptr, len as usize) }
+        unsafe { core::slice::from_raw_parts_mut(self.ptr(), self.len() as usize) }
+    }
+
+    pub unsafe fn drop_manually(&mut self) {
+        match self {
+            Self::FuncRefIndirect(table) => table.drop_manually(),
+            Self::FuncRefDirect(_) => {}
+        }
     }
 }
 
 /// Table Instance for defined non growable table
 ///
 /// the lifetime is associated to instance's vmctx
-#[derive(Debug)]
-pub(crate) struct VMDirectTableInstance {
+#[derive(Debug, Clone)]
+pub struct VMDirectTableInstance {
     pub ptr: *mut VMFuncRef,
     pub len: u32,
 }
 
-#[derive(Debug)]
+// Ensure it's repr(C) and `len`` is first field, as it's read from AOT code
+#[repr(C)]
+#[derive(Debug, Clone)]
+pub struct VMIndirectTableVec {
+    pub len: u32,
+    pub cap: u32,
+}
+
+#[derive(Debug, Clone)]
 /// Table Instance for import or growable table
 ///
 /// the lifetime is associated to the Store it belong to.
-pub(crate) struct VMIndirectTableInstance {
+pub struct VMIndirectTableInstance {
     pub ptr: *mut VMFuncRef,
-    pub len: *mut u32,
+    pub len_cap: *mut VMIndirectTableVec,
+}
+
+impl VMIndirectTableInstance {
+    pub fn from_vec(table: Vec<VMFuncRef>) -> Self {
+        let (ptr, len, cap) = table.into_raw_parts();
+        let len_cap = Box::leak(Box::new(VMIndirectTableVec {
+            len: len.try_into().unwrap(),
+            cap: cap.try_into().unwrap(),
+        }));
+        VMIndirectTableInstance { ptr, len_cap }
+    }
+
+    pub fn grow(&mut self, delta: u32, init: VMFuncRef) -> Result<u32> {
+        unsafe {
+            let mut len_cap = Box::from_raw(self.len_cap);
+            let mut vec = Vec::from_raw_parts(self.ptr, len_cap.len as usize, len_cap.cap as usize);
+            let old_len = len_cap.len;
+            vec.extend(core::iter::repeat(init).take(delta as usize));
+            let (ptr, len, cap) = vec.into_raw_parts();
+            len_cap.len = len as u32;
+            len_cap.cap = cap as u32;
+            self.ptr = ptr;
+            self.len_cap = Box::leak(len_cap);
+            Ok(old_len)
+        }
+    }
+
+    #[inline(always)]
+    pub fn into_vec(self) -> Vec<VMFuncRef> {
+        unsafe {
+            let len_cap = Box::from_raw(self.len_cap);
+            Vec::from_raw_parts(self.ptr, len_cap.len as usize, len_cap.cap as usize)
+        }
+    }
+
+    pub fn len(&self) -> u32 {
+        unsafe { self.len_cap.read().len }
+    }
+
+    pub fn cap(&self) -> usize {
+        unsafe { self.len_cap.read().cap as usize }
+    }
+
+    pub unsafe fn drop_manually(&mut self) {
+        self.clone().into_vec();
+    }
 }

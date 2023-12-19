@@ -11,6 +11,8 @@ use crate::Result;
 mod memory;
 
 pub(crate) use memory::PAGE_SIZE;
+#[cfg(target_pointer_width = "64")]
+pub(crate) use memory::MAX_MEM;
 
 #[derive(Default, Debug)]
 pub struct Config {
@@ -37,7 +39,7 @@ struct EngineInner {
 
 impl Engine {
     pub fn new(config: Config) -> Result<Engine> {
-        // TODO: init signal handler
+        crate::unwind::init();
         let inner = Arc::new(EngineInner { config });
         Ok(Engine { inner })
     }

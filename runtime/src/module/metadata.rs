@@ -87,11 +87,12 @@ impl Metadata {
                                 index: self.offsets.import_funcs.len() as u32,
                                 ty: ExternalKind::Func,
                             });
-                            self.offsets.import_funcs.push(ImportFunc {
+                            let import_func = ImportFunc {
                                 type_index: idx,
                                 offset: 0,
-                                addr: None,
-                            });
+                                linkage: ImportFuncLinkage::from_module_name(import.module),
+                            };
+                            self.offsets.import_funcs.push(import_func);
                         }
                         wasmparser::TypeRef::Table(table) => {
                             self.imports.push(ImportItem {
@@ -123,7 +124,7 @@ impl Metadata {
                     let type_index = func.context(BinarySnafu)?;
                     self.funcs.push(InternalFunc {
                         type_index,
-                        addr: None,
+                        addr: NonNull::dangling(),
                     })
                 }
             }
@@ -231,14 +232,13 @@ impl Metadata {
                         }
                         _ => {}
                     }
-                    self.exports.insert(
-                        export.name,
-                        ExportItem {
-                            name: export.name,
-                            index: export.index,
-                            ty: export.kind,
-                        },
-                    );
+                    self.export2idx
+                        .insert(export.name, self.exports.len() as u32);
+                    self.exports.push(ExportItem {
+                        name: export.name,
+                        index: export.index,
+                        ty: export.kind,
+                    });
                 }
             }
             Payload::StartSection { func, .. } => {

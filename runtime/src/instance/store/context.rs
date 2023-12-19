@@ -212,7 +212,6 @@ impl<T: AsContextMut> AsContextMut for &'_ mut T {
     }
 }
 
-//
 impl<'a, T: AsContext> From<&'a T> for StoreContext<'a, T::Data> {
     fn from(t: &'a T) -> StoreContext<'a, T::Data> {
         t.as_context()
@@ -254,10 +253,6 @@ impl<'a, T> StoreContextMut<'a, T> {
         &mut self.0.data
     }
 
-    pub(crate) fn insert<I: StoredInArena>(&mut self, item: I) -> Stored<I> {
-        self.0.arena.insert(item)
-    }
-
     pub(crate) fn as_raw(self) -> SendSyncPtr<u8> {
         SendSyncPtr::new(NonNull::new(self.0 as *mut StoreInner<T> as *mut u8).unwrap())
     }
@@ -275,7 +270,8 @@ pub(crate) struct HostState {
 
 impl<T> Caller<'_, T> {
     pub(crate) unsafe fn with<R>(caller: *mut VMContext, f: impl FnOnce(Caller<'_, T>) -> R) -> R {
-        assert!(!caller.is_null());
+        debug_assert!(!caller.is_null());
+        debug_assert!(InstanceInner::is_vmctx(caller.cast()));
         InstanceInner::from_vmctx(caller, |instance| {
             let host_state = instance.host_state::<HostState>().unwrap();
             f(Caller {
@@ -285,7 +281,7 @@ impl<T> Caller<'_, T> {
         })
     }
 
-    fn sub_caller(&mut self) -> Caller<'_, T> {
+    pub fn sub_caller(&mut self) -> Caller<'_, T> {
         Caller {
             store: self.store.as_context_mut(),
             caller: self.caller,

@@ -5,7 +5,7 @@ use color_eyre::{eyre::bail, Result};
 use inkwell::context::Context as LLVMContext;
 use wasmparser::{Encoding, Parser, Payload, RecGroup, TableInit, TypeRef};
 
-use crate::ModuleContext;
+use crate::{module::Linkage, ModuleContext, VMContextMode};
 
 pub struct CoreWasmContext<'wasm> {
     llvm: ModuleContext<'wasm>,
@@ -250,6 +250,29 @@ impl<'wasm> CoreWasmContext<'wasm> {
             }
             Payload::CodeSectionStart { .. } => {
                 self.llvm.finish_vmctx_setup()?;
+                // currently array call trampline will be generated only if vmctx mode is first param
+                if self.llvm.vmctx.vmctx_mode == VMContextMode::FirstParam {
+                    let mut have_wtoa = vec![false; self.llvm.types.len()];
+                    for (i, fty) in self.llvm.types.iter().enumerate() {
+                        // wasm to array trampoline will be generated for all type
+                        // host can get export function and non export function from table
+                        self.llvm.create_array_to_wasm_trampoline(i, fty)?;
+                    }
+                    for impfunc in self.llvm.vmctx.import_funcs.iter() {
+                        if impfunc.linkage == Linkage::FuncRef {
+                            // wasm to array trampoline will be generated if a type is used in import function
+                            // host can set function value for func table, but array call don't work because
+                            // js api don't declare the wasm type for js function
+                            have_wtoa[impfunc.ty_index as usize] = true;
+                        }
+                    }
+                    for (idx, have) in have_wtoa.into_iter().enumerate() {
+                        if have {
+                            self.llvm
+                                .create_wasm_to_array_trampoline(idx, &self.llvm.types[idx])?;
+                        }
+                    }
+                }
                 log::debug!("CodeSection start parsed");
             }
             Payload::CodeSectionEntry(code) => {
@@ -331,7 +354,7 @@ fn map_ref_type(parser: wasmparser::RefType) -> wasm_encoder::RefType {
     wasm_encoder::RefType {
         nullable: parser.is_nullable(),
         heap_type: match parser.heap_type() {
-            wasmparser::HeapType::Indexed(i) => wasm_encoder::HeapType::Indexed(i),
+            wasmparser::HeapType::Indexed(i) => wasm_encoder::HeapType::Concrete(i),
             wasmparser::HeapType::Func => wasm_encoder::HeapType::Func,
             wasmparser::HeapType::Extern => wasm_encoder::HeapType::Extern,
             wasmparser::HeapType::Any => wasm_encoder::HeapType::Any,

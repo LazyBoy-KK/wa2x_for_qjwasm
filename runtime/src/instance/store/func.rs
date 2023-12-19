@@ -2,28 +2,81 @@
 // Copyright (C) 2018-2023 The Wasmtime Project Developers.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-use core::{ffi::c_void, marker::PhantomData};
+use core::{any::Any, ffi::c_void, marker::PhantomData, ptr::NonNull};
 
 use super::*;
-use crate::{AsContext, AsContextMut, FuncType, Result, Val, VMFuncRef};
+use crate::{
+    instance::inner::VMArrayCall, AsContext, AsContextMut, Error, FuncType, Result, VMFuncRef, Val,
+};
 
-pub(crate) struct StoreFunc {
-    ptr: *const VMFuncRef,
-    ty: &'static FuncType,
+pub enum StoredFuncRef {
+    HostArrayCall {
+        array_call: Box<dyn Any + Send + Sync + 'static>,
+        ty: FuncType,
+    },
+    HostNativeCall {
+        native_call: NonNull<c_void>,
+        ty: FuncType,
+    },
+    Wasm(VMFuncRef),
+}
+
+impl StoredFuncRef {
+    fn ty(&self) -> FuncType {
+        match self {
+            Self::HostArrayCall { array_call, ty } => ty.clone(),
+            Self::HostNativeCall { native_call, ty } => ty.clone(),
+            Self::Wasm(func) => unsafe { func.ty().read() },
+        }
+    }
+}
+
+impl VMFuncRef {
+    /// This is used in Table.{new, set, grow, fill}
+    /// Please note this function only accept function from wasm (StoredFuncRef::Wasm) (exported or from Table.get)
+    /// Host function must be imported into a instance, and can't set into a table value via this function
+    /// See: https://github.com/WebAssembly/design/issues/1408
+    pub(crate) fn from_func(store: &mut StoreArena, func: Func) -> Result<Self> {
+        let func = &store[func.0];
+        match func {
+            StoredFuncRef::Wasm(f) => Ok(f.clone()),
+            _ => Error::type_mismatch(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Func(Stored<StoreFunc>);
+pub struct Func(pub(crate) Stored<StoredFuncRef>);
 
 impl Func {
     pub fn new<T>(
-        store: impl AsContextMut<Data = T>,
+        mut store: impl AsContextMut<Data = T>,
         ty: FuncType,
-        func: impl Fn(&[Val], &mut [Val]) -> Result<()> + Send + Sync + 'static,
+        func: impl Fn(Caller<'_, T>, &[Val], &mut [Val]) -> Result<()> + Send + Sync + 'static,
     ) -> Self {
-        todo!()
+        let func = StoredFuncRef::HostArrayCall {
+            array_call: Box::new(func),
+            ty,
+        };
+        Self::from_raw(&mut store.as_context_mut().0.arena, func)
     }
 
+    #[deprecated]
+    pub fn from_native_call(
+        mut store: impl AsContextMut,
+        native_call: NonNull<c_void>,
+        ty: FuncType,
+    ) -> Func {
+        let func = StoredFuncRef::HostNativeCall { native_call, ty };
+        Self::from_raw(&mut store.as_context_mut().0.arena, func)
+    }
+
+    #[inline]
+    pub(crate) fn from_raw(store: &mut StoreArena, func: StoredFuncRef) -> Func {
+        Self(store.insert(func))
+    }
+
+    // TODO: typed func
     pub fn wrap<T, Params, Results>(
         store: impl AsContextMut<Data = T>,
         func: impl IntoFunc<T, Params, Results>,
@@ -32,18 +85,24 @@ impl Func {
     }
 
     pub fn ty(&self, store: impl AsContext) -> FuncType {
-        todo!()
+        let store = store.as_context();
+        store[self.0].ty()
     }
 
     pub fn call(
         &self,
-        store: impl AsContextMut,
+        mut store: impl AsContextMut,
         params: &[Val],
         results: &mut [Val],
     ) -> Result<()> {
-        todo!()
+        let store = store.as_context_mut();
+        match &store[self.0] {
+            StoredFuncRef::Wasm(f) => unsafe { f.call(params, results) },
+            _ => todo!(),
+        }
     }
 
+    // TODO: typed func
     pub fn typed<Params: WasmParams, Results: WasmResults>(
         &self,
         store: impl AsContext,

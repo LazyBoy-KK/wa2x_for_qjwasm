@@ -1,4 +1,5 @@
-// Copyright (C) 2023 韩朴宇.  All rights reserved.
+// Copyright (C) 2023 韩朴宇.
+// Copyright (C) 2023 胡昀霏.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #![allow(unused_variables)]
@@ -51,9 +52,13 @@ pub struct Builtin<'ctx> {
 pub enum TrapEnum {
     Unknown = 0,
     MemoryOutOfBounds = 1,
+    /// `call_indirect` instruction failed
     TableOutOfBounds = 2,
+    /// `call_indirect` instruction failed
     IndirectCallToNull = 3,
+    /// `call_indirect` instruction failed
     BadSignature = 4,
+    /// `unreachable` instruction
     UnreachableCodeReached = 5,
 }
 
@@ -65,15 +70,15 @@ pub enum VMContextMode {
     ThreadLocal,
     /// use gs/gp as ptr to vmctx struct
     GlobalPointer,
-    /// define as global, calc by linker
-    GlobalVariable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryMode {
     /// no-check
     Hardware,
+    /// check using conditional branch
     Branch,
+    /// check using SoftMMU
     SoftMMU,
 }
 
@@ -86,6 +91,10 @@ struct VMContext<'ctx> {
     tables: Vec<AOTTable>,
     ty: StructType<'ctx>,
     funcref: StructType<'ctx>,
+    /// * export: `unsafe extern "C-unwind" fn(*mut VMFuncRef, *mut ValRaw)`
+    /// * import: `unsafe extern "C-unwind" fn(*mut VMArrayCallContext, *mut ValRaw)`
+    array_call_trampoline_ty: FunctionType<'ctx>,
+    array_call_context: StructType<'ctx>,
     vmctx_mode: VMContextMode,
     memory_mode: MemoryMode,
     pointer_width: PointerWidth,
@@ -98,13 +107,21 @@ impl<'ctx> VMContext<'ctx> {
         memory_mode: MemoryMode,
         pointer_width: PointerWidth,
     ) -> Self {
+        let ptr_ty = ctx.i8_type().ptr_type(AddressSpace::default());
+        // TODO: set unwind flag?
+        // TODO: set align flag?
+        let array_call_trampoline_ty = ctx
+            .void_type()
+            .fn_type(&[ptr_ty.into(), ptr_ty.into()], false);
         VMContext {
             memory: None,
             globals: vec![],
-            tables: vec![],
             import_funcs: vec![],
+            tables: vec![],
             ty: ctx.opaque_struct_type("Store"),
-            funcref: ctx.opaque_struct_type("FuncRef"),
+            funcref: ctx.opaque_struct_type("VMFuncRef"),
+            array_call_trampoline_ty,
+            array_call_context: ctx.opaque_struct_type("VMArrayCallContext"),
             vmctx_mode,
             memory_mode,
             pointer_width,
@@ -197,20 +214,198 @@ impl<'ctx> ModuleContext<'ctx> {
         }
     }
 
-    fn need_indirect_call(module: &'ctx str) -> bool {
-        module != "wasi_snapshot_preview1"
+    fn import_function_linkage(&self, module: &'ctx str) -> Linkage {
+        let is_wasi = module == "wasi_snapshot_preview1";
+        if self.vmctx.vmctx_mode == VMContextMode::FirstParam {
+            if is_wasi {
+                Linkage::Address
+            } else {
+                Linkage::FuncRef
+            }
+        } else {
+            if is_wasi {
+                Linkage::GOT
+            } else {
+                Linkage::Address
+            }
+        }
+    }
+
+    /// Used when host call a wasm-call function using array-call.
+    /// This function create a trampoline called wa2xatow{index} for type {index} in this module.
+    /// the signature is unsafe extern "C-unwind" fn(*mut VMFuncRef, *mut ValRaw)
+    /// To call type {index} wasm call function using array call, pass vmfuncref to first param,
+    /// and values to second param
+    /// set native_call field of VMFuncRef to function you want to call
+    /// set type field of VMFuncRef to index
+    /// set vmctx field of VMFuncRef to the vmctx of instance
+    fn create_array_to_wasm_trampoline(&self, index: usize, ty: &FuncType) -> Result<()> {
+        assert_eq!(self.vmctx.vmctx_mode, VMContextMode::FirstParam);
+
+        let func = self.module.add_function(
+            &format!("wa2xatow{}", index),
+            self.vmctx.array_call_trampoline_ty,
+            Some(inkwell::module::Linkage::External),
+        );
+        utils::set_dso_local(func, true);
+
+        let block = self.ctx.append_basic_block(func, "entry");
+        self.builder.position_at_end(block);
+
+        let vm_func_ref = func.get_nth_param(0).unwrap().into_pointer_value();
+        let value_array = func.get_nth_param(1).unwrap().into_pointer_value();
+
+        let vmctx_ptr = self.builder.build_struct_gep(
+            self.vmctx.funcref,
+            vm_func_ref,
+            VMFUNCREF_VMCTX,
+            &format!("vmctx.ptr"),
+        )?;
+        let vmctx = self
+            .builder
+            .build_load(self.ptr_ty(), vmctx_ptr, "vmctx")?
+            .into_pointer_value();
+
+        let func_ptr = self.builder.build_struct_gep(
+            self.vmctx.funcref,
+            vm_func_ref,
+            VMFUNCREF_NATIVE_CALL,
+            "native_call.ptr",
+        )?;
+        let native_call = self
+            .builder
+            .build_load(self.ptr_ty(), func_ptr, "native_call")?
+            .into_pointer_value();
+
+        let mut args = Vec::with_capacity(ty.params().len() + 1);
+        args.push(vmctx.into());
+        let func_ty = self.map_func_ty_to_llvm(ty);
+        for (i, param_ty) in func_ty.get_param_types().into_iter().skip(1).enumerate() {
+            let value_ptr = unsafe {
+                self.builder.build_gep(
+                    self.ctx.i64_type(),
+                    value_array,
+                    &[self.ctx.i32_type().const_int(i as u64, false)],
+                    &format!("param{}.ptr", i),
+                )?
+            };
+            let value = self
+                .builder
+                .build_load(param_ty, value_ptr, &format!("param{}", i))?;
+            args.push(value.into());
+        }
+
+        let call =
+            self.builder
+                .build_indirect_call(func_ty, native_call, &args, "trampoline_call")?;
+        if !ty.results().is_empty() {
+            let val = call.try_as_basic_value().expect_left("non void func");
+            // TODO: multi-value
+            self.builder.build_store(value_array, val)?;
+        }
+        self.builder.build_return(None)?;
+        Ok(())
+    }
+
+    /// Used when wasm call a host defined array-call function using wasm-call
+    /// This function create a trampoline called wa2xwtoa{index} for type {index} in this module.
+    /// the signature is same as wasm call of type {index}.
+    /// To use this trampoline, the import function must have a funcref linkage,
+    /// set native_call field of VMFuncRef to this trampoline,
+    /// set type field of VMFuncRef to index,
+    /// and set vmctx field of VMFuncRef to pointer of VMArrayCallContext.
+    /// set trampoline field of VMArrayCallContext to a runtime side trampoline with a signature of
+    /// `unsafe extern "C-unwind" fn(*mut VMArrayCallContext, *mut ValRaw)`
+    /// set array_call field of VMArrayCallContext to a runtime side function/closure you want to import
+    /// set vmctx field of VMArrayCallContext to vmctx of this instance
+    /// set type field of VMArrayCallContext to index
+    fn create_wasm_to_array_trampoline(&self, index: usize, ty: &FuncType) -> Result<()> {
+        assert_eq!(self.vmctx.vmctx_mode, VMContextMode::FirstParam);
+
+        if ty.params().len() > 16 {
+            todo!("TODO: length of params > 16");
+        }
+
+        let func_ty = self.map_func_ty_to_llvm(ty);
+        let func = self.module.add_function(
+            &format!("wa2xwtoa{}", index),
+            func_ty,
+            Some(inkwell::module::Linkage::External),
+        );
+        utils::set_dso_local(func, true);
+
+        let block = self.ctx.append_basic_block(func, "entry");
+        self.builder.position_at_end(block);
+
+        let vmctx = func.get_nth_param(0).unwrap().into_pointer_value();
+
+        let array_size = ty.params().len().max(ty.results().len());
+        let value_array = self.builder.build_array_alloca(
+            self.ctx.i64_type(),
+            self.ctx.i32_type().const_int(array_size as u64, false),
+            "params_array",
+        )?;
+
+        for (i, param) in func.get_params().into_iter().skip(1).enumerate() {
+            let value_ptr = unsafe {
+                self.builder.build_gep(
+                    self.ctx.i64_type(),
+                    value_array,
+                    &[self.ctx.i32_type().const_int(i as u64, false)],
+                    &format!("param{}.ptr", i),
+                )?
+            };
+            self.builder.build_store(value_ptr, param)?;
+        }
+
+        let runtime_trampoline_ptr = self.builder.build_struct_gep(
+            self.vmctx.array_call_context,
+            vmctx,
+            VMARRAY_CALL_CONTEXT_TRAMPOLINE,
+            "runtime_trampoline.ptr",
+        )?;
+        let runtime_trampoline = self
+            .builder
+            .build_load(self.ptr_ty(), runtime_trampoline_ptr, "runtime_trampoline")?
+            .into_pointer_value();
+
+        let args = [vmctx.into(), value_array.into()];
+        let call = self.builder.build_indirect_call(
+            self.vmctx.array_call_trampoline_ty,
+            runtime_trampoline,
+            &args,
+            "trampoline_call",
+        )?;
+
+        if !ty.results().is_empty() {
+            let val = self.builder.build_load(
+                func_ty.get_return_type().unwrap(),
+                value_array,
+                "result",
+            )?;
+            self.builder.build_return(Some(&val))?;
+        } else {
+            self.builder.build_return(None)?;
+        }
+        Ok(())
     }
 
     fn create_import_function(
         &mut self,
-        ty: usize,
+        ty_index: usize,
         module: &'ctx str,
         name: &'ctx str,
     ) -> Result<()> {
-        let ty = self.types[ty].clone();
+        let ty = self.types[ty_index].clone();
         let llvm_ty = self.map_func_ty_to_llvm(&ty);
-        let indirect = Self::need_indirect_call(module);
-        let ptr = if indirect {
+        let linkage = self.import_function_linkage(module);
+        let ptr = if linkage == Linkage::GOT {
+            self.module.add_function(
+                &format!("{}.{}", module, name),
+                llvm_ty,
+                Some(inkwell::module::Linkage::External),
+            )
+        } else {
             // function body is created in finish_vmctx_setup
             let ptr = self.module.add_function(
                 &format!("{}.{}", module, name),
@@ -219,18 +414,13 @@ impl<'ctx> ModuleContext<'ctx> {
             );
             utils::set_dso_local(ptr, true);
             ptr
-        } else {
-            self.module.add_function(
-                &format!("{}.{}", module, name),
-                llvm_ty,
-                Some(inkwell::module::Linkage::External),
-            )
         };
         self.vmctx.import_funcs.push(ImportFunc {
             ty,
-            indirect,
+            linkage,
             index: 0,
             ptr,
+            ty_index: ty_index as u32,
         });
         Ok(())
     }
@@ -348,7 +538,7 @@ impl<'ctx> ModuleContext<'ctx> {
         let index = export.index as usize;
         match export.kind {
             ExternalKind::Func => {
-                // FIXME: check this!
+                // FIXME: this is possible
                 ensure!(
                     index >= self.vmctx.import_funcs.len(),
                     "Can't export import function"
@@ -410,6 +600,11 @@ impl<'ctx> ModuleContext<'ctx> {
         self.vmctx
             .funcref
             .set_body(&[ptr_ty.into(), ptr_ty.into(), i32_ty.into()], false);
+        // keep sync with VMArrayCallContext
+        self.vmctx.array_call_context.set_body(
+            &[ptr_ty.into(), ptr_ty.into(), i32_ty.into()],
+            false,
+        );
 
         let mut builder = StructTypeBuilder { types: vec![] };
         if let Some(mem) = &mut self.vmctx.memory {
@@ -443,8 +638,10 @@ impl<'ctx> ModuleContext<'ctx> {
         }
         self.vmctx.globals = globals;
         for impfunc in &mut self.vmctx.import_funcs {
-            if impfunc.indirect {
-                impfunc.index = builder.add(self.vmctx.funcref.into());
+            match impfunc.linkage {
+                Linkage::GOT => {}
+                Linkage::Address => impfunc.index = builder.add(ptr_ty.into()),
+                Linkage::FuncRef => impfunc.index = builder.add(self.vmctx.funcref.into()),
             }
         }
         for table in &mut self.vmctx.tables {
@@ -464,37 +661,158 @@ impl<'ctx> ModuleContext<'ctx> {
         let types = builder.types;
         self.vmctx.ty.set_body(&types, false);
         for (idx, impfunc) in self.vmctx.import_funcs.iter().enumerate() {
-            if impfunc.indirect {
-                let basic_block = self.ctx.append_basic_block(impfunc.ptr, "entry");
-                self.builder.position_at_end(basic_block);
-                let ptr =
-                    self.build_get_vmctx(impfunc.index, &format!("import_func{}_addr", idx))?;
-                let func_ptr = self
-                    .builder
-                    .build_load(self.ptr_ty(), ptr, &format!("import_func{}", idx))?
-                    .into_pointer_value();
-                let ty = &impfunc.ty;
-                let args: Vec<_> = impfunc
-                    .ptr
-                    .get_params()
-                    .into_iter()
-                    .map(|b| b.into())
-                    .collect();
-                let val =
-                    self.builder
-                        .build_indirect_call(impfunc.ptr.get_type(), ptr, &args, "call")?;
-                if !ty.results().is_empty() {
-                    let val = val.try_as_basic_value().expect_left("non void func");
-                    self.builder.build_return(Some(&val))?;
-                } else {
-                    self.builder.build_return(None)?;
-                }
+            match impfunc.linkage {
+                Linkage::GOT => {}
+                Linkage::Address => self.create_import_func_plt(impfunc, idx)?,
+                Linkage::FuncRef => self.create_import_funcref_plt(impfunc, idx)?,
             }
         }
         Ok(())
     }
 
-    fn get_vmctx_ptr(&self) -> Result<PointerValue<'ctx>> {
+    fn create_import_func_plt(&self, impfunc: &ImportFunc<'ctx>, idx: usize) -> Result<()> {
+        let basic_block = self.ctx.append_basic_block(impfunc.ptr, "entry");
+        self.builder.position_at_end(basic_block);
+
+        let current_vmctx = match self.vmctx.vmctx_mode {
+            VMContextMode::FirstParam => impfunc
+                .ptr
+                .get_first_param()
+                .context("first param")?
+                .into_pointer_value(),
+            VMContextMode::GlobalPointer => {
+                todo!("get gp")
+            }
+            VMContextMode::ThreadLocal => {
+                todo!("get tp")
+            }
+        };
+
+        let address_ptr = self.build_get_vmctx(
+            current_vmctx,
+            impfunc.index,
+            &format!("import_func{}_address.ptr", idx),
+        )?;
+        let address = self
+            .builder
+            .build_load(
+                self.ptr_ty(),
+                address_ptr,
+                &format!("import_func{}_address", idx),
+            )?
+            .into_pointer_value();
+        let ty = &impfunc.ty;
+        let args: Vec<_> = impfunc
+            .ptr
+            .get_params()
+            .into_iter()
+            .map(|b| b.into())
+            .collect();
+
+        let val =
+            self.builder
+                .build_indirect_call(impfunc.ptr.get_type(), address, &args, "call")?;
+
+        if !ty.results().is_empty() {
+            let val = val.try_as_basic_value().expect_left("non void func");
+            self.builder.build_return(Some(&val))?;
+        } else {
+            self.builder.build_return(None)?;
+        }
+        Ok(())
+    }
+
+    fn create_import_funcref_plt(&self, impfunc: &ImportFunc<'ctx>, idx: usize) -> Result<()> {
+        let basic_block = self.ctx.append_basic_block(impfunc.ptr, "entry");
+        self.builder.position_at_end(basic_block);
+
+        let current_vmctx = match self.vmctx.vmctx_mode {
+            VMContextMode::FirstParam => impfunc
+                .ptr
+                .get_first_param()
+                .context("first param")?
+                .into_pointer_value(),
+            VMContextMode::GlobalPointer => {
+                todo!("get gp")
+            }
+            VMContextMode::ThreadLocal => {
+                todo!("get tp")
+            }
+        };
+        let vm_func_ref = self.build_get_vmctx(
+            current_vmctx,
+            impfunc.index,
+            &format!("import_func{}_vm_func_ref.ptr", idx),
+        )?;
+        let vmctx_ptr = self.builder.build_struct_gep(
+            self.vmctx.funcref,
+            vm_func_ref,
+            VMFUNCREF_VMCTX,
+            &format!("import_func{}_vmctx.ptr", idx),
+        )?;
+        let vmctx = self
+            .builder
+            .build_load(
+                self.ptr_ty(),
+                vmctx_ptr,
+                &format!("import_func{}_vmctx", idx),
+            )?
+            .into_pointer_value();
+
+        let func_ptr = self.builder.build_struct_gep(
+            self.vmctx.funcref,
+            vm_func_ref,
+            VMFUNCREF_NATIVE_CALL,
+            &format!("import_func{}_native_call.ptr", idx),
+        )?;
+        let native_call = self
+            .builder
+            .build_load(
+                self.ptr_ty(),
+                func_ptr,
+                &format!("import_func{}_native_call", idx),
+            )?
+            .into_pointer_value();
+
+        let ty = &impfunc.ty;
+        let mut args: Vec<_> = impfunc
+            .ptr
+            .get_params()
+            .into_iter()
+            .map(|b| b.into())
+            .collect();
+
+        match self.vmctx.vmctx_mode {
+            VMContextMode::FirstParam => args[0] = vmctx.into(),
+            VMContextMode::GlobalPointer => {
+                todo!("switch gp")
+            }
+            VMContextMode::ThreadLocal => {
+                todo!("switch tp")
+            }
+        }
+        let val =
+            self.builder
+                .build_indirect_call(impfunc.ptr.get_type(), native_call, &args, "call")?;
+        match self.vmctx.vmctx_mode {
+            VMContextMode::FirstParam => {}
+            VMContextMode::GlobalPointer => {
+                todo!("switch back gp")
+            }
+            VMContextMode::ThreadLocal => {
+                todo!("switch back tp")
+            }
+        }
+        if !ty.results().is_empty() {
+            let val = val.try_as_basic_value().expect_left("non void func");
+            self.builder.build_return(Some(&val))?;
+        } else {
+            self.builder.build_return(None)?;
+        }
+        Ok(())
+    }
+
+    fn get_current_vmctx_ptr(&self) -> Result<PointerValue<'ctx>> {
         match self.vmctx.vmctx_mode {
             VMContextMode::FirstParam => Ok(self
                 .current()
@@ -502,16 +820,25 @@ impl<'ctx> ModuleContext<'ctx> {
                 .get_first_param()
                 .context("first param")?
                 .into_pointer_value()),
-            _ => todo!(),
+            _ => todo!("vmctx mode"),
         }
     }
 
-    fn build_get_vmctx(&self, index: u32, name: &str) -> Result<PointerValue<'ctx>> {
-        let vmctx_ptr = self.get_vmctx_ptr()?;
+    fn build_get_vmctx(
+        &self,
+        ptr: PointerValue<'ctx>,
+        index: u32,
+        name: &str,
+    ) -> Result<PointerValue<'ctx>> {
         let vmctx_type = self.vmctx.ty;
         self.builder
-            .build_struct_gep(vmctx_type, vmctx_ptr, index, name)
+            .build_struct_gep(vmctx_type, ptr, index, name)
             .map_err(|_| anyhow!("get_vmctx index out of bound"))
+    }
+
+    fn build_get_current_vmctx(&self, index: u32, name: &str) -> Result<PointerValue<'ctx>> {
+        let vmctx_ptr = self.get_current_vmctx_ptr()?;
+        self.build_get_vmctx(vmctx_ptr, index, name)
     }
 
     fn get_memory_base(&mut self) -> Result<PointerValue<'ctx>> {
@@ -614,14 +941,16 @@ impl<'ctx> ModuleContext<'ctx> {
         }
         if let Some(mem) = &self.vmctx.memory {
             if self.vmctx.memory_mode != MemoryMode::SoftMMU {
-                let mem_base_ptr = self.build_get_vmctx(mem.memory_base, "memory_base_ptr")?;
+                let mem_base_ptr =
+                    self.build_get_current_vmctx(mem.memory_base, "memory_base_ptr")?;
                 let val = self
                     .builder
                     .build_load(self.ptr_ty(), mem_base_ptr, "memory_base")?
                     .into_pointer_value();
                 self.current_mut().memory_base.set(val).unwrap();
             } else {
-                let mem_base_ptr = self.build_get_vmctx(mem.memory_base, "memory_base_ptr")?;
+                let mem_base_ptr =
+                    self.build_get_current_vmctx(mem.memory_base, "memory_base_ptr")?;
                 self.current_mut().memory_base.set(mem_base_ptr).unwrap();
             }
         }
@@ -649,7 +978,7 @@ impl<'ctx> ModuleContext<'ctx> {
         self.builder.build_call(
             trap,
             &[
-                self.get_vmctx_ptr()?.into(),
+                self.get_current_vmctx_ptr()?.into(),
                 self.ctx.i32_type().const_int(val as u64, false).into(),
             ],
             "",
@@ -1735,7 +2064,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             args.push(val)
         }
         if self.vmctx.vmctx_mode == VMContextMode::FirstParam {
-            let vmctx = self.get_vmctx_ptr()?.into();
+            let vmctx = self.get_current_vmctx_ptr()?.into();
             args.push(vmctx)
         }
         args.reverse();
@@ -1755,7 +2084,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     ) -> Self::Output {
         let val = self.frame_pop().context("call_indirect")?.get_i32()?;
         // FIXME: what's table_byte
-        let vmctx = self.get_vmctx_ptr()?;
+        let vmctx = self.get_current_vmctx_ptr()?;
         let table_index = table_index as usize;
         ensure!(
             table_index < self.vmctx.tables.len(),
@@ -1763,8 +2092,10 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         );
         let table = self.vmctx.tables[table_index].clone();
         let len = if table.indirect {
-            let ptr =
-                self.build_get_vmctx(table.len_ptr, &format!("table{}_len_ptr_ptr", table_index))?;
+            let ptr = self.build_get_current_vmctx(
+                table.len_ptr,
+                &format!("table{}_len_ptr_ptr", table_index),
+            )?;
             let ptr = self
                 .builder
                 .build_load(self.ptr_ty(), ptr, &format!("table{}_len_ptr", table_index))?
@@ -1970,7 +2301,8 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                 self.frame_push(val);
             }
             AOTGlobal::Mut(g) | AOTGlobal::ConstImport(g) => {
-                let mut ptr = self.build_get_vmctx(g.index, &format!("global{}_ptr", index))?;
+                let mut ptr =
+                    self.build_get_current_vmctx(g.index, &format!("global{}_ptr", index))?;
                 let ty = g.ty;
                 if g.indirect {
                     ptr = self
@@ -1999,7 +2331,8 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                 bail!("Can't set const global")
             }
             AOTGlobal::Mut(g) => {
-                let mut ptr = self.build_get_vmctx(g.index, &format!("global{}_ptr", index))?;
+                let mut ptr =
+                    self.build_get_current_vmctx(g.index, &format!("global{}_ptr", index))?;
                 let ty = g.ty;
                 if g.indirect {
                     ptr = self
@@ -2361,7 +2694,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_memory_size(&mut self, mem: u32, mem_byte: u8) -> Self::Output {
         if let Some(mem) = &self.vmctx.memory {
-            let mut ptr = self.build_get_vmctx(mem.page_num, "page_num_ptr")?;
+            let mut ptr = self.build_get_current_vmctx(mem.page_num, "page_num_ptr")?;
             if mem.vis != MemoryVisibility::Private {
                 ptr = self
                     .builder
@@ -2396,7 +2729,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let get_func = self.get_wasm_memory_grow();
         let func = self.builder.build_call(
             get_func,
-            &[self.get_vmctx_ptr()?.into(), size.into()],
+            &[self.get_current_vmctx_ptr()?.into(), size.into()],
             "memory.grow.old",
         )?;
         let val = func.try_as_basic_value().expect_left("non void func");
@@ -3125,11 +3458,11 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_f32_min(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("f32.min.rhs")?.get_f32()?;
         let val1 = self.frame_pop().context("f32.min.lhs")?.get_f32()?;
-        let min = Intrinsic::find("llvm.minnum.f32").context("llvm.minnum.f32")?;
+        let min = Intrinsic::find("llvm.minnum").context("llvm.minnum")?;
         let min = min
             .get_declaration(
                 &self.module,
-                &[BasicTypeEnum::FloatType(self.ctx.f32_type()); 2],
+                &[BasicTypeEnum::FloatType(self.ctx.f32_type())],
             )
             .context("llvm.minnum.f32")?;
         let val = self
@@ -3143,11 +3476,11 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_f32_max(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("f32.max.rhs")?.get_f32()?;
         let val1 = self.frame_pop().context("f32.max.lhs")?.get_f32()?;
-        let max = Intrinsic::find("llvm.maxnum.f32").context("llvm.maxnum.f32")?;
+        let max = Intrinsic::find("llvm.maxnum").context("llvm.maxnum")?;
         let max = max
             .get_declaration(
                 &self.module,
-                &[BasicTypeEnum::FloatType(self.ctx.f32_type()); 2],
+                &[BasicTypeEnum::FloatType(self.ctx.f32_type())],
             )
             .context("llvm.maxnum.f32")?;
         let val = self
@@ -3161,11 +3494,11 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_f32_copysign(&mut self) -> Self::Output {
         let sign = self.frame_pop().context("f32.copysign.sign")?.get_f32()?;
         let val = self.frame_pop().context("f32.copysign.val")?.get_f32()?;
-        let copysign = Intrinsic::find("llvm.copysign.f32").context("llvm.copysign.f32")?;
+        let copysign = Intrinsic::find("llvm.copysign").context("llvm.copysign")?;
         let copysign = copysign
             .get_declaration(
                 &self.module,
-                &[BasicTypeEnum::FloatType(self.ctx.f32_type()); 2],
+                &[BasicTypeEnum::FloatType(self.ctx.f32_type())],
             )
             .context("llvm.copysign.f32")?;
         let val = self
@@ -3244,7 +3577,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_nearest(&mut self) -> Self::Output {
-        let val = self.frame_pop().context("f64.nearest")?.get_f32()?;
+        let val = self.frame_pop().context("f64.nearest")?.get_f64()?;
         let rint = Intrinsic::find("llvm.rint.f64").context("llvm.rint.f64")?;
         let rint = rint
             .get_declaration(
@@ -3310,11 +3643,11 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_f64_min(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("f64.min.rhs")?.get_f64()?;
         let val1 = self.frame_pop().context("f64.min.lhs")?.get_f64()?;
-        let min = Intrinsic::find("llvm.minnum.f64").context("llvm.minnum.f64")?;
+        let min = Intrinsic::find("llvm.minnum").context("llvm.minnum")?;
         let min = min
             .get_declaration(
                 &self.module,
-                &[BasicTypeEnum::FloatType(self.ctx.f64_type()); 2],
+                &[BasicTypeEnum::FloatType(self.ctx.f64_type())],
             )
             .context("llvm.minnum.f64")?;
         let val = self
@@ -3328,11 +3661,11 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_f64_max(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("f64.max.rhs")?.get_f64()?;
         let val1 = self.frame_pop().context("f64.max.lhs")?.get_f64()?;
-        let max = Intrinsic::find("llvm.maxnum.f64").context("llvm.maxnum.f64")?;
+        let max = Intrinsic::find("llvm.maxnum").context("llvm.maxnum")?;
         let max = max
             .get_declaration(
                 &self.module,
-                &[BasicTypeEnum::FloatType(self.ctx.f64_type()); 2],
+                &[BasicTypeEnum::FloatType(self.ctx.f64_type())],
             )
             .context("llvm.maxnum.f64")?;
         let val = self
@@ -3346,11 +3679,11 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_f64_copysign(&mut self) -> Self::Output {
         let sign = self.frame_pop().context("f64.copysign.sign")?.get_f64()?;
         let val = self.frame_pop().context("f64.copysign.val")?.get_f64()?;
-        let copysign = Intrinsic::find("llvm.copysign.f64").context("llvm.copysign.f64")?;
+        let copysign = Intrinsic::find("llvm.copysign").context("llvm.copysign")?;
         let copysign = copysign
             .get_declaration(
                 &self.module,
-                &[BasicTypeEnum::FloatType(self.ctx.f64_type()); 2],
+                &[BasicTypeEnum::FloatType(self.ctx.f64_type())],
             )
             .context("llvm.copysign.f64")?;
         let val = self

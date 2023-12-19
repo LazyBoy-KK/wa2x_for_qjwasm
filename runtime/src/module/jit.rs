@@ -8,7 +8,7 @@ use std::{ffi::c_void, mem::ManuallyDrop, path::Path, ptr::NonNull, sync::Arc};
 use wasm_llvm::inkwell;
 
 use super::{Library, ModuleInner};
-use crate::{module::Module, Engine, ExternalKind};
+use crate::{module::Module, Engine, Error, ExternalKind, Result};
 
 pub(crate) struct JITLibrary {
     _llvm_ctx: wasm_llvm::inkwell::context::Context,
@@ -34,33 +34,13 @@ impl Module {
             unsafe { std::mem::transmute(&llvm_ctx) },
             "jit_module".to_string(),
             binary.as_ref(),
-        )?;
+        )
+        .map_err(|e| Box::new(Error::JITError { msg: e.to_string() }))?;
         let metadata_slice = unsafe { std::mem::transmute(metadata_buf.as_slice()) };
         let mut metadata = Module::from_wasm_metadata_bytes(engine, metadata_slice)?;
         let execution_engine = module
             .create_jit_execution_engine(inkwell::OptimizationLevel::Default)
-            .map_err(|e| anyhow!("{}", e.to_string()))?;
-
-        for import in &mut metadata.imports {
-            if import.ty == ExternalKind::Func && !Module::need_indirect_call(import.module) {
-                if let Some(addr) = crate::wasi::WASI_SYMBOL_MAP.get(import.name) {
-                    log::trace!(
-                        "Direct import function {}.{} resolve to {:0x?}",
-                        import.module,
-                        import.name,
-                        *addr
-                    );
-                    metadata.offsets.import_funcs[import.index as usize].addr =
-                        Some(NonNull::new(*addr as *mut c_void).unwrap())
-                } else {
-                    bail!(
-                        "Unknown direct import function: {}.{}",
-                        import.module,
-                        import.name
-                    )
-                }
-            }
-        }
+            .map_err(|e| Box::new(Error::JITError { msg: e.to_string() }))?;
 
         let base = metadata.offsets.import_funcs.len();
         for (i, funcs) in metadata.funcs.iter_mut().enumerate() {
@@ -68,10 +48,12 @@ impl Module {
             let name = format!("func{}\0", func_index);
             if let Ok(func_addr) = execution_engine.get_function_address(&name) {
                 let func_addr = func_addr as *mut c_void;
-                log::trace!("Internal func{} resolve to {:0x?}", func_index, func_addr);
-                funcs.addr = Some(NonNull::new(func_addr).unwrap());
+                funcs.addr = NonNull::new(func_addr).unwrap();
             } else {
-                bail!("Internal func{} can't resolve", func_index);
+                return Err(Box::new(Error::SymbolMissing {
+                    symbol: name,
+                    msg: "can't resolve internal func",
+                }));
             }
         }
         metadata.offsets.fill_offset();
@@ -94,18 +76,23 @@ impl Module {
     // available with jit
     pub fn serialize(&self, path: impl AsRef<Path>) -> Result<()> {
         match &self.inner.library {
-            Library::AOTLibrary(_) => {
-                bail!("Module created from aot file can't be seralized again")
-            }
+            Library::AOTLibrary(_) => Err(Box::new(Error::JITError {
+                msg: "Module created from aot file can't be seralized again".to_owned(),
+            })),
             Library::JITLibrary(lib) => {
                 let module = inkwell::module::Module::try_from(lib.module)
-                    .map_err(|e| anyhow!("{}", e.to_string()))?;
+                    .map_err(|e| Box::new(Error::JITError { msg: e.to_string() }))?;
                 let opt = wasm_llvm::CompileOptions::default();
-                let code_gen_ctx = wasm_llvm::CodeGenContext::new(opt)?;
-                code_gen_ctx.run_on(&module)?;
+                let code_gen_ctx = wasm_llvm::CodeGenContext::new(opt)
+                    .map_err(|e| Box::new(Error::JITError { msg: e.to_string() }))?;
+                code_gen_ctx
+                    .run_on(&module)
+                    .map_err(|e| Box::new(Error::JITError { msg: e.to_string() }))?;
                 let mut output = path.as_ref().to_path_buf();
                 output.set_extension(std::env::consts::DLL_EXTENSION);
-                code_gen_ctx.output_module(&module, &lib.metadata, &output)?;
+                code_gen_ctx
+                    .output_module(&module, &lib.metadata, &output)
+                    .map_err(|e| Box::new(Error::JITError { msg: e.to_string() }))?;
                 Ok(())
             }
         }

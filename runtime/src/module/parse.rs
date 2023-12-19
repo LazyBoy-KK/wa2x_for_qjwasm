@@ -13,9 +13,9 @@ use libloading::os::windows::Library;
 use wasmparser::Parser;
 
 use crate::{engine::Engine, module::*};
-const METADATA_SYMBOL_NAME: &[u8] = b"__wasm";
-const WASM_MAGIC: u32 = u32::from_le_bytes([b'\0', b'a', b's', b'm']);
-const ELF_MAGIC: u32 = u32::from_le_bytes([0x7fu8, b'E', b'L', b'F']);
+pub(crate) const METADATA_SYMBOL_NAME: &[u8] = b"__wasm";
+pub(crate) const WASM_MAGIC: u32 = u32::from_le_bytes([b'\0', b'a', b's', b'm']);
+pub(crate) const ELF_MAGIC: u32 = u32::from_le_bytes([0x7fu8, b'E', b'L', b'F']);
 const MACHO_MAGIC: u32 = 0xfeedfacf;
 const PE_MAGIC: u16 = u16::from_le_bytes([b'M', b'Z']);
 
@@ -38,19 +38,19 @@ impl Module {
                 return Self::from_wat(engine, wat);
             }
         }
-        bail!("Invalid input")
+        Error::unknown_format()
     }
 
     // accept wasm and wat file(optional)
     #[cfg(all(feature = "jit", feature = "std"))]
     pub fn from_file(engine: &Engine, file: impl AsRef<Path>) -> Result<Module> {
-        Self::new(engine, std::fs::read(file)?)
+        Self::new(engine, std::fs::read(file).context(IOSnafu)?)
     }
 
     // accept wasm file
     #[cfg(all(feature = "jit", feature = "std"))]
     pub fn from_binary_file(engine: &Engine, path: impl AsRef<Path>) -> Result<Module> {
-        Self::from_binary(engine, std::fs::read(path)?)
+        Self::from_binary(engine, std::fs::read(path).context(IOSnafu)?)
     }
 
     // accept wat
@@ -62,7 +62,7 @@ impl Module {
     // accept wat file
     #[cfg(all(feature = "wat", feature = "jit", feature = "std"))]
     pub fn from_wat_file(engine: &Engine, path: impl AsRef<Path>) -> Result<Module> {
-        Self::from_binary(engine, wat::parse_file(path)?)
+        Self::from_binary(engine, wat::parse_file(path).context(WatSnafu)?)
     }
 
     // accept wasm and wat(optional), depend on aot compiler
@@ -144,17 +144,18 @@ impl Module {
             #[cfg(feature = "jit")]
             {
                 use std::io::{Seek, SeekFrom};
-                file.seek(SeekFrom::Start(0))?;
+                file.seek(SeekFrom::Start(0)).context(IOSnafu)?;
                 let mut buf = vec![];
-                file.read_to_end(&mut buf)?;
+                file.read_to_end(&mut buf).context(IOSnafu)?;
                 if is_wasm {
                     return Self::from_binary(engine, &buf);
                 }
                 #[cfg(feature = "wat")]
                 {
                     if is_wat {
-                        let wat_str = std::str::from_utf8(&buf)?;
-                        return Self::from_wat(engine, &wat_str);
+                        if let Ok(wat_str) = std::str::from_utf8(&buf) {
+                            return Self::from_wat(engine, &wat_str);
+                        }
                     }
                 }
             }
@@ -179,26 +180,12 @@ impl Module {
             std::slice::from_raw_parts(meta_ptr as *const u8, *length_ptr as usize)
         };
         let mut metadata = Self::from_wasm_metadata_bytes(engine, metadata)?;
-        for import in &mut metadata.imports {
-            if import.ty == ExternalKind::Func && !Self::need_indirect_call(import.module) {
-                #[cfg(feature = "wasi")]
-                if let Some(addr) = crate::wasi::WASI_SYMBOL_MAP.get(import.name) {
-                    metadata.offsets.import_funcs[import.index as usize].addr =
-                        Some(NonNull::new(*addr as *mut c_void).unwrap())
-                } else {
-                    return Err(Box::new(Error::SymbolMissing {
-                        symbol: import.name.to_owned(),
-                        msg: "unknown direct import function",
-                    }));
-                }
-            }
-        }
         let base = metadata.offsets.import_funcs.len();
         for (i, funcs) in metadata.funcs.iter_mut().enumerate() {
             let func_index = base + i;
             let name = format!("func{}\0", func_index);
             if let Ok(func_addr) = unsafe { lib.get::<*mut c_void>(name.as_bytes()) } {
-                funcs.addr = Some(NonNull::new(*func_addr).unwrap());
+                funcs.addr = NonNull::new(*func_addr).unwrap();
             } else {
                 return Err(Box::new(Error::SymbolMissing {
                     symbol: name,
@@ -206,11 +193,31 @@ impl Module {
                 }));
             }
         }
+        for i in 0..metadata.func_types.len() {
+            let a2w_name = format!("wa2xatow{}", i);
+            if let Ok(func_addr) = unsafe { lib.get::<*mut c_void>(a2w_name.as_bytes()) } {
+                metadata
+                    .trampoline
+                    .a2w
+                    .push(Some(NonNull::new(*func_addr).unwrap()));
+            } else {
+                metadata.trampoline.a2w.push(None);
+            }
+            let w2a_name = format!("wa2xwtoa{}", i);
+            if let Ok(func_addr) = unsafe { lib.get::<*mut c_void>(w2a_name.as_bytes()) } {
+                metadata
+                    .trampoline
+                    .w2a
+                    .push(Some(NonNull::new(*func_addr).unwrap()));
+            } else {
+                metadata.trampoline.w2a.push(None);
+            }
+        }
         metadata.offsets.fill_offset();
         Ok(Module {
             inner: Arc::new(ModuleInner {
                 engine: engine.clone(),
-                _library: super::Library::AOTLibrary(lib),
+                library: super::Library::AOTLibrary(lib),
                 metadata,
             }),
         })
@@ -245,10 +252,5 @@ impl Module {
             metadata.parse_section(payload.context(BinarySnafu)?)?;
         }
         Ok(metadata)
-    }
-
-    // NOTE: keep sync with aot compiler
-    pub(crate) fn need_indirect_call(module: &str) -> bool {
-        module != "wasi_snapshot_preview1"
     }
 }

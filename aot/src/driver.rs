@@ -240,9 +240,16 @@ impl CodeGenContext {
             .to_string_lossy()
             .to_string();
         #[cfg(feature = "wat")]
-        // wasm binary is not valid UTF-8 string
-        if let Ok(wat) = core::str::from_utf8(&buf) {
-            buf = wat::parse_str(wat)?;
+        {
+            const WASM_MAGIC: u32 = u32::from_le_bytes([b'\0', b'a', b's', b'm']);
+            // length of vaid wat must lager than 4
+            // some wasm binary is valid utf8
+            if buf.len() >= 4 && u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) != WASM_MAGIC
+            {
+                if let Ok(wat) = core::str::from_utf8(&buf) {
+                    buf = wat::parse_str(wat)?;
+                }
+            }
         }
         let (module, metadata) = Self::parse_raw(&ctx, filename, &buf)?;
         self.run_on(&module)?;

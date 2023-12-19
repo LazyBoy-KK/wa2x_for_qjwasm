@@ -2,14 +2,21 @@
 // Copyright (C) 2018-2023 The Wasmtime Project Developers.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-use core::{cell::UnsafeCell, mem::size_of};
+use alloc::borrow::ToOwned;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::{cell::UnsafeCell, mem::size_of, ptr::NonNull};
+
 #[cfg(feature = "std")]
 use std::time::Instant;
 
+use wasmparser::ExternalKind;
+
 use super::*;
 use crate::{
-    instance::{send_sync_ptr::SendSyncPtr, VMRawMemoryInstance},
-    ExternType, Func, InstanceInner, MemPtr, Module, TableType,
+    instance::{inner::VMRawTableInstance, send_sync_ptr::SendSyncPtr, VMRawMemoryInstance},
+    module::{ExportItem, ImportFuncLinkage, VMGlobal, VMMemoryVisibility},
+    Error, ExternType, Func, InstanceInner, MemPtr, Module, TableType,
 };
 
 #[derive(Clone, Debug)]
@@ -188,16 +195,26 @@ pub struct Global(Stored<VMGlobalInstance>);
 
 impl Global {
     pub fn new(mut store: impl AsContextMut, ty: GlobalType, val: Val) -> Result<Global> {
-        let inner = VMGlobalInstance::new(ty, val)?;
-        let mut store = store.as_context_mut();
-        let id = store.insert(inner);
-        Ok(Self(id))
+        let global = VMGlobalInstance::new(ty, val)?;
+        let store = store.as_context_mut();
+        let id = Self::from_raw(&mut store.0.arena, global);
+        store
+            .0
+            .arena
+            .externs
+            .push(ExternDefinedItem::Global(id.0.index));
+        Ok(id)
+    }
+
+    #[inline]
+    fn from_raw(store: &mut StoreArena, global: VMGlobalInstance) -> Global {
+        Self(store.insert(global))
     }
 
     #[inline]
     pub fn ty(&self, store: impl AsContext) -> GlobalType {
         let store = store.as_context();
-        store[self.0].ty
+        store[self.0].ty()
     }
 
     #[inline]
@@ -218,11 +235,21 @@ pub struct Memory(Stored<VMMemoryInstance>);
 
 impl Memory {
     pub fn new(mut store: impl AsContextMut, ty: MemoryType) -> Result<Memory> {
-        let mut store = store.as_context_mut();
+        let store = store.as_context_mut();
         let engine = store.engine();
         let memory = VMMemoryInstance::new(engine, ty)?;
-        let id = store.insert(memory);
-        Ok(Self(id))
+        let id = Self::from_raw(&mut store.0.arena, memory);
+        store
+            .0
+            .arena
+            .externs
+            .push(ExternDefinedItem::Memory(id.0.index));
+        Ok(id)
+    }
+
+    #[inline]
+    fn from_raw(store: &mut StoreArena, memory: VMMemoryInstance) -> Memory {
+        Self(store.insert(memory))
     }
 
     #[inline]
@@ -255,7 +282,6 @@ impl Memory {
         store[self.0].data_mut()
     }
 
-    #[inline]
     pub fn data_and_store_mut<'a, T: 'a>(
         &self,
         store: impl Into<StoreContextMut<'a, T>>,
@@ -317,23 +343,29 @@ impl Memory {
 }
 
 pub struct SharedMemory {
+    inner: Box<SharedMemoryInner>,
+}
+
+struct SharedMemoryInner {
     raw: VMMemoryInstance,
     engine: Engine,
 }
 
 impl Clone for SharedMemory {
     fn clone(&self) -> Self {
-        let new_raw = match &self.raw.raw {
+        let new_raw = match &self.inner.raw.raw {
             VMRawMemoryInstance::Shared(s) => s.clone(),
             _ => unreachable!(),
         };
         Self {
-            raw: VMMemoryInstance {
-                raw: VMRawMemoryInstance::Shared(new_raw),
-                initial: self.raw.initial,
-                maximum: self.raw.maximum,
-            },
-            engine: self.engine.clone(),
+            inner: Box::new(SharedMemoryInner {
+                raw: VMMemoryInstance {
+                    raw: VMRawMemoryInstance::Shared(new_raw),
+                    initial: self.inner.raw.initial,
+                    maximum: self.inner.raw.maximum,
+                },
+                engine: self.inner.engine.clone(),
+            }),
         }
     }
 }
@@ -341,8 +373,8 @@ impl Clone for SharedMemory {
 impl Debug for SharedMemory {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SharedMemory")
-            .field("initial", &self.raw.initial)
-            .field("maximum", &self.raw.maximum)
+            .field("initial", &self.inner.raw.initial)
+            .field("maximum", &self.inner.raw.maximum)
             .finish()
     }
 }
@@ -359,40 +391,45 @@ impl SharedMemory {
         assert!(ty.shared, "MemoryType is not shared memory");
         let raw = VMMemoryInstance::new(engine, ty)?;
         Ok(Self {
-            raw,
-            engine: engine.clone(),
+            inner: Box::new(SharedMemoryInner {
+                raw,
+                engine: engine.clone(),
+            }),
         })
     }
 
     #[inline]
     pub fn ty(&self) -> MemoryType {
-        self.raw.ty()
+        self.inner.raw.ty()
     }
 
     #[inline]
     pub fn size(&self) -> u32 {
-        self.raw.size()
+        self.inner.raw.size()
     }
 
     #[inline]
     pub fn data_size(&self) -> usize {
-        self.raw.data_size()
+        self.inner.raw.data_size()
     }
 
     #[inline]
     pub fn data(&self) -> &[UnsafeCell<u8>] {
-        unsafe { core::slice::from_raw_parts(self.raw.data_ptr().cast(), self.data_size()) }
+        unsafe { core::slice::from_raw_parts(self.inner.raw.data_ptr().cast(), self.data_size()) }
     }
 
     #[inline]
     pub fn grow(&self, delta: u32) -> Result<u32> {
-        unsafe { self.raw.grow(&self.engine, delta) }
+        unsafe { self.inner.raw.grow(&self.inner.engine, delta) }
     }
 
+    // TODO: wasm threads
+    #[cfg(feature = "std")]
     pub fn atomic_notify(&self, addr: u32, count: u32) -> Result<u32> {
         todo!()
     }
 
+    // TODO: wasm threads
     #[cfg(feature = "std")]
     pub fn atomic_wait32(
         &self,
@@ -403,6 +440,7 @@ impl SharedMemory {
         todo!()
     }
 
+    // TODO: wasm threads
     #[cfg(feature = "std")]
     pub fn atomic_wait64(
         &self,
@@ -419,11 +457,26 @@ pub struct Table(Stored<VMTableInstance>);
 
 impl Table {
     pub fn new(mut store: impl AsContextMut, ty: TableType, init: Val) -> Result<Self> {
-        let mut store = store.as_context_mut();
+        let store = store.as_context_mut();
+        let init = init.func().ok_or_else(|| Box::new(Error::TypeMismatch))?;
+        let func = match init {
+            Some(init) => VMFuncRef::from_func(&mut store.0.arena, init)?,
+            None => VMFuncRef::null(),
+        };
         let engine = store.engine();
-        let table = VMTableInstance::new(engine, ty, init)?;
-        let id = store.insert(table);
-        Ok(Self(id))
+        let table = VMTableInstance::new(engine, ty, func)?;
+        let id = Self::from_raw(&mut store.0.arena, table);
+        store
+            .0
+            .arena
+            .externs
+            .push(ExternDefinedItem::Table(id.0.index));
+        Ok(id)
+    }
+
+    #[inline]
+    fn from_raw(store: &mut StoreArena, table: VMTableInstance) -> Table {
+        Self(store.insert(table))
     }
 
     #[inline]
@@ -435,13 +488,22 @@ impl Table {
     #[inline]
     pub fn get(&self, mut store: impl AsContextMut, index: u32) -> Option<Val> {
         let store = store.as_context_mut();
-        store[self.0].get(index)
+        let funcref = store[self.0].get(index)?;
+        Some(Val::FuncRef(Some(Func::from_raw(
+            &mut store.0.arena,
+            StoredFuncRef::Wasm(funcref),
+        ))))
     }
 
     #[inline]
     pub fn set(&self, mut store: impl AsContextMut, index: u32, val: Val) -> Result<()> {
         let mut store = store.as_context_mut();
-        store[self.0].set(index, val)
+        let val = val.func().ok_or_else(|| Box::new(Error::TypeMismatch))?;
+        let func = match val {
+            Some(val) => VMFuncRef::from_func(&mut store.0.arena, val)?,
+            None => VMFuncRef::null(),
+        };
+        store[self.0].set(index, func)
     }
 
     #[inline]
@@ -453,7 +515,12 @@ impl Table {
     #[inline]
     pub fn grow(&self, mut store: impl AsContextMut, delta: u32, init: Val) -> Result<u32> {
         let mut store = store.as_context_mut();
-        store[self.0].grow(delta, init)
+        let init = init.func().ok_or_else(|| Box::new(Error::TypeMismatch))?;
+        let func = match init {
+            Some(init) => VMFuncRef::from_func(&mut store.0.arena, init)?,
+            None => VMFuncRef::null(),
+        };
+        store[self.0].grow(delta, func)
     }
 
     #[inline]
@@ -465,17 +532,29 @@ impl Table {
         src_index: u32,
         len: u32,
     ) -> Result<()> {
-        let mut store = store.as_context_mut();
-        // let dst = &mut store[dst_table.0];
-        // let src = &store[src_table.0];
-        // VMTableInstance::copy(dst, dst_index, src, src_index, len)
-        todo!()
+        let arena = &mut store.as_context_mut().0.arena;
+        dst_table.0.assert_belong_to(arena);
+        src_table.0.assert_belong_to(arena);
+        let tables = VMTableInstance::list_mut(arena);
+        if dst_table.0 == src_table.0 {
+            return Err(Box::new(Error::InvalidValue));
+        } else {
+            let [dst, src] = unsafe {
+                tables.get_many_unchecked_mut([dst_table.0.index(), src_table.0.index()])
+            };
+            VMTableInstance::copy(dst, dst_index, src, src_index, len)
+        }
     }
 
     #[inline]
     pub fn fill(&self, mut store: impl AsContextMut, dst: u32, val: Val, len: u32) -> Result<()> {
         let mut store = store.as_context_mut();
-        store[self.0].fill(dst, val, len)
+        let val = val.func().ok_or_else(|| Box::new(Error::TypeMismatch))?;
+        let func = match val {
+            Some(val) => VMFuncRef::from_func(&mut store.0.arena, val)?,
+            None => VMFuncRef::null(),
+        };
+        store[self.0].fill(dst, func, len)
     }
 }
 
@@ -488,44 +567,257 @@ impl Instance {
         module: &Module,
         imports: &[Extern],
     ) -> Result<Instance> {
-        assert!(imports.is_empty(), "import is WIP");
         let mut store = store.as_context_mut();
-        let mut raw_instance = InstanceInner::new(module.to_owned())?;
-        let handle = InstanceHandle {
-            instance: SendSyncPtr::new(raw_instance),
-        };
-        let instance = Instance(store.insert(handle));
+        let instance = Self::new_inner(&mut store.0.arena, module, imports)?;
         let host = HostState {
             store: store.as_context_mut().as_raw(),
             id: instance.clone(),
         };
-        unsafe { raw_instance.as_mut().set_host_state(Box::new(host)) };
+        store[instance.0].as_mut().set_host_state(Box::new(host));
         Ok(instance)
     }
 
-    pub fn as_inner(&self, mut store: impl AsContextMut) -> &mut InstanceInner {
-        let mut store = store.as_context_mut();
-        unsafe { store[self.0].instance.as_mut() }
+    fn new_inner(store: &mut StoreArena, module: &Module, imports: &[Extern]) -> Result<Instance> {
+        let mut raw_instance = InstanceInner::new(module.to_owned());
+        match unsafe { Self::init(store, &imports, raw_instance, true) } {
+            Ok(handle) => Ok(Instance(store.insert(handle))),
+            Err(e) => {
+                unsafe {
+                    raw_instance.as_mut().drop_manually();
+                    InstanceInner::dealloc(raw_instance.as_ptr())
+                }
+                Err(e)
+            }
+        }
     }
 
-    // pub fn exports<'a, T: 'a>(&'a self, store: impl Into<StoreContextMut<'a, T>>)
-    // -> impl ExactSizeIterator<Item = Export<'a>> + 'a { todo!()
-    // }
+    unsafe fn init(
+        store: &mut StoreArena,
+        imports: &[Extern],
+        mut instance: NonNull<InstanceInner>,
+        type_check: bool,
+    ) -> Result<InstanceHandle> {
+        let module = instance.as_ref().module();
+        let inst = instance.as_mut();
+        if module.metadata().imports.len() != imports.len() {
+            return Error::unresolved_import();
+        }
+        for (import, item) in imports.into_iter().zip(&module.metadata().imports) {
+            match item.ty {
+                ExternalKind::Global => {
+                    let global = import
+                        .clone()
+                        .into_global()
+                        .ok_or_else(|| Box::new(Error::UnResolvedImport))?;
+                    let ty = &module.offsets().globals[item.index as usize];
+                    let global = &store[global.0];
+                    if type_check {
+                        global.type_check(ty)?;
+                    }
+                    let ty = match ty {
+                        VMGlobal::Mut(g) => g,
+                        VMGlobal::Const(_) => unreachable!(),
+                    };
+                    inst.init_import_global(ty, global);
+                }
+                ExternalKind::Memory => {
+                    let memory = import
+                        .clone()
+                        .into_memory()
+                        .ok_or_else(|| Box::new(Error::UnResolvedImport))?;
+                    let ty = module.offsets().memory.as_ref().unwrap(); // unwrap because item.ty is Memory
+                    let mem = &store[memory.0];
+                    if type_check {
+                        mem.type_check(ty)?;
+                    }
+                    inst.init_import_memory(ty, &mem.raw);
+                }
+                ExternalKind::Func => {
+                    let func = import
+                        .clone()
+                        .into_func()
+                        .ok_or_else(|| Box::new(Error::UnResolvedImport))?;
+                    let import_ty = &module.offsets().import_funcs[item.index as usize];
+                    let func = &store[func.0];
+                    let func = match func {
+                        StoredFuncRef::Wasm(func) => func.clone(),
+                        StoredFuncRef::HostNativeCall { native_call, ty } => {
+                            if type_check {
+                                module.type_check(ty, import_ty.type_index)?;
+                            }
+                            VMFuncRef {
+                                native_call: *native_call,
+                                vmctx: inst.vmctx(),
+                                type_index: import_ty.type_index,
+                            }
+                        }
+                        StoredFuncRef::HostArrayCall { array_call, ty } => {
+                            if type_check {
+                                module.type_check(ty, import_ty.type_index)?;
+                            }
+                            // TODO: array call
+                            todo!()
+                        }
+                    };
+                    inst.init_import_func(import_ty, func);
+                }
+                ExternalKind::Table => {
+                    let table = import
+                        .clone()
+                        .into_table()
+                        .ok_or_else(|| Box::new(Error::UnResolvedImport))?;
+                    let ty = &module.offsets().tables[item.index as usize];
+                    let table = &store[table.0];
+                    if type_check {
+                        table.type_check(ty)?;
+                    }
+                    let table = match &table.raw {
+                        VMRawTableInstance::FuncRefIndirect(t) => t,
+                        _ => unreachable!(),
+                    };
+                    inst.init_import_table(ty, table)
+                }
+                ExternalKind::Tag => todo!("wasm exception"),
+            }
+        }
+        inst.init_vmctx()?;
+        let exports_len = module.metadata().exports.len();
+        Ok(InstanceHandle {
+            instance: SendSyncPtr::new(instance),
+            imports: imports.to_owned(),
+            exports: vec![None; exports_len],
+        })
+    }
 
-    pub fn get_export(&self, store: impl AsContextMut, name: &str) -> Option<Extern> {
-        todo!()
+    pub fn exports<'a, T: 'a>(
+        &'a self,
+        store: impl Into<StoreContextMut<'a, T>>,
+    ) -> impl ExactSizeIterator<Item = Export<'a>> + 'a {
+        self._exports(&mut store.into().0.arena)
+    }
+
+    fn _exports<'a>(
+        &'a self,
+        store: &'a mut StoreArena,
+    ) -> impl ExactSizeIterator<Item = Export<'a>> + 'a {
+        let instance: &mut InstanceHandle = &mut store[self.0];
+        let module = unsafe { instance.instance.as_mut() }.module();
+        let mut exports = core::mem::take(&mut instance.exports);
+        for (ext, item) in exports.iter_mut().zip(&module.metadata().exports) {
+            if ext.is_none() {
+                *ext = Some(self._get_export(store, item))
+            }
+        }
+        let instance: &mut InstanceHandle = &mut store[self.0];
+        instance.exports = exports;
+        let inner = unsafe { instance.instance.as_ref() };
+        inner
+            .module
+            .metadata()
+            .exports
+            .iter()
+            .zip(&instance.exports)
+            .map(|(item, ext)| Export::new(item.name, ext.clone().unwrap()))
+    }
+
+    pub fn get_export(&self, mut store: impl AsContextMut, name: &str) -> Option<Extern> {
+        let mut store = store.as_context_mut();
+        let instance = &mut store[self.0];
+        let inner = unsafe { instance.instance.as_mut() };
+        let index = inner.module.metadata().export2idx.get(name)?;
+        let index = *index as usize;
+        match &instance.exports[index] {
+            Some(ext) => Some(ext.clone()),
+            None => {
+                let ext =
+                    self._get_export(&mut store.0.arena, &inner.module.metadata().exports[index]);
+                let instance = &mut store[self.0];
+                instance.exports[index] = Some(ext.clone());
+                Some(ext)
+            }
+        }
+    }
+
+    fn _get_export(&self, store: &mut StoreArena, item: &ExportItem) -> Extern {
+        let instance = &mut store[self.0];
+        let inner = unsafe { instance.instance.as_mut() };
+        match item.ty {
+            ExternalKind::Global => {
+                if item.index < inner.offsets().import_global_count {
+                    let ext = instance
+                        .imports
+                        .iter()
+                        .filter(|i| matches!(i, Extern::Global(_)))
+                        .nth(item.index as usize);
+                    ext.unwrap().to_owned()
+                } else {
+                    let ty = &inner.offsets().globals[item.index as usize];
+                    let inst = match ty {
+                        VMGlobal::Mut(g) => unsafe { inner.get_global(g, false) },
+                        VMGlobal::Const(g) => {
+                            VMGlobalInstance::new(GlobalType::new(g.val.ty(), false.into()), g.val)
+                                .unwrap()
+                        }
+                    };
+                    Extern::Global(Global::from_raw(store, inst))
+                }
+            }
+            ExternalKind::Memory => {
+                debug_assert_eq!(item.index, 0);
+                let mem_vis = inner.offsets().memory.as_ref().unwrap().vis;
+                if mem_vis == VMMemoryVisibility::Private {
+                    let memory = inner.get_memory().unwrap();
+                    Extern::Memory(Memory::from_raw(store, memory))
+                } else {
+                    instance
+                        .imports
+                        .iter()
+                        .find(|e| matches!(e, Extern::Memory(_)))
+                        .unwrap()
+                        .to_owned()
+                }
+            }
+            ExternalKind::Table => {
+                if item.index < inner.offsets().import_table_count {
+                    let ext = instance
+                        .imports
+                        .iter()
+                        .filter(|i| matches!(i, Extern::Table(_)))
+                        .nth(item.index as usize);
+                    ext.unwrap().to_owned()
+                } else {
+                    let ty = &inner.offsets().tables[item.index as usize];
+                    let inst = unsafe { inner.get_table(ty) };
+                    Extern::Table(Table::from_raw(store, inst))
+                }
+            }
+            ExternalKind::Func => {
+                if (item.index as usize) < inner.offsets().import_funcs.len() {
+                    let ext = instance
+                        .imports
+                        .iter()
+                        .filter(|i| matches!(i, Extern::Func(_)))
+                        .nth(item.index as usize);
+                    ext.unwrap().to_owned()
+                } else {
+                    let func = inner.get_func(item.index);
+                    Extern::Func(Func::from_raw(store, StoredFuncRef::Wasm(func)))
+                }
+            }
+            ExternalKind::Tag => todo!("wasm exception"),
+        }
     }
 
     pub fn get_func(&self, store: impl AsContextMut, name: &str) -> Option<Func> {
         self.get_export(store, name).and_then(|e| e.into_func())
     }
 
+    // TODO: typed func
     // pub fn get_typed_func<Params, Results>(
     //     &self,
     //     store: impl AsContextMut,
     //     name: &str
     // ) -> Result<TypedFunc<Params, Results>> {
-
     // }
 
     pub fn get_table(&self, store: impl AsContextMut, name: &str) -> Option<Table> {
@@ -542,5 +834,23 @@ impl Instance {
 
     pub fn get_global(&self, store: impl AsContextMut, name: &str) -> Option<Global> {
         self.get_export(store, name)?.into_global()
+    }
+}
+
+pub struct InstanceHandle {
+    pub instance: SendSyncPtr<InstanceInner>,
+    pub imports: Vec<Extern>,
+    pub exports: Vec<Option<Extern>>,
+}
+
+impl AsRef<InstanceInner> for InstanceHandle {
+    fn as_ref(&self) -> &InstanceInner {
+        unsafe { self.instance.as_ref() }
+    }
+}
+
+impl AsMut<InstanceInner> for InstanceHandle {
+    fn as_mut(&mut self) -> &mut InstanceInner {
+        unsafe { self.instance.as_mut() }
     }
 }
