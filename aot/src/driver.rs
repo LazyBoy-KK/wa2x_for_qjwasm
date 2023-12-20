@@ -35,7 +35,7 @@ pub struct CompileOptions {
     pub features: Option<String>,
     #[arg(short = 'O')]
     pub level: Option<u8>,
-    #[arg(long, value_enum, default_value = "dylib")]
+    #[arg(long, value_enum, default_value_t)]
     pub format: Format,
     /// temp directory for linker input (when output format is dylib)
     #[arg(long)]
@@ -50,6 +50,35 @@ pub struct CompileOptions {
     pub ldflags: Option<String>,
 }
 
+#[derive(Debug, Default, Parser, Clone)]
+pub struct CodeGenOptions {
+    /// force all import functions are linked as FuncRef
+    #[arg(long, default_value = "false")]
+    pub force_funcref: bool,
+    #[arg(long, value_enum, default_value_t)]
+    pub vmctx: VMContextMode,
+    #[arg(long, value_enum, default_value_t)]
+    pub bound_check: MemoryMode,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ParsedCodeGenOptions {
+    pub force_funcref: bool,
+    pub vmctx_mode: VMContextMode,
+    pub memory_mode: MemoryMode,
+    pub pointer_width: PointerWidth,
+}
+
+impl From<ParsedCodeGenOptions> for CodeGenOptions {
+    fn from(value: ParsedCodeGenOptions) -> Self {
+        Self {
+            force_funcref: value.force_funcref,
+            vmctx: value.vmctx_mode,
+            bound_check: value.memory_mode,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, ValueEnum, Clone, Copy, Default)]
 pub enum Format {
     #[default]
@@ -61,10 +90,41 @@ pub enum Format {
     LL,
 }
 
+#[derive(Debug, PartialEq, Eq, ValueEnum, Clone, Copy, Default)]
+pub enum VMContextMode {
+    /// use rdi/a0 as pointer register to vmctx struct
+    #[default]
+    FirstParam,
+    /// use fs/tp as pointer register to vmctx struct
+    ThreadLocal,
+    /// use gs/gp as pointer register to vmctx struct
+    GlobalPointer,
+}
+
+#[derive(Debug, PartialEq, Eq, ValueEnum, Clone, Copy, Default)]
+pub enum MemoryMode {
+    /// no-check
+    #[default]
+    Hardware,
+    /// check using conditional branch
+    Branch,
+    /// check using SoftMMU
+    SoftMMU,
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum PointerWidth {
     Bit32,
     Bit64,
+}
+
+impl Default for PointerWidth {
+    fn default() -> Self {
+        #[cfg(target_pointer_width = "32")]
+        return PointerWidth::Bit32;
+        #[cfg(target_pointer_width = "64")]
+        return PointerWidth::Bit64;
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -99,6 +159,17 @@ impl From<&TargetTriple> for EnvOs {
     }
 }
 
+impl From<&TargetTriple> for PointerWidth {
+    fn from(value: &TargetTriple) -> Self {
+        let string = value.as_str().to_string_lossy();
+        if string.contains("64") {
+            PointerWidth::Bit64
+        } else {
+            PointerWidth::Bit32
+        }
+    }
+}
+
 impl Format {
     pub fn extension(&self, env: EnvOs) -> &'static str {
         match self {
@@ -128,6 +199,7 @@ impl Format {
 pub struct CodeGenContext {
     pub pm: PassManagerBuilder,
     pub tm: TargetMachine,
+    pub opt: ParsedCodeGenOptions,
     pub triple: TargetTriple,
     pub format: Format,
     pub os: EnvOs,
@@ -138,24 +210,24 @@ pub struct CodeGenContext {
 }
 
 impl CodeGenContext {
-    pub fn new(opt: CompileOptions) -> Result<Self> {
+    pub fn new(compile_opt: CompileOptions, codegen_opt: CodeGenOptions) -> Result<Self> {
         Self::init();
-        let (triple, os) = if let Some(t) = &opt.target {
+        let (triple, os) = if let Some(t) = &compile_opt.target {
             let triple = TargetTriple::create(t);
             let os = EnvOs::from(&triple);
             (triple, os)
         } else {
             (utils::get_default_target_triple(), EnvOs::host())
         };
-        let features = opt.features.unwrap_or_else(|| {
-            if opt.cpu.is_none() && opt.target.is_none() {
+        let features = compile_opt.features.unwrap_or_else(|| {
+            if compile_opt.cpu.is_none() && compile_opt.target.is_none() {
                 utils::get_host_cpu_features()
             } else {
                 String::new()
             }
         });
-        let cpu = opt.cpu.unwrap_or_else(|| {
-            if opt.target.is_none() {
+        let cpu = compile_opt.cpu.unwrap_or_else(|| {
+            if compile_opt.target.is_none() {
                 utils::get_host_cpu_name()
             } else {
                 String::new()
@@ -165,7 +237,7 @@ impl CodeGenContext {
         log::debug!("Target CPU: {}", cpu);
         log::debug!("Target features: {}", features);
         let target = Target::from_triple(&triple).map_err(|e| eyre!("{}", e.to_string()))?;
-        let level = match opt.level {
+        let level = match compile_opt.level {
             Some(0) => OptimizationLevel::None,
             Some(1) => OptimizationLevel::Less,
             Some(3) => OptimizationLevel::Aggressive,
@@ -178,20 +250,32 @@ impl CodeGenContext {
             .context("can't create target machine")?;
         let pm = PassManagerBuilder::create();
         pm.set_optimization_level(level);
-        let ldflags = if let Some(flags) = opt.ldflags {
+        let ldflags = if let Some(flags) = compile_opt.ldflags {
             flags.split_whitespace().map(ToOwned::to_owned).collect()
         } else {
             Vec::new()
         };
+        let opt = ParsedCodeGenOptions {
+            force_funcref: codegen_opt.force_funcref,
+            vmctx_mode: codegen_opt.vmctx,
+            memory_mode: codegen_opt.bound_check,
+            pointer_width: PointerWidth::from(&triple),
+        };
+        if opt.pointer_width == PointerWidth::Bit32 {
+            if opt.memory_mode == MemoryMode::Hardware {
+                bail!("32bit CPU don't support hardware bround check")
+            }
+        }
         Ok(Self {
             pm,
             tm,
+            opt,
             triple,
-            format: opt.format,
+            format: compile_opt.format,
             os,
             features,
-            tmpdir: opt.tmpdir,
-            linker: opt.linker,
+            tmpdir: compile_opt.tmpdir,
+            linker: compile_opt.linker,
             ldflags,
         })
     }
@@ -213,13 +297,14 @@ impl CodeGenContext {
 
     pub fn parse_raw<'wasm, 'a: 'wasm>(
         llvm_ctx: &'wasm inkwell::context::Context,
+        opt: ParsedCodeGenOptions,
         module_name: String,
         buf: &'a [u8],
     ) -> Result<(Module<'wasm>, Vec<u8>)> {
         if wasmparser::Parser::is_component(buf) {
             bail!("WebAssembly component is WIP")
         } else if wasmparser::Parser::is_core_wasm(buf) {
-            let mut ctx = CoreWasmContext::new(&llvm_ctx, module_name);
+            let mut ctx = CoreWasmContext::new(&llvm_ctx, opt, module_name);
             ctx.parse_core_wasm_bytes(buf)?;
             let (module, metadata) = ctx.finish();
             Ok((module, metadata))
@@ -251,7 +336,7 @@ impl CodeGenContext {
                 }
             }
         }
-        let (module, metadata) = Self::parse_raw(&ctx, filename, &buf)?;
+        let (module, metadata) = Self::parse_raw(&ctx, self.opt.clone(), filename, &buf)?;
         self.run_on(&module)?;
         self.output_module(&module, &metadata, &output)?;
         Ok(())
@@ -417,7 +502,7 @@ impl CodeGenContext {
                     }
                     EnvOs::Windows => {
                         // TODO: handle LLVM lld-link/link.exe/mingw64 GNU binutils ld
-                        // TODO: generate def file from runtime and convert to import library
+                        // generate def file from runtime and convert to import library
                         todo!("Currently, Windows is not supported")
                     }
                 };

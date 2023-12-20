@@ -1,7 +1,8 @@
-// Copyright (C) 2023 韩朴宇.  All rights reserved.
+// Copyright (C) 2023 韩朴宇.
+// Copyright (C) 2023 魏志豪.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-use crate::module::Module;
+use crate::*;
 
 impl Module {
     // accept aot file only

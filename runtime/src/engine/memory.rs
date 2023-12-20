@@ -19,7 +19,7 @@ extern "C" {
 }
 
 #[cfg(not(feature="mmap"))]
-// FIXME: replace this with once_cell
+// TODO: replace this with once_cell?
 static MEM_USED: AtomicBool = AtomicBool::new(false);
 
 impl Engine {

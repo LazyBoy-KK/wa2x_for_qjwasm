@@ -16,8 +16,10 @@ mod module;
 mod utils;
 mod wasm;
 
-use driver::PointerWidth;
-pub use driver::{CodeGenContext, CompileOptions, EnvOs, Format};
+pub use driver::{
+    CodeGenContext, CodeGenOptions, CompileOptions, EnvOs, Format, MemoryMode,
+    ParsedCodeGenOptions, PointerWidth, VMContextMode,
+};
 use function::{BlockFrameItem, BlockInstType, FrameValue, FunctionContext};
 pub use inkwell;
 use inkwell::{
@@ -44,6 +46,7 @@ use wasmparser::{
 #[derive(Debug, Default)]
 pub struct Builtin<'ctx> {
     wasm_trap: OnceCell<FunctionValue<'ctx>>,
+    wasm_type_check: OnceCell<FunctionValue<'ctx>>,
     wasm_memory_grow: OnceCell<FunctionValue<'ctx>>,
 }
 
@@ -62,26 +65,6 @@ pub enum TrapEnum {
     UnreachableCodeReached = 5,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VMContextMode {
-    /// use rdi/a0 as ptr to vmctx struct
-    FirstParam,
-    /// use fs/tp as ptr to vmctx struct
-    ThreadLocal,
-    /// use gs/gp as ptr to vmctx struct
-    GlobalPointer,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MemoryMode {
-    /// no-check
-    Hardware,
-    /// check using conditional branch
-    Branch,
-    /// check using SoftMMU
-    SoftMMU,
-}
-
 #[derive(Debug)]
 /// the index of Store struct
 struct VMContext<'ctx> {
@@ -95,18 +78,14 @@ struct VMContext<'ctx> {
     /// * import: `unsafe extern "C-unwind" fn(*mut VMArrayCallContext, *mut ValRaw)`
     array_call_trampoline_ty: FunctionType<'ctx>,
     array_call_context: StructType<'ctx>,
+    force_funcref: bool,
     vmctx_mode: VMContextMode,
     memory_mode: MemoryMode,
     pointer_width: PointerWidth,
 }
 
 impl<'ctx> VMContext<'ctx> {
-    fn new(
-        ctx: &'ctx LLVMContext,
-        vmctx_mode: VMContextMode,
-        memory_mode: MemoryMode,
-        pointer_width: PointerWidth,
-    ) -> Self {
+    fn new(ctx: &'ctx LLVMContext, opt: ParsedCodeGenOptions) -> Self {
         let ptr_ty = ctx.i8_type().ptr_type(AddressSpace::default());
         // TODO: set unwind flag?
         // TODO: set align flag?
@@ -122,9 +101,10 @@ impl<'ctx> VMContext<'ctx> {
             funcref: ctx.opaque_struct_type("VMFuncRef"),
             array_call_trampoline_ty,
             array_call_context: ctx.opaque_struct_type("VMArrayCallContext"),
-            vmctx_mode,
-            memory_mode,
-            pointer_width,
+            force_funcref: opt.force_funcref,
+            vmctx_mode: opt.vmctx_mode,
+            memory_mode: opt.memory_mode,
+            pointer_width: opt.pointer_width,
         }
     }
 }
@@ -180,16 +160,10 @@ impl<'a, 'ctx> ModuleContext<'ctx> {
 }
 
 impl<'ctx> ModuleContext<'ctx> {
-    fn new(ctx: &'ctx LLVMContext, module_name: String) -> Self {
+    fn new(ctx: &'ctx LLVMContext, opt: ParsedCodeGenOptions, module_name: String) -> Self {
         let module = ctx.create_module(&module_name);
         let builder = ctx.create_builder();
-        // FIXME: check mode
-        let vmctx = VMContext::new(
-            ctx,
-            VMContextMode::FirstParam,
-            MemoryMode::Hardware,
-            PointerWidth::Bit64,
-        );
+        let vmctx = VMContext::new(ctx, opt);
         Self {
             ctx,
             module,
@@ -217,7 +191,7 @@ impl<'ctx> ModuleContext<'ctx> {
     fn import_function_linkage(&self, module: &'ctx str) -> Linkage {
         let is_wasi = module == "wasi_snapshot_preview1";
         if self.vmctx.vmctx_mode == VMContextMode::FirstParam {
-            if is_wasi {
+            if is_wasi && !self.vmctx.force_funcref {
                 Linkage::Address
             } else {
                 Linkage::FuncRef
@@ -312,8 +286,9 @@ impl<'ctx> ModuleContext<'ctx> {
     /// the signature is same as wasm call of type {index}.
     /// To use this trampoline, the import function must have a funcref linkage,
     /// set native_call field of VMFuncRef to this trampoline,
-    /// set type field of VMFuncRef to index,
-    /// and set vmctx field of VMFuncRef to pointer of VMArrayCallContext.
+    /// set vmctx field of VMFuncRef to pointer of VMArrayCallContext.
+    /// set type_index field of VMFuncRef to index,
+    /// and set caller field of VMFuncRef to vmctx of this instance
     /// set trampoline field of VMArrayCallContext to a runtime side trampoline with a signature of
     /// `unsafe extern "C-unwind" fn(*mut VMArrayCallContext, *mut ValRaw)`
     /// set array_call field of VMArrayCallContext to a runtime side function/closure you want to import
@@ -597,14 +572,14 @@ impl<'ctx> ModuleContext<'ctx> {
         }
 
         // keep sync with VMFuncRef
-        self.vmctx
-            .funcref
-            .set_body(&[ptr_ty.into(), ptr_ty.into(), i32_ty.into()], false);
-        // keep sync with VMArrayCallContext
-        self.vmctx.array_call_context.set_body(
-            &[ptr_ty.into(), ptr_ty.into(), i32_ty.into()],
+        self.vmctx.funcref.set_body(
+            &[ptr_ty.into(), ptr_ty.into(), i32_ty.into(), ptr_ty.into()],
             false,
         );
+        // keep sync with VMArrayCallContext
+        self.vmctx
+            .array_call_context
+            .set_body(&[ptr_ty.into(), ptr_ty.into(), i32_ty.into()], false);
 
         let mut builder = StructTypeBuilder { types: vec![] };
         if let Some(mem) = &mut self.vmctx.memory {
@@ -1263,6 +1238,25 @@ impl<'ctx> ModuleContext<'ctx> {
             .build_int_z_extend(val, self.ctx.i32_type(), "i1toi32")?;
         self.frame_mut().push(FrameValue::I32(val));
         Ok(())
+    }
+
+    pub(crate) fn get_wasm_type_check(&mut self) -> FunctionValue<'ctx> {
+        // fn wa2x_type_check(vmctx: *const VMContext, type_index: i32, func: *const FuncRef)
+        *self.builtins.wasm_type_check.get_or_init(|| {
+            let ty = self.ctx.void_type().fn_type(
+                &[
+                    self.ptr_ty().into(),
+                    self.ctx.i32_type().into(),
+                    self.ptr_ty().into(),
+                ],
+                false,
+            );
+            self.module.add_function(
+                "wa2x_type_check",
+                ty,
+                Some(inkwell::module::Linkage::External),
+            )
+        })
     }
 
     pub(crate) fn get_wasm_memory_grow(&mut self) -> FunctionValue<'ctx> {
@@ -2113,6 +2107,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             self.builder
                 .build_int_compare(IntPredicate::UGE, val, len, "table_outofbound")?;
         self.trap_if(outofbound, TrapEnum::TableOutOfBounds)?;
+
         let mut table_ptr = self
             .builder
             .build_struct_gep(
@@ -2136,23 +2131,36 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             self.builder
                 .build_gep(self.vmctx.funcref, table_ptr, &[val], "call_indirect.ptr")?
         };
-        let table_item_ty_ptr = self.builder.build_struct_gep(
-            self.vmctx.funcref,
-            table_item_ptr,
-            VMFUNCREF_TYPE_INDEX,
-            "call_indirect.ty.ptr",
-        )?;
-        let table_item_ty = self
-            .builder
-            .build_load(self.ctx.i32_type(), table_item_ty_ptr, "call_indirect.ty")?
-            .into_int_value();
-        let ty_neq = self.builder.build_int_compare(
-            IntPredicate::NE,
-            table_item_ty,
-            self.ctx.i32_type().const_int(type_index as _, false),
-            "call_indirect.type_mismatch",
-        )?;
-        self.trap_if(ty_neq, TrapEnum::BadSignature)?;
+        if table.indirect {
+            let type_check = self.get_wasm_type_check();
+            self.builder.build_call(
+                type_check,
+                &[
+                    self.get_current_vmctx_ptr()?.into(),
+                    self.ctx.i32_type().const_int(type_index as _, false).into(),
+                    table_item_ptr.into(),
+                ],
+                "type_check",
+            )?;
+        } else {
+            let table_item_ty_ptr = self.builder.build_struct_gep(
+                self.vmctx.funcref,
+                table_item_ptr,
+                VMFUNCREF_TYPE_INDEX,
+                "call_indirect.ty.ptr",
+            )?;
+            let table_item_ty = self
+                .builder
+                .build_load(self.ctx.i32_type(), table_item_ty_ptr, "call_indirect.ty")?
+                .into_int_value();
+            let ty_neq = self.builder.build_int_compare(
+                IntPredicate::NE,
+                table_item_ty,
+                self.ctx.i32_type().const_int(type_index as _, false),
+                "call_indirect.type_mismatch",
+            )?;
+            self.trap_if(ty_neq, TrapEnum::BadSignature)?;
+        }
         let func_ptr = self.builder.build_struct_gep(
             self.vmctx.funcref,
             table_item_ptr,

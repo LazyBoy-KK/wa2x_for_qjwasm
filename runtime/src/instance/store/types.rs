@@ -14,7 +14,11 @@ use wasmparser::ExternalKind;
 
 use super::*;
 use crate::{
-    instance::{inner::VMRawTableInstance, send_sync_ptr::SendSyncPtr, VMRawMemoryInstance},
+    instance::{
+        inner::{VMArrayCall, VMArrayCallContext, VMRawTableInstance},
+        send_sync_ptr::SendSyncPtr,
+        VMRawMemoryInstance,
+    },
     module::{ExportItem, ImportFuncLinkage, VMGlobal, VMMemoryVisibility},
     Error, ExternType, Func, InstanceInner, MemPtr, Module, TableType,
 };
@@ -640,7 +644,19 @@ impl Instance {
                     let import_ty = &module.offsets().import_funcs[item.index as usize];
                     let func = &store[func.0];
                     let func = match func {
-                        StoredFuncRef::Wasm(func) => func.clone(),
+                        StoredFuncRef::Wasm(func) => {
+                            let mut func = func.clone();
+                            let ty = func.ty().read();
+                            if type_check {
+                                module.type_check(&ty, import_ty.type_index)?;
+                                if import_ty.linkage != ImportFuncLinkage::FuncRef {
+                                    return Error::type_mismatch()
+                                }
+                            }
+                            func.type_index = import_ty.type_index;
+                            func.caller = inst.vmctx();
+                            func
+                        }
                         StoredFuncRef::HostNativeCall { native_call, ty } => {
                             if type_check {
                                 module.type_check(ty, import_ty.type_index)?;
@@ -649,15 +665,37 @@ impl Instance {
                                 native_call: *native_call,
                                 vmctx: inst.vmctx(),
                                 type_index: import_ty.type_index,
+                                caller: inst.vmctx(),
                             }
                         }
-                        StoredFuncRef::HostArrayCall { array_call, ty } => {
+                        StoredFuncRef::HostArrayCall {
+                            array_call,
+                            trampoline,
+                            ty,
+                        } => {
                             if type_check {
                                 module.type_check(ty, import_ty.type_index)?;
+                                if import_ty.linkage != ImportFuncLinkage::FuncRef {
+                                    return Error::type_mismatch()
+                                }
                             }
-                            let func = array_call.as_ref();
-                            // TODO: array call
-                            todo!()
+                            let ctx = VMArrayCallContext {
+                                trampoline: NonNull::new(*trampoline as *mut _).unwrap(),
+                                vmctx: inst.vmctx(),
+                            };
+                            let array_call = array_call.as_ref();
+                            let array_call = core::mem::transmute(array_call);
+                            let call = VMArrayCall::new(array_call, ctx);
+                            let vmctx = call.into_vmctx();
+                            let trampoline = module.metadata().trampoline.w2a
+                                [import_ty.type_index as usize]
+                                .unwrap();
+                            VMFuncRef {
+                                native_call: trampoline,
+                                vmctx,
+                                type_index: import_ty.type_index,
+                                caller: inst.vmctx(),
+                            }
                         }
                     };
                     inst.init_import_func(import_ty, func);
@@ -793,17 +831,8 @@ impl Instance {
                 }
             }
             ExternalKind::Func => {
-                if (item.index as usize) < inner.offsets().import_funcs.len() {
-                    let ext = instance
-                        .imports
-                        .iter()
-                        .filter(|i| matches!(i, Extern::Func(_)))
-                        .nth(item.index as usize);
-                    ext.unwrap().to_owned()
-                } else {
-                    let func = inner.get_func(item.index);
-                    Extern::Func(Func::from_raw(store, StoredFuncRef::Wasm(func)))
-                }
+                let func = inner.get_func(item.index);
+                Extern::Func(Func::from_raw(store, StoredFuncRef::Wasm(func)))
             }
             ExternalKind::Tag => todo!("wasm exception"),
         }

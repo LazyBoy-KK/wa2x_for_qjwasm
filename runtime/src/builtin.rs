@@ -1,7 +1,10 @@
 // Copyright (C) 2023 韩朴宇.  All rights reserved.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-use crate::instance::{InstanceInner, VMContext};
+use crate::{
+    instance::{InstanceInner, VMContext},
+    VMFuncRef,
+};
 
 #[no_mangle]
 unsafe extern "C" fn wa2x_memory_grow(vmctx: *mut VMContext, size: u32) -> u32 {
@@ -44,6 +47,24 @@ impl From<TrapCode> for TrapEnum {
             5 => TrapEnum::UnreachableCodeReached,
             _ => TrapEnum::Unknown,
         }
+    }
+}
+
+// TODO: need rewrite
+// drop ~50% performance on zen4
+#[no_mangle]
+unsafe extern "C-unwind" fn wa2x_type_check(
+    vmctx: *mut VMContext,
+    type_index: u32,
+    func: *const VMFuncRef,
+) {
+    let ref_type = func.as_ref().unwrap().ty().as_ref().unwrap();
+    let mismatch = InstanceInner::from_vmctx(vmctx, |inst| {
+        let real_type = &inst.module.metadata().func_types[type_index as usize];
+        ref_type != real_type
+    });
+    if mismatch {
+        crate::panic_any(TrapCode(TrapEnum::BadSignature as i32))
     }
 }
 

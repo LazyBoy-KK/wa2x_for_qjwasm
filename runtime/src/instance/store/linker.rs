@@ -8,8 +8,8 @@ use core::marker::PhantomData;
 use hashbrown::{hash_map::Entry, HashMap};
 
 use crate::{
-    AsContext, AsContextMut, Caller, Engine, Error, Extern, Func, FuncType, ImportType, Instance,
-    Module, Result, Val,
+    module::ValRaw, AsContext, AsContextMut, Caller, Engine, Error, Extern, Func, FuncType,
+    ImportType, Instance, Module, Result, Val,
 };
 
 // vendor from wasmtime 12.0
@@ -114,6 +114,7 @@ impl<T> Linker<T> {
         idx
     }
 
+    // TODO: remove store usage
     pub fn func_new(
         &mut self,
         store: impl AsContextMut<Data = T>,
@@ -126,15 +127,17 @@ impl<T> Linker<T> {
         self.define(module, name, func)
     }
 
-    // TODO: new_unchecked
+    // TODO: remove store usage
     pub unsafe fn func_new_unchecked(
         &mut self,
+        store: impl AsContextMut<Data = T>,
         module: &str,
         name: &str,
         ty: FuncType,
-        func: (),
+        func: impl Fn(Caller<'_, T>, &mut [ValRaw]) -> Result<()> + Send + Sync + 'static,
     ) -> Result<&mut Self> {
-        todo!()
+        let func = Func::new_unchecked(store, ty, func);
+        self.define(module, name, func)
     }
 
     // TODO: typed func

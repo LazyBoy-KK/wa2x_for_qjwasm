@@ -11,6 +11,8 @@ use wasm_llvm::*;
 struct CliOptions {
     #[command(flatten)]
     compile: CompileOptions,
+    #[command(flatten)]
+    codegen: CodeGenOptions,
     #[arg(short)]
     /// Write the output file to this path.
     /// If the path is a directory, the file name of input file is append.
@@ -18,7 +20,7 @@ struct CliOptions {
     /// the default output path is current dir.
     output: Option<PathBuf>,
     #[arg(short)]
-    config: Option<PathBuf>, // TODO:
+    config: Option<PathBuf>, // TODO: parse config from file
     intput: Vec<PathBuf>,
 }
 
@@ -29,7 +31,7 @@ fn main() {
         eprintln!("Can't write multiple output to single file");
         return;
     }
-    let cg = CodeGenContext::new(opt.compile.clone()).unwrap();
+    let cg = CodeGenContext::new(opt.compile.clone(), opt.codegen.clone()).unwrap();
     if opt.intput.is_empty() {
         use clap::CommandFactory;
         CliOptions::command().print_help().unwrap();

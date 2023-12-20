@@ -32,6 +32,7 @@ impl Module {
         let llvm_ctx = inkwell::context::Context::create();
         let (module, metadata_buf) = wasm_llvm::CodeGenContext::parse_raw(
             unsafe { std::mem::transmute(&llvm_ctx) },
+            wasm_llvm::ParsedCodeGenOptions::default(),
             "jit_module".to_string(),
             binary.as_ref(),
         )
@@ -82,9 +83,11 @@ impl Module {
             Library::JITLibrary(lib) => {
                 let module = inkwell::module::Module::try_from(lib.module)
                     .map_err(|e| Box::new(Error::JITError { msg: e.to_string() }))?;
-                let opt = wasm_llvm::CompileOptions::default();
-                let code_gen_ctx = wasm_llvm::CodeGenContext::new(opt)
-                    .map_err(|e| Box::new(Error::JITError { msg: e.to_string() }))?;
+                let code_gen_ctx = wasm_llvm::CodeGenContext::new(
+                    wasm_llvm::CompileOptions::default(),
+                    wasm_llvm::CodeGenOptions::default(),
+                )
+                .map_err(|e| Box::new(Error::JITError { msg: e.to_string() }))?;
                 code_gen_ctx
                     .run_on(&module)
                     .map_err(|e| Box::new(Error::JITError { msg: e.to_string() }))?;

@@ -347,6 +347,7 @@ impl InstanceInner {
                             native_call: addr,
                             vmctx: self.vmctx(),
                             type_index: import_func.type_index,
+                            caller: self.vmctx(),
                         }
                     }
                     ImportFuncLinkage::FuncRef => {
@@ -362,6 +363,7 @@ impl InstanceInner {
                 native_call: func.addr,
                 vmctx: self.vmctx(),
                 type_index: func.type_index,
+                caller: self.vmctx(),
             }
         }
     }
@@ -451,6 +453,7 @@ impl InstanceInner {
         match ty.linkage {
             ImportFuncLinkage::Address => {
                 debug_assert_eq!(self.vmctx(), func.vmctx);
+                debug_assert_eq!(self.vmctx(), func.caller);
                 let addr: *mut NonNull<c_void> = self.vmctx_plus_offset_mut(ty.offset);
                 addr.write(func.native_call)
             }
@@ -694,7 +697,8 @@ impl InstanceInner {
                         dst[idx].vmctx = self.vmctx();
                         dst[idx].native_call = self
                             .vmctx_plus_offset::<NonNull<c_void>>(func.offset)
-                            .read()
+                            .read();
+                        dst[idx].caller = self.vmctx();
                     }
                     ImportFuncLinkage::FuncRef => {
                         dst[idx] = self.vmctx_plus_offset::<VMFuncRef>(func.offset).read()
@@ -705,6 +709,7 @@ impl InstanceInner {
                 dst[idx].type_index = func.type_index;
                 dst[idx].vmctx = self.vmctx();
                 dst[idx].native_call = func.addr;
+                dst[idx].caller = self.vmctx();
             }
         }
         Ok(())
@@ -1049,7 +1054,6 @@ impl<T> MemPtr<T> {
     }
 }
 
-// TODO: add another field to this. make sure size is 4*usize, align is usize
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
 pub struct VMFuncRef {
@@ -1057,30 +1061,26 @@ pub struct VMFuncRef {
     /// Pointer to function
     pub native_call: NonNull<c_void>,
     // ABI: pointer
-    /// Pointer to VMContext
+    /// Pointer to VMContext/VMArrayCallContext/VMNativeCallContext
     pub vmctx: *mut VMContext,
     // ABI: u32
     /// type index for this function.
     ///
     /// use u32::MAX as invalid value
+    /// index is from caller's module
     pub type_index: u32,
+    // ABI: pointer
+    /// Pointer to caller's VMContext
+    pub caller: *mut VMContext,
 }
 
 impl VMFuncRef {
     pub unsafe fn ty(&self) -> *const FuncType {
+        debug_assert!(!self.caller.is_null());
         unsafe {
-            if InstanceInner::is_vmctx(self.vmctx.cast()) {
-                return InstanceInner::from_vmctx(self.vmctx, |inst| {
-                    &inst.module.metadata().func_types[self.type_index as usize] as *const FuncType
-                });
-            }
-            if VMArrayCallContext::is_vmctx(self.vmctx.cast()) {
-                let vm_array_call = self.vmctx.cast::<VMArrayCallContext>().as_ref().unwrap();
-                return InstanceInner::from_vmctx(vm_array_call.vmctx, |inst| {
-                    &inst.module.metadata().func_types[self.type_index as usize] as *const FuncType
-                });
-            }
-            unreachable!()
+            return InstanceInner::from_vmctx(self.caller, |inst| {
+                &inst.module.metadata().func_types[self.type_index as usize] as *const FuncType
+            });
         }
     }
 
@@ -1095,9 +1095,14 @@ impl VMFuncRef {
     pub const fn null() -> Self {
         VMFuncRef {
             native_call: NonNull::dangling(),
-            vmctx: core::ptr::null_mut(),
+            vmctx: null_mut(),
             type_index: u32::MAX,
+            caller: null_mut(),
         }
+    }
+
+    pub fn is_null(&self) -> bool {
+        self.vmctx.is_null()
     }
 
     pub unsafe fn is_wasm_function(&self) -> bool {
@@ -1157,30 +1162,52 @@ impl VMFuncRef {
         }
         Ok(())
     }
+
+    pub fn drop_manually(&mut self) {
+        unsafe {
+            if self.is_array_call_function() {
+                let _ = Box::from_raw(VMArrayCall::from_vmctx(self.vmctx.cast()));
+            }
+        }
+    }
 }
 
 #[repr(C)]
 pub struct VMArrayCall {
     // stored in store
-    func: &'static (dyn Any + Send + Sync),
+    pub array_call:
+        &'static (dyn Fn(*mut VMContext, *mut ValRaw) -> Result<()> + Send + Sync + 'static),
     padding: usize,
     magic: usize,
-    ctx: VMArrayCallContext,
+    pub ctx: VMArrayCallContext,
 }
 
 impl VMArrayCall {
-    pub fn new(func: &'static (dyn Any + Send + Sync), ctx: VMArrayCallContext) -> Self {
-        Self {
-            func,
+    pub fn new(
+        array_call: &'static (dyn Fn(*mut VMContext, *mut ValRaw) -> Result<()>
+                      + Send
+                      + Sync
+                      + 'static),
+        ctx: VMArrayCallContext,
+    ) -> Box<Self> {
+        Box::new(Self {
+            array_call,
             padding: 0,
             magic: MAGIC_ARRAY_CALL,
             ctx,
-        }
+        })
+    }
+    pub fn into_vmctx(self: Box<Self>) -> *mut VMContext {
+        let ptr = Box::leak(self);
+        (&mut ptr.ctx) as *mut VMArrayCallContext as *mut VMContext
+    }
+    pub unsafe fn from_vmctx(vmctx: *mut VMArrayCallContext) -> *mut VMArrayCall {
+        let offset = offset_of!(VMArrayCall, ctx);
+        vmctx.cast::<u8>().sub(offset).cast::<VMArrayCall>()
     }
 }
 
 // keep align same as VMContext
-// keep layout same as VMFuncRef
 #[derive(Debug, Clone)]
 #[repr(C, align(16))]
 pub struct VMArrayCallContext {
@@ -1190,11 +1217,6 @@ pub struct VMArrayCallContext {
     // ABI: pointer
     /// Pointer to VMContext
     pub vmctx: *mut VMContext,
-    // ABI: u32
-    /// type index for this function.
-    ///
-    /// use u32::MAX as invalid value
-    pub type_index: u32,
 }
 
 impl VMArrayCallContext {

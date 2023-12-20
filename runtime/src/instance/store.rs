@@ -86,6 +86,9 @@ impl<T> Drop for Store<T> {
                     ExternDefinedItem::Memory(m) => {
                         self.inner.arena.memories[m.0 as usize].drop_manually(&engine)
                     }
+                    ExternDefinedItem::Func(f) => {
+                        self.inner.arena.funcs[f.0 as usize].drop_manually()
+                    }
                 }
             }
             for inst in &mut self.inner.arena.instances {
@@ -132,6 +135,7 @@ enum ExternDefinedItem {
     Global(ArenaIdx),
     Memory(ArenaIdx),
     Table(ArenaIdx),
+    Func(ArenaIdx),
 }
 
 pub struct Stored<T> {

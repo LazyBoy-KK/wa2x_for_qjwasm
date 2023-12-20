@@ -11,13 +11,15 @@ use core::{
 
 use super::*;
 use crate::{
-    instance::inner::VMArrayCall, AsContext, AsContextMut, Error, FuncType, Result, VMContext,
-    VMFuncRef, Val,
+    instance::inner::{VMArrayCall, VMArrayCallContext},
+    module::ValRaw,
+    AsContext, AsContextMut, Error, FuncType, Result, VMContext, VMFuncRef, Val,
 };
 
 pub enum StoredFuncRef {
     HostArrayCall {
-        array_call: Box<dyn Any + Send + Sync + 'static>,
+        array_call: Box<dyn Fn(*mut VMContext, *mut ValRaw) -> Result<()>>,
+        trampoline: unsafe extern "C-unwind" fn(*mut VMArrayCallContext, *mut ValRaw),
         ty: FuncType,
     },
     HostNativeCall {
@@ -30,9 +32,15 @@ pub enum StoredFuncRef {
 impl StoredFuncRef {
     fn ty(&self) -> FuncType {
         match self {
-            Self::HostArrayCall { array_call, ty } => ty.clone(),
-            Self::HostNativeCall { native_call, ty } => ty.clone(),
+            Self::HostArrayCall { ty, .. } => ty.clone(),
+            Self::HostNativeCall { ty, .. } => ty.clone(),
             Self::Wasm(func) => unsafe { func.ty().read() },
+        }
+    }
+    pub(crate) fn drop_manually(&mut self) {
+        match self {
+            Self::Wasm(func) => func.drop_manually(),
+            _ => {}
         }
     }
 }
@@ -63,13 +71,60 @@ pub struct Func(pub(crate) Stored<StoredFuncRef>);
 
 impl Func {
     pub fn new<T>(
-        mut store: impl AsContextMut<Data = T>,
+        store: impl AsContextMut<Data = T>,
         ty: FuncType,
         func: impl Fn(Caller<'_, T>, &[Val], &mut [Val]) -> Result<()> + Send + Sync + 'static,
     ) -> Self {
-        let new = Box::new(func);
+        unsafe {
+            let ty1 = ty.clone();
+            Func::new_unchecked(store, ty1, move|mut caller, values| {
+                let params_len = ty.params().len();
+                let results_len = ty.results().len();
+                let mut buf = Vec::with_capacity(params_len + results_len);
+                for (idx, ty) in ty.params().into_iter().enumerate() {
+                    buf.push(values[idx].get_val(*ty));
+                }
+                buf.extend(core::iter::repeat(Val::I32(0)).take(results_len));
+                let (params, results) = buf.split_at_mut(params_len);
+                func(caller.sub_caller(), params, results)?;
+                for (idx, ty) in ty.results().into_iter().enumerate() {
+                    if results[idx].ty() != *ty {
+                        return Error::type_mismatch();
+                    }
+                    values[idx] = results[idx].into_raw();
+                }
+                Ok(())
+            })
+        }
+    }
+
+    pub unsafe fn new_unchecked<T>(
+        mut store: impl AsContextMut<Data = T>,
+        ty: FuncType,
+        func: impl Fn(Caller<'_, T>, &mut [ValRaw]) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        let len = ty.params().len().max(ty.results().len());
+        let func = move |caller_vmctx, values: *mut ValRaw| {
+            let values = core::slice::from_raw_parts_mut(values, len);
+            Caller::<T>::with(caller_vmctx, |mut caller| func(caller.sub_caller(), values))
+        };
+        let array_call: Box<dyn Fn(*mut VMContext, *mut ValRaw) -> Result<()>> = Box::new(func);
+
+        unsafe extern "C-unwind" fn array_call_trampoline<T>(
+            func: *mut VMArrayCallContext,
+            params: *mut ValRaw,
+        ) {
+            let func = VMArrayCall::from_vmctx(func).as_ref().unwrap();
+            let array_call = func.array_call;
+            let vmctx = func.ctx.vmctx;
+            if let Err(e) = array_call(vmctx, params) {
+                crate::panic_any(e)
+            }
+        }
+
         let func = StoredFuncRef::HostArrayCall {
-            array_call: Box::new(func),
+            array_call,
+            trampoline: array_call_trampoline::<T>,
             ty,
         };
         Self::from_raw(&mut store.as_context_mut().0.arena, func)
@@ -121,15 +176,20 @@ impl Func {
         }
         match &store[self.0] {
             StoredFuncRef::Wasm(f) => unsafe { f.call_unchecked(&ty, params, results) },
-            StoredFuncRef::HostArrayCall { array_call, ty } => {
-                if let Some(func) = array_call
-                    .downcast_ref::<Box<dyn Fn(Caller<'_, T>, &[Val], &mut [Val]) -> Result<()>>>()
-                {
-                    let caller = store.0.arena.get_default_instance();
-                    unsafe {
-                        Caller::with(caller, |caller| func(caller, params, results))?;
-                    }
-                }
+            StoredFuncRef::HostArrayCall {
+                array_call,
+                trampoline,
+                ty,
+            } => {
+                todo!();
+                // if let Some(func) = array_call
+                //     .downcast_ref::<Box<dyn Fn(Caller<'_, T>, &[Val], &mut [Val]) -> Result<()>>>()
+                // {
+                //     let caller = store.0.arena.get_default_instance();
+                //     unsafe {
+                //         Caller::with(caller, |caller| func(caller, params, results))?;
+                //     }
+                // }
                 Ok(())
             }
             _ => todo!("typed func"),

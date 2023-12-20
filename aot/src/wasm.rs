@@ -5,7 +5,7 @@ use color_eyre::{eyre::bail, Result};
 use inkwell::context::Context as LLVMContext;
 use wasmparser::{Encoding, Parser, Payload, RecGroup, TableInit, TypeRef};
 
-use crate::{module::Linkage, ModuleContext, VMContextMode};
+use crate::{driver::ParsedCodeGenOptions, module::Linkage, ModuleContext, VMContextMode};
 
 pub struct CoreWasmContext<'wasm> {
     llvm: ModuleContext<'wasm>,
@@ -16,9 +16,13 @@ pub struct CoreWasmContext<'wasm> {
 }
 
 impl<'wasm> CoreWasmContext<'wasm> {
-    pub fn new(llvm_ctx: &'wasm LLVMContext, module_name: String) -> Self {
+    pub fn new(
+        llvm_ctx: &'wasm LLVMContext,
+        opt: ParsedCodeGenOptions,
+        module_name: String,
+    ) -> Self {
         Self {
-            llvm: ModuleContext::new(llvm_ctx, module_name),
+            llvm: ModuleContext::new(llvm_ctx, opt, module_name),
             encoding: wasm_encoder::Module::new(),
             func_count: 0,
             global_count: 0,
