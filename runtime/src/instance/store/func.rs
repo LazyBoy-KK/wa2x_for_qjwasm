@@ -103,19 +103,20 @@ impl Func {
         ty: FuncType,
         func: impl Fn(Caller<'_, T>, &mut [ValRaw]) -> Result<()> + Send + Sync + 'static,
     ) -> Self {
+        type ArrayCall = dyn Fn(*mut VMContext, *mut ValRaw) -> Result<()>;
         let len = ty.params().len().max(ty.results().len());
         let func = move |caller_vmctx, values: *mut ValRaw| {
             let values = core::slice::from_raw_parts_mut(values, len);
             Caller::<T>::with(caller_vmctx, |mut caller| func(caller.sub_caller(), values))
         };
-        let array_call: Box<dyn Fn(*mut VMContext, *mut ValRaw) -> Result<()>> = Box::new(func);
+        let array_call: Box<ArrayCall> = Box::new(func);
 
         unsafe extern "C-unwind" fn array_call_trampoline<T>(
             func: *mut VMArrayCallContext,
             params: *mut ValRaw,
         ) {
             let func = VMArrayCall::from_vmctx(func).as_ref().unwrap();
-            let array_call = func.array_call;
+            let array_call = core::mem::transmute::<_, &ArrayCall>(func.array_call);
             let vmctx = func.ctx.vmctx;
             if let Err(e) = array_call(vmctx, params) {
                 crate::panic_any(e)

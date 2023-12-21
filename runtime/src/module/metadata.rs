@@ -10,7 +10,11 @@ use crate::*;
 
 impl Metadata {
     /// parse metadata from wasm encoding binary, ignore code section
-    pub(crate) fn parse_section(&mut self, payload: Payload<'static>) -> Result<()> {
+    pub(crate) fn parse_section(
+        &mut self,
+        engine: &Engine,
+        payload: Payload<'static>,
+    ) -> Result<()> {
         match payload {
             Payload::Version { num, encoding, .. } => match encoding {
                 Encoding::Module => {}
@@ -33,6 +37,7 @@ impl Metadata {
                 }
             }
             Payload::ImportSection(imports) => {
+                let force_linkage = engine.config().force_linkage;
                 for import in imports {
                     let import = import.context(BinarySnafu)?;
                     match import.ty {
@@ -87,10 +92,15 @@ impl Metadata {
                                 index: self.offsets.import_funcs.len() as u32,
                                 ty: ExternalKind::Func,
                             });
+                            let linkage = if let Some(linkage) = force_linkage {
+                                linkage
+                            } else {
+                                ImportFuncLinkage::from_module_name(import.module)
+                            };
                             let import_func = ImportFunc {
                                 type_index: idx,
                                 offset: 0,
-                                linkage: ImportFuncLinkage::from_module_name(import.module),
+                                linkage,
                             };
                             self.offsets.import_funcs.push(import_func);
                         }

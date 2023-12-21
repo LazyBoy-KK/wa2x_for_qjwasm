@@ -7,7 +7,7 @@ use std::{ffi::c_void, mem::ManuallyDrop, path::Path, ptr::NonNull, sync::Arc};
 
 use wasm_llvm::inkwell;
 
-use super::{Library, ModuleInner};
+use super::{ImportFuncLinkage, Library, ModuleInner};
 use crate::{module::Module, Engine, Error, ExternalKind, Result};
 
 pub(crate) struct JITLibrary {
@@ -26,13 +26,28 @@ impl Drop for JITLibrary {
     }
 }
 
+impl Into<wasm_llvm::Linkage> for ImportFuncLinkage {
+    fn into(self) -> wasm_llvm::Linkage {
+        match self {
+            ImportFuncLinkage::Address => wasm_llvm::Linkage::Address,
+            ImportFuncLinkage::FuncRef => wasm_llvm::Linkage::FuncRef,
+            #[cfg(feature = "plt_import")]
+            ImportFuncLinkage::GOT => wasm_llvm::Linkage::GOT,
+        }
+    }
+}
+
 impl Module {
     // accept wasm
     pub fn from_binary(engine: &Engine, binary: impl AsRef<[u8]>) -> Result<Module> {
         let llvm_ctx = inkwell::context::Context::create();
+        let mut opt = wasm_llvm::ParsedCodeGenOptions::default();
+        if let Some(linkage) = engine.config().force_linkage {
+            opt.force_linkage = Some(linkage.into());
+        }
         let (module, metadata_buf) = wasm_llvm::CodeGenContext::parse_raw(
             unsafe { std::mem::transmute(&llvm_ctx) },
-            wasm_llvm::ParsedCodeGenOptions::default(),
+            opt,
             "jit_module".to_string(),
             binary.as_ref(),
         )
@@ -83,11 +98,13 @@ impl Module {
             Library::JITLibrary(lib) => {
                 let module = inkwell::module::Module::try_from(lib.module)
                     .map_err(|e| Box::new(Error::JITError { msg: e.to_string() }))?;
-                let code_gen_ctx = wasm_llvm::CodeGenContext::new(
-                    wasm_llvm::CompileOptions::default(),
-                    wasm_llvm::CodeGenOptions::default(),
-                )
-                .map_err(|e| Box::new(Error::JITError { msg: e.to_string() }))?;
+                let mut opt = wasm_llvm::CodeGenOptions::default();
+                if let Some(linkage) = self.engine().config().force_linkage {
+                    opt.force_linkage = Some(linkage.into());
+                }
+                let code_gen_ctx =
+                    wasm_llvm::CodeGenContext::new(wasm_llvm::CompileOptions::default(), opt)
+                        .map_err(|e| Box::new(Error::JITError { msg: e.to_string() }))?;
                 code_gen_ctx
                     .run_on(&module)
                     .map_err(|e| Box::new(Error::JITError { msg: e.to_string() }))?;

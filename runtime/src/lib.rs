@@ -30,7 +30,7 @@ use builtin::TrapEnum;
 pub use engine::{Config, Engine};
 pub use instance::*;
 pub use module::{
-    ExportType, ExternType, GlobalType, ImportType, MemoryType, Module, Mutability, TableType, Val,
+    ExportType, ExternType, GlobalType, ImportType, MemoryType, Module, Mutability, TableType, Val, ImportFuncLinkage
 };
 use snafu::prelude::*;
 pub(crate) use unwind::{catch_unwind, panic_any};

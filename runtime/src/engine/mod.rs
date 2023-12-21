@@ -6,7 +6,7 @@ use core::num::NonZeroU32;
 #[cfg(feature = "std")]
 use std::path::PathBuf;
 
-use crate::Result;
+use crate::{Result, module::ImportFuncLinkage};
 
 mod memory;
 
@@ -26,6 +26,8 @@ pub struct Config {
     pub(crate) cache: PathBuf,
     #[cfg(feature = "external_aot")]
     pub aot_compiler: PathBuf,
+    #[cfg(any(feature = "jit", feature = "external_aot"))]
+    pub force_linkage: Option<ImportFuncLinkage>
 }
 
 #[derive(Clone)]

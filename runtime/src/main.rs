@@ -142,6 +142,7 @@ fn main() {
     {
         config.aot_compiler = std::path::PathBuf::from("wasm-llvm");
     }
+    config.force_linkage = Some(runtime::ImportFuncLinkage::FuncRef);
     let engine = Engine::new(config).unwrap();
     let wasi = runtime::wasi::WasiState::new();
     let mut store = Store::new(&engine, wasi);

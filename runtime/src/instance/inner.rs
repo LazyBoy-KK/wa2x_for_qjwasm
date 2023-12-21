@@ -1175,8 +1175,7 @@ impl VMFuncRef {
 #[repr(C)]
 pub struct VMArrayCall {
     // stored in store
-    pub array_call:
-        &'static (dyn Fn(*mut VMContext, *mut ValRaw) -> Result<()> + Send + Sync + 'static),
+    pub array_call: &'static (dyn Any + Send + Sync + 'static),
     padding: usize,
     magic: usize,
     pub ctx: VMArrayCallContext,
@@ -1184,10 +1183,7 @@ pub struct VMArrayCall {
 
 impl VMArrayCall {
     pub fn new(
-        array_call: &'static (dyn Fn(*mut VMContext, *mut ValRaw) -> Result<()>
-                      + Send
-                      + Sync
-                      + 'static),
+        array_call: &'static (dyn Any + Send + Sync + 'static),
         ctx: VMArrayCallContext,
     ) -> Box<Self> {
         Box::new(Self {

@@ -18,7 +18,7 @@ mod wasm;
 
 pub use driver::{
     CodeGenContext, CodeGenOptions, CompileOptions, EnvOs, Format, MemoryMode,
-    ParsedCodeGenOptions, PointerWidth, VMContextMode,
+    ParsedCodeGenOptions, PointerWidth, VMContextMode, Linkage
 };
 use function::{BlockFrameItem, BlockInstType, FrameValue, FunctionContext};
 pub use inkwell;
@@ -78,7 +78,7 @@ struct VMContext<'ctx> {
     /// * import: `unsafe extern "C-unwind" fn(*mut VMArrayCallContext, *mut ValRaw)`
     array_call_trampoline_ty: FunctionType<'ctx>,
     array_call_context: StructType<'ctx>,
-    force_funcref: bool,
+    force_linkage: Option<Linkage>,
     vmctx_mode: VMContextMode,
     memory_mode: MemoryMode,
     pointer_width: PointerWidth,
@@ -101,7 +101,7 @@ impl<'ctx> VMContext<'ctx> {
             funcref: ctx.opaque_struct_type("VMFuncRef"),
             array_call_trampoline_ty,
             array_call_context: ctx.opaque_struct_type("VMArrayCallContext"),
-            force_funcref: opt.force_funcref,
+            force_linkage: opt.force_linkage,
             vmctx_mode: opt.vmctx_mode,
             memory_mode: opt.memory_mode,
             pointer_width: opt.pointer_width,
@@ -190,8 +190,11 @@ impl<'ctx> ModuleContext<'ctx> {
 
     fn import_function_linkage(&self, module: &'ctx str) -> Linkage {
         let is_wasi = module == "wasi_snapshot_preview1";
+        if let Some(linkage) = self.vmctx.force_linkage {
+            return linkage;
+        }
         if self.vmctx.vmctx_mode == VMContextMode::FirstParam {
-            if is_wasi && !self.vmctx.force_funcref {
+            if is_wasi {
                 Linkage::Address
             } else {
                 Linkage::FuncRef

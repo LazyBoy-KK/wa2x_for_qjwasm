@@ -81,6 +81,14 @@ impl Module {
         let mut output_path = file.as_ref().to_path_buf();
         output_path.set_extension(std::env::consts::DLL_EXTENSION);
         cmd.arg(file.as_ref()).arg("-o").arg(&output_path);
+        if let Some(linkage) = engine.config().force_linkage {
+            match linkage {
+                ImportFuncLinkage::Address => cmd.arg("--force-linkage=address"),
+                ImportFuncLinkage::FuncRef => cmd.arg("--force-linkage=func-ref"),
+                #[cfg(feature = "plt_import")]
+                ImportFuncLinkage::GOT => cmd.arg("--force-linkage=got"),
+            };
+        }
         let output = cmd.output().context(IOSnafu)?;
         ensure!(
             output.status.success(),
@@ -244,12 +252,12 @@ impl Module {
     }
 
     pub(crate) fn from_wasm_metadata_bytes(
-        _engine: &Engine,
+        engine: &Engine,
         bytes: &'static [u8],
     ) -> Result<Metadata> {
         let mut metadata = Metadata::default();
         for payload in Parser::new(0).parse_all(bytes) {
-            metadata.parse_section(payload.context(BinarySnafu)?)?;
+            metadata.parse_section(engine, payload.context(BinarySnafu)?)?;
         }
         Ok(metadata)
     }

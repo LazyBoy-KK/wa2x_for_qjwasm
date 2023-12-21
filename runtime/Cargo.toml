@@ -76,7 +76,7 @@ features = [
 optional = true
 
 [features]
-default = ["std", "external_aot", "wat", "mmap", "wasi", "libloading", "elf_loader"]
+default = ["std", "external_aot", "wat", "mmap", "wasi", "libloading"]
 
 # parse wat
 wat = ["dep:wat", "wasm-llvm?/wat"]
