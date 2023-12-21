@@ -4,6 +4,14 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-runtime = { path = "../runtime" }
 color-eyre = "0.6"
-wast = "63"
+wast = "67"
+
+[dependencies.runtime]
+path = "../runtime"
+default-features = false
+features = ["std", "wat", "mmap", "wasi", "libloading", "jit"]
+
+[dependencies.wasm-llvm]
+path = "../aot"
+features = ["prefer-dynamic"]

@@ -4,8 +4,8 @@ use color_eyre::{
     Result,
 };
 use runtime::{
-    Config, Engine, Global, GlobalType, Instance, Linker, Memory, MemoryType, Module, RefType,
-    Store, TableType, Val, ValType, Table, Mutability,
+    Config, Engine, FuncType, Global, GlobalType, Instance, Linker, Memory, MemoryType, Module,
+    Mutability, RefType, Store, Table, TableType, Val, ValType,
 };
 use std::{fs, path::Path};
 use wast::{
@@ -49,7 +49,7 @@ impl WastInterpreter {
 
     fn register_handler(&mut self, name: &str, module: Option<&str>) -> Result<()> {
         match module {
-            Some(alias) => self.linker.alias_module(alias, name),
+            Some(alias) => self.linker.alias_module(alias, name)?,
             None => {
                 let instance = self
                     .current
@@ -57,9 +57,10 @@ impl WastInterpreter {
                     .clone();
                 self.linker
                     .instance(&mut self.store, name, instance)
-                    .map(|_| {})
+                    .map(|_| {})?;
             }
         }
+        Ok(())
     }
 
     fn assert_unlinkable(&mut self, module: Wat, expected: &str) -> Result<()> {
@@ -101,7 +102,7 @@ impl WastInterpreter {
         let func = match module {
             Some(module) => self
                 .linker
-                .get(&mut self.store, module, invoke.name)
+                .get(module, invoke.name)
                 .map(|ext| {
                     ext.into_func()
                         .ok_or_else(|| anyhow!("no exported function {module}.{name}"))
@@ -156,7 +157,7 @@ impl WastInterpreter {
 
     fn get_handler(&mut self, module: Option<&str>, global: &str) -> Result<Global> {
         let res = if let Some(name) = module {
-            let data = self.linker.get(&mut self.store, name, global);
+            let data = self.linker.get(name, global);
             if let Some(data) = data {
                 data.into_global()
                     .ok_or_else(|| anyhow!("global {name}.{global} not found"))?
@@ -396,6 +397,8 @@ impl WastInterpreter {
                     &mut err_info,
                     &mut pass,
                 )?,
+                WastDirective::Thread(thread) => todo!("native thread spawn is WIP"),
+                WastDirective::Wait { span, thread } => todo!("native thread spawn is WIP"),
             }
         }
         Ok((err_info, filename, pass, total))
@@ -431,7 +434,7 @@ fn record_err(
 fn convert_heap_ty(ty: HeapType) -> Val {
     match ty {
         // HeapType::Extern => Val::ExternRef(None),
-        // HeapType::Func => Val::FuncRef(None),
+        HeapType::Func => Val::FuncRef(None),
         _ => unreachable!(),
     }
 }
@@ -446,6 +449,7 @@ fn map_wast_arg_core_to_runtime_val(arg: WastArgCore) -> Val {
         WastArgCore::V128(_) => todo!(),
         WastArgCore::RefNull(ty) => convert_heap_ty(ty),
         WastArgCore::RefExtern(x) => todo!("ref"),
+        WastArgCore::RefHost(x) => todo!("ref"),
     }
 }
 
@@ -485,11 +489,10 @@ fn check_result(result: &Val, answer: &WastRetCore) -> Result<()> {
                 if result.ty() != ValType::Ref(RefType::FUNCREF) {
                     bail!("expected Funcref, found {}", result.ty());
                 }
-                todo!()
-                // let val = result.funcref().unwrap();
-                // if val.is_some() {
-                //     bail!("expected null func reference");
-                // }
+                let val = result.funcref().unwrap();
+                if val.is_some() {
+                    bail!("expected null func reference");
+                }
             }
             Some(HeapType::Extern) => {
                 if result.ty() != ValType::Ref(RefType::EXTERNREF) {
@@ -624,15 +627,15 @@ pub fn init_spectest(mut store: &mut Store<()>, linker: &mut Linker<()>) -> Resu
     // define global
     let global_ty = GlobalType::new(ValType::I32, Mutability::Const);
     let global = Global::new(&mut store, global_ty, Val::I32(666))?;
-    linker.define(&mut store, "spectest", "global_i32", global)?;
+    linker.define("spectest", "global_i32", global)?;
 
     let global_ty = GlobalType::new(ValType::I64, Mutability::Const);
     let global = Global::new(&mut store, global_ty, Val::I64(666))?;
-    linker.define(&mut store, "spectest", "global_i64", global)?;
+    linker.define("spectest", "global_i64", global)?;
 
     let global_ty = GlobalType::new(ValType::F32, Mutability::Const);
     let global = Global::new(&mut store, global_ty, Val::F32(f32::from_bits(0x4426_8000)))?;
-    linker.define(&mut store, "spectest", "global_f32", global)?;
+    linker.define("spectest", "global_f32", global)?;
 
     let global_ty = GlobalType::new(ValType::F64, Mutability::Const);
     let global = Global::new(
@@ -640,32 +643,85 @@ pub fn init_spectest(mut store: &mut Store<()>, linker: &mut Linker<()>) -> Resu
         global_ty,
         Val::F64(f64::from_bits(0x4084_d000_0000_0000)),
     )?;
-    linker.define(&mut store, "spectest", "global_f64", global)?;
+    linker.define("spectest", "global_f64", global)?;
 
     // define table
     let table_ty = TableType::new(RefType::FUNCREF, 10, Some(20));
     let table = Table::new(&mut store, table_ty, Val::FuncRef(None))?;
-    linker.define(&mut store, "spectest", "table", table)?;
+    linker.define("spectest", "table", table)?;
 
     // define memory
     let memory_ty = MemoryType::new(1, Some(2));
     let memory = Memory::new(&mut store, memory_ty)?;
-    linker.define(&mut store, "spectest", "memory", memory)?;
+    linker.define("spectest", "memory", memory)?;
 
     // define func
-    linker.func_wrap("spectest", "print", || {})?;
-    linker.func_wrap("spectest", "print_i32", |x: i32| {
-        println!("{x}:i32");
-    })?;
-    linker.func_wrap("spectest", "print_i64", |x: i64| println!("{x}:i64"))?;
-    linker.func_wrap("spectest", "print_f32", |x: f32| println!("{x}:f32"))?;
-    linker.func_wrap("spectest", "print_f64", |x: f64| println!("{x}:f64"))?;
-    linker.func_wrap("spectest", "print_i32_f32", |x: i32, y: f32| {
-        println!("{x}:i32 {y}:f32")
-    })?;
-    linker.func_wrap("spectest", "print_f64_f64", |x: f64, y: f64| {
-        println!("{x}:f64 {y}:f64")
-    })?;
-
+    linker.func_new(
+        &mut store,
+        "spectest",
+        "print",
+        FuncType::new([], []),
+        |_, _, _| Ok(()),
+    )?;
+    linker.func_new(
+        &mut store,
+        "spectest",
+        "print_i32",
+        FuncType::new([ValType::I32], []),
+        |caller, params, results| {
+            println!("i32:{:?}", params[0].i32());
+            Ok(())
+        },
+    )?;
+    linker.func_new(
+        &mut store,
+        "spectest",
+        "print_i64",
+        FuncType::new([ValType::I64], []),
+        |caller, params, results| {
+            println!("i64:{:?}", params[0].i64());
+            Ok(())
+        },
+    )?;
+    linker.func_new(
+        &mut store,
+        "spectest",
+        "print_f32",
+        FuncType::new([ValType::F32], []),
+        |caller, params, results| {
+            println!("f32:{:?}", params[0].f32());
+            Ok(())
+        },
+    )?;
+    linker.func_new(
+        &mut store,
+        "spectest",
+        "print_f64",
+        FuncType::new([ValType::F64], []),
+        |caller, params, results| {
+            println!("f64:{:?}", params[0].f64());
+            Ok(())
+        },
+    )?;
+    linker.func_new(
+        &mut store,
+        "spectest",
+        "print_i32_f32",
+        FuncType::new([ValType::I32, ValType::F32], []),
+        |caller, params, results| {
+            println!("i32:{:?} f32:{:?}", params[0].i32(), params[1].f32());
+            Ok(())
+        },
+    )?;
+    linker.func_new(
+        &mut store,
+        "spectest",
+        "print_f64_f64",
+        FuncType::new([ValType::F64, ValType::F64], []),
+        |caller, params, results| {
+            println!("f64:{:?} f64:{:?}", params[0].f64(), params[1].f64());
+            Ok(())
+        },
+    )?;
     Ok(())
 }

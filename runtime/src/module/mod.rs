@@ -605,7 +605,7 @@ impl Val {
         {I64, i64, i64, unwrap_i64, get_i64_unchecked},
         {F32, f32, f32, unwrap_f32, get_f32_unchecked},
         {F64, f64, f64, unwrap_f64, get_f64_unchecked},
-        {FuncRef, Option<Func>, func, unwrap_func, get_func_unchecked}
+        {FuncRef, Option<Func>, funcref, unwrap_func, get_func_unchecked}
     }
 
     pub fn zero(ty: ValType) -> Val {

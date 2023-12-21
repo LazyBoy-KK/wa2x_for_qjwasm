@@ -150,14 +150,26 @@ impl<T> Linker<T> {
         todo!()
     }
 
-    // TODO: dynamic link
     pub fn instance(
         &mut self,
-        store: impl AsContextMut<Data = T>,
+        mut store: impl AsContextMut<Data = T>,
         module_name: &str,
         instance: Instance,
     ) -> Result<&mut Self> {
-        todo!()
+        let mut store = store.as_context_mut();
+        let exports = instance
+            .exports(&mut store)
+            .map(|e| {
+                (
+                    self.import_key(module_name, Some(e.name())),
+                    e.into_extern(),
+                )
+            })
+            .collect::<Vec<_>>();
+        for (key, export) in exports {
+            self.insert(key, export)?;
+        }
+        Ok(self)
     }
 
     // TODO: dynamic link

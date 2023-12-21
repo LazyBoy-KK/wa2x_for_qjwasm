@@ -158,7 +158,7 @@ impl Func {
         store[self.0].ty()
     }
 
-    // TODO: typed func
+    // TODO: typed func/arrray call func
     pub fn call<T>(
         &self,
         mut store: impl AsContextMut<Data = T>,

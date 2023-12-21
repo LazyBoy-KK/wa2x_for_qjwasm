@@ -462,7 +462,7 @@ pub struct Table(Stored<VMTableInstance>);
 impl Table {
     pub fn new(mut store: impl AsContextMut, ty: TableType, init: Val) -> Result<Self> {
         let store = store.as_context_mut();
-        let init = init.func().ok_or_else(|| Box::new(Error::TypeMismatch))?;
+        let init = init.funcref().ok_or_else(|| Box::new(Error::TypeMismatch))?;
         let func = match init {
             Some(init) => VMFuncRef::from_func(&mut store.0.arena, init)?,
             None => VMFuncRef::null(),
@@ -502,7 +502,7 @@ impl Table {
     #[inline]
     pub fn set(&self, mut store: impl AsContextMut, index: u32, val: Val) -> Result<()> {
         let mut store = store.as_context_mut();
-        let val = val.func().ok_or_else(|| Box::new(Error::TypeMismatch))?;
+        let val = val.funcref().ok_or_else(|| Box::new(Error::TypeMismatch))?;
         let func = match val {
             Some(val) => VMFuncRef::from_func(&mut store.0.arena, val)?,
             None => VMFuncRef::null(),
@@ -519,7 +519,7 @@ impl Table {
     #[inline]
     pub fn grow(&self, mut store: impl AsContextMut, delta: u32, init: Val) -> Result<u32> {
         let mut store = store.as_context_mut();
-        let init = init.func().ok_or_else(|| Box::new(Error::TypeMismatch))?;
+        let init = init.funcref().ok_or_else(|| Box::new(Error::TypeMismatch))?;
         let func = match init {
             Some(init) => VMFuncRef::from_func(&mut store.0.arena, init)?,
             None => VMFuncRef::null(),
@@ -553,7 +553,7 @@ impl Table {
     #[inline]
     pub fn fill(&self, mut store: impl AsContextMut, dst: u32, val: Val, len: u32) -> Result<()> {
         let mut store = store.as_context_mut();
-        let val = val.func().ok_or_else(|| Box::new(Error::TypeMismatch))?;
+        let val = val.funcref().ok_or_else(|| Box::new(Error::TypeMismatch))?;
         let func = match val {
             Some(val) => VMFuncRef::from_func(&mut store.0.arena, val)?,
             None => VMFuncRef::null(),
@@ -562,7 +562,7 @@ impl Table {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Instance(Stored<InstanceHandle>);
 
 impl Instance {
@@ -606,7 +606,8 @@ impl Instance {
         if module.metadata().imports.len() != imports.len() {
             return Error::unresolved_import();
         }
-        for (import, item) in imports.into_iter().zip(&module.metadata().imports) {
+        let mut imports = imports.to_owned();
+        for (import, item) in imports.iter_mut().zip(&module.metadata().imports) {
             match item.ty {
                 ExternalKind::Global => {
                     let global = import
@@ -650,7 +651,7 @@ impl Instance {
                             if type_check {
                                 module.type_check(&ty, import_ty.type_index)?;
                                 if import_ty.linkage != ImportFuncLinkage::FuncRef {
-                                    return Error::type_mismatch()
+                                    return Error::type_mismatch();
                                 }
                             }
                             func.type_index = import_ty.type_index;
@@ -676,7 +677,7 @@ impl Instance {
                             if type_check {
                                 module.type_check(ty, import_ty.type_index)?;
                                 if import_ty.linkage != ImportFuncLinkage::FuncRef {
-                                    return Error::type_mismatch()
+                                    return Error::type_mismatch();
                                 }
                             }
                             let ctx = VMArrayCallContext {
@@ -690,12 +691,18 @@ impl Instance {
                             let trampoline = module.metadata().trampoline.w2a
                                 [import_ty.type_index as usize]
                                 .unwrap();
-                            VMFuncRef {
+                            let funcref = VMFuncRef {
                                 native_call: trampoline,
                                 vmctx,
                                 type_index: import_ty.type_index,
                                 caller: inst.vmctx(),
-                            }
+                            };
+                            let new_func = Func::from_raw(store, StoredFuncRef::Wasm(funcref));
+                            store
+                                .externs
+                                .push(ExternDefinedItem::Func(new_func.0.index));
+                            *import = Extern::Func(new_func);
+                            funcref
                         }
                     };
                     inst.init_import_func(import_ty, func);
@@ -723,7 +730,7 @@ impl Instance {
         let exports_len = module.metadata().exports.len();
         Ok(InstanceHandle {
             instance: SendSyncPtr::new(instance),
-            imports: imports.to_owned(),
+            imports,
             exports: vec![None; exports_len],
         })
     }
@@ -831,8 +838,17 @@ impl Instance {
                 }
             }
             ExternalKind::Func => {
-                let func = inner.get_func(item.index);
-                Extern::Func(Func::from_raw(store, StoredFuncRef::Wasm(func)))
+                if (item.index as usize) < inner.offsets().import_funcs.len() {
+                    let ext = instance
+                        .imports
+                        .iter()
+                        .filter(|i| matches!(i, Extern::Func(_)))
+                        .nth(item.index as usize);
+                    ext.unwrap().to_owned()
+                } else {
+                    let func = inner.get_func(item.index);
+                    Extern::Func(Func::from_raw(store, StoredFuncRef::Wasm(func)))
+                }
             }
             ExternalKind::Tag => todo!("wasm exception"),
         }
