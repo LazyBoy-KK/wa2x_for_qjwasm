@@ -12,6 +12,8 @@ use crate::{
     ImportType, Instance, Module, Result, Val,
 };
 
+use super::IntoFunc;
+
 // vendor from wasmtime 12.0
 // commit de4ede08265e8e984a8fd34be5c0986e13b646b0
 #[derive(Clone)]
@@ -114,7 +116,7 @@ impl<T> Linker<T> {
         idx
     }
 
-    // TODO: remove store usage
+    // TODO: remove store usage: HostFunc
     pub fn func_new(
         &mut self,
         store: impl AsContextMut<Data = T>,
@@ -127,7 +129,7 @@ impl<T> Linker<T> {
         self.define(module, name, func)
     }
 
-    // TODO: remove store usage
+    // TODO: remove store usage: HostFunc
     pub unsafe fn func_new_unchecked(
         &mut self,
         store: impl AsContextMut<Data = T>,
@@ -140,14 +142,16 @@ impl<T> Linker<T> {
         self.define(module, name, func)
     }
 
-    // TODO: typed func
+    // TODO: remove store usage: HostFunc
     pub fn func_wrap<Params, Args>(
         &mut self,
+        store: impl AsContextMut<Data = T>,
         module: &str,
         name: &str,
-        func: (),
+        func: impl IntoFunc<T, Params, Args>,
     ) -> Result<&mut Self> {
-        todo!()
+        let func = Func::wrap(store, func);
+        self.define(module, name, func)
     }
 
     pub fn instance(
@@ -170,16 +174,6 @@ impl<T> Linker<T> {
             self.insert(key, export)?;
         }
         Ok(self)
-    }
-
-    // TODO: dynamic link
-    pub fn module(
-        &mut self,
-        store: impl AsContextMut<Data = T>,
-        module_name: &str,
-        module: &Module,
-    ) -> Result<&mut Self> {
-        todo!()
     }
 
     pub fn alias(

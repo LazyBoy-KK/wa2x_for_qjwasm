@@ -79,7 +79,7 @@ impl Module {
                 metadata,
                 library: super::Library::JITLibrary(JITLibrary {
                     _llvm_ctx: llvm_ctx,
-                    module: module.as_mut_ptr(),
+                    module: module.into_raw(),
                     _execution_engine: ManuallyDrop::new(unsafe {
                         std::mem::transmute(execution_engine)
                     }),
@@ -96,8 +96,7 @@ impl Module {
                 msg: "Module created from aot file can't be seralized again".to_owned(),
             })),
             Library::JITLibrary(lib) => {
-                let module = inkwell::module::Module::try_from(lib.module)
-                    .map_err(|e| Box::new(Error::JITError { msg: e.to_string() }))?;
+                let module = unsafe { inkwell::module::Module::new(lib.module) };
                 let mut opt = wasm_llvm::CodeGenOptions::default();
                 if let Some(linkage) = self.engine().config().force_linkage {
                     opt.force_linkage = Some(linkage.into());
