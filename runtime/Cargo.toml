@@ -76,7 +76,7 @@ features = [
 optional = true
 
 [features]
-default = ["std", "external_aot", "wat", "mmap", "wasi", "libloading"]
+default = ["std", "jit", "force-dynamic", "target-all", "wat", "mmap", "wasi", "libloading"]
 
 # parse wat
 wat = ["dep:wat", "wasm-llvm?/wat"]
@@ -106,3 +106,20 @@ fde-gnu-eh-frame-hdr = ["unwinding?/fde-gnu-eh-frame-hdr"]
 elf_loader = ["dep:elf","dep:phf","dep:gimli"]
 # TODO: plt
 plt_import = []
+
+prefer-dynamic = ["wasm-llvm?/prefer-dynamic"]
+force-dynamic = ["wasm-llvm?/force-dynamic"]
+prefer-static = ["wasm-llvm?/prefer-static"]
+force-static = ["wasm-llvm?/force-static"]
+no-llvm-linking = ["wasm-llvm?/no-llvm-linking"]
+no-libffi-linking = ["wasm-llvm?/no-libffi-linking"]
+target-x86 = ["wasm-llvm?/target-x86"]
+target-arm = ["wasm-llvm?/target-arm"]
+target-aarch64 = ["wasm-llvm?/target-aarch64"]
+target-riscv = ["wasm-llvm?/target-riscv"]
+target-all = [
+    "target-x86",
+    "target-arm",
+    "target-aarch64",
+    "target-riscv",
+]

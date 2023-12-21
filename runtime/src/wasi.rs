@@ -35,7 +35,7 @@ pub struct WasiState {
 }
 
 impl WasiState {
-	#[cfg(feature="std")]
+    #[cfg(feature = "std")]
     pub fn new() -> Self {
         Self {
             args: env::args().collect(),
@@ -43,7 +43,7 @@ impl WasiState {
             now: Instant::now(),
         }
     }
-	#[cfg(not(feature="std"))]
+    #[cfg(not(feature = "std"))]
     pub fn new() -> Self {
         Self {
             args: vec![],

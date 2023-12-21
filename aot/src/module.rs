@@ -4,7 +4,7 @@
 use inkwell::{context::Context as LLVMContext, values::FunctionValue};
 use wasmparser::{FuncType, ValType};
 
-use crate::{function::FrameValue, driver::Linkage};
+use crate::{driver::Linkage, function::FrameValue};
 
 pub(crate) const VMFUNCREF_NATIVE_CALL: u32 = 0;
 pub(crate) const VMFUNCREF_VMCTX: u32 = 1;

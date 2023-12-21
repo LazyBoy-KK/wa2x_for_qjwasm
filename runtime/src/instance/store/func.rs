@@ -77,7 +77,7 @@ impl Func {
     ) -> Self {
         unsafe {
             let ty1 = ty.clone();
-            Func::new_unchecked(store, ty1, move|mut caller, values| {
+            Func::new_unchecked(store, ty1, move |mut caller, values| {
                 let params_len = ty.params().len();
                 let results_len = ty.results().len();
                 let mut buf = Vec::with_capacity(params_len + results_len);

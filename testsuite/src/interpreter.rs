@@ -24,6 +24,8 @@ pub struct WastInterpreter {
 impl WastInterpreter {
     pub fn new() -> Result<Self> {
         let mut config = Config::default();
+        // config.aot_compiler = std::path::PathBuf::from("wasm-llvm");
+        config.force_linkage = Some(runtime::ImportFuncLinkage::FuncRef);
         let engine = Engine::new(config)?;
         let store = Store::new(&engine, ());
         let mut linker = Linker::new(&engine);

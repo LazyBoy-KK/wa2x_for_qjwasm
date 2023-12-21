@@ -21,8 +21,8 @@ mod types;
 
 pub use context::*;
 pub use func::*;
-pub use types::*;
 pub use linker::*;
+pub use types::*;
 
 use super::{VMGlobalInstance, VMMemoryInstance};
 use crate::{Engine, GlobalType, MemoryType, VMTableInstance, Val};

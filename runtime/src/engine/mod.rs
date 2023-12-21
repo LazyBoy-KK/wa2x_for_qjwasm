@@ -6,13 +6,13 @@ use core::num::NonZeroU32;
 #[cfg(feature = "std")]
 use std::path::PathBuf;
 
-use crate::{Result, module::ImportFuncLinkage};
+use crate::{module::ImportFuncLinkage, Result};
 
 mod memory;
 
-pub(crate) use memory::PAGE_SIZE;
 #[cfg(target_pointer_width = "64")]
 pub(crate) use memory::MAX_MEM;
+pub(crate) use memory::PAGE_SIZE;
 
 #[derive(Default, Debug)]
 pub struct Config {
@@ -27,7 +27,7 @@ pub struct Config {
     #[cfg(feature = "external_aot")]
     pub aot_compiler: PathBuf,
     #[cfg(any(feature = "jit", feature = "external_aot"))]
-    pub force_linkage: Option<ImportFuncLinkage>
+    pub force_linkage: Option<ImportFuncLinkage>,
 }
 
 #[derive(Clone)]

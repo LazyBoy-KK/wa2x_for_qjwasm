@@ -113,7 +113,11 @@ impl Module {
     }
 
     pub(crate) fn type_check(&self, ty: &FuncType, index: u32) -> Result<()> {
-        let res =self.metadata().func_types.get(index as usize).map(|t| t == ty);
+        let res = self
+            .metadata()
+            .func_types
+            .get(index as usize)
+            .map(|t| t == ty);
         if res != Some(true) {
             Error::type_mismatch()
         } else {
@@ -548,7 +552,7 @@ macro_rules! val_raw_enum_impl {
 }
 
 impl ValRaw {
-    val_raw_enum_impl!{
+    val_raw_enum_impl! {
         {i32, i32, get_i32_unchecked},
         {i64, i64, get_i64_unchecked},
         {f32, f32, get_f32_unchecked},

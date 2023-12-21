@@ -18,7 +18,7 @@ extern "C" {
     static mut __wa2x_memory_end: u8;
 }
 
-#[cfg(not(feature="mmap"))]
+#[cfg(not(feature = "mmap"))]
 // TODO: replace this with once_cell?
 static MEM_USED: AtomicBool = AtomicBool::new(false);
 
@@ -47,7 +47,7 @@ impl Engine {
         let size = NonZeroUsize::new(new as usize * PAGE_SIZE).unwrap();
         let wasm_memory_end = &__wa2x_memory_end as *const u8;
         if (size.get() as isize) > wasm_memory_end.offset_from(memory.data_ptr().cast_const()) {
-			return Error::memory_overflow();
+            return Error::memory_overflow();
         }
         memory.set_page_num(new);
         Ok(current)

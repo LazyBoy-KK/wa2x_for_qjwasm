@@ -6,14 +6,10 @@ use core::{ffi::c_void, ptr::NonNull};
 #[cfg(feature = "std")]
 use std::{ffi::OsStr, path::Path};
 
-#[cfg(all(unix, feature = "libloading"))]
-use libloading::os::unix::Library;
-#[cfg(all(windows, feature = "libloading"))]
-use libloading::os::windows::Library;
 use wasmparser::Parser;
 
 use crate::{engine::Engine, module::*};
-pub(crate) const METADATA_SYMBOL_NAME: &[u8] = b"__wasm";
+pub(crate) const METADATA_SYMBOL_NAME: &str = "__wasm";
 pub(crate) const WASM_MAGIC: u32 = u32::from_le_bytes([b'\0', b'a', b's', b'm']);
 pub(crate) const ELF_MAGIC: u32 = u32::from_le_bytes([0x7fu8, b'E', b'L', b'F']);
 const MACHO_MAGIC: u32 = 0xfeedfacf;
@@ -21,6 +17,54 @@ const PE_MAGIC: u16 = u16::from_le_bytes([b'M', b'Z']);
 
 #[cfg(all(feature = "jit", feature = "external_aot"))]
 compile_error!("feature \"jit\" and \"external_aot\" can't be both enabled for this crate.");
+
+pub trait LibraryLoader {
+    fn get_sym(&self, symbol: &str) -> Result<NonNull<c_void>>;
+    fn get_metadata(&self) -> Result<&'static [u8]> {
+        unsafe {
+            let section_ptr = self
+                .get_sym(METADATA_SYMBOL_NAME)?
+                .as_ptr()
+                .cast::<*const u32>();
+            let length_ptr = section_ptr.read();
+            let meta_ptr = length_ptr.offset(1);
+            let magic = meta_ptr.read();
+            if magic != WASM_MAGIC {
+                return Error::unknown_format();
+            }
+            let slice =
+                std::slice::from_raw_parts(meta_ptr as *const u8, length_ptr.read() as usize);
+            Ok(slice)
+        }
+    }
+}
+
+#[cfg(feature = "libloading")]
+impl LibraryLoader for AOTLibrary {
+    fn get_sym(&self, symbol: &str) -> Result<NonNull<c_void>> {
+        let sym = unsafe { self.get::<*mut c_void>(symbol.as_bytes()) }.context(LibloadingSnafu)?;
+        Ok(NonNull::new(*sym).unwrap())
+    }
+}
+
+impl LibraryLoader for Library {
+    fn get_sym(&self, symbol: &str) -> Result<NonNull<c_void>> {
+        match self {
+            #[cfg(feature = "libloading")]
+            Library::AOTLibrary(l) => l.get_sym(symbol),
+            #[cfg(feature = "jit")]
+            Library::JITLibrary(l) => l.get_sym(symbol),
+        }
+    }
+    fn get_metadata(&self) -> Result<&'static [u8]> {
+        match self {
+            #[cfg(feature = "libloading")]
+            Library::AOTLibrary(l) => l.get_metadata(),
+            #[cfg(feature = "jit")]
+            Library::JITLibrary(l) => l.get_metadata(),
+        }
+    }
+}
 
 impl Module {
     // accept wasm and wat(optional)
@@ -174,26 +218,18 @@ impl Module {
     // accept aot file only
     #[cfg(feature = "libloading")]
     pub unsafe fn from_aot_file(engine: &Engine, path: impl AsRef<Path>) -> Result<Module> {
-        let lib = Self::load_library(path.as_ref())?;
-        let metadata = unsafe {
-            let section_ptr = lib
-                .get::<*const u32>(METADATA_SYMBOL_NAME)
-                .context(LibloadingSnafu)?;
-            let length_ptr = *section_ptr;
-            let meta_ptr = length_ptr.offset(1);
-            let magic = *meta_ptr;
-            if magic != WASM_MAGIC {
-                return Error::unknown_format();
-            }
-            std::slice::from_raw_parts(meta_ptr as *const u8, *length_ptr as usize)
-        };
-        let mut metadata = Self::from_wasm_metadata_bytes(engine, metadata)?;
+        let library = Library::AOTLibrary(Self::load_library(path.as_ref())?);
+        Self::load_from_library(engine, library)
+    }
+
+    pub fn load_from_library(engine: &Engine, library: Library) -> Result<Module> {
+        let mut metadata = Self::from_wasm_metadata_bytes(engine, library.get_metadata()?)?;
         let base = metadata.offsets.import_funcs.len();
         for (i, funcs) in metadata.funcs.iter_mut().enumerate() {
             let func_index = base + i;
             let name = format!("func{}\0", func_index);
-            if let Ok(func_addr) = unsafe { lib.get::<*mut c_void>(name.as_bytes()) } {
-                funcs.addr = NonNull::new(*func_addr).unwrap();
+            if let Ok(func_addr) = unsafe { library.get_sym(&name) } {
+                funcs.addr = func_addr;
             } else {
                 return Err(Box::new(Error::SymbolMissing {
                     symbol: name,
@@ -203,29 +239,17 @@ impl Module {
         }
         for i in 0..metadata.func_types.len() {
             let a2w_name = format!("wa2xatow{}", i);
-            if let Ok(func_addr) = unsafe { lib.get::<*mut c_void>(a2w_name.as_bytes()) } {
-                metadata
-                    .trampoline
-                    .a2w
-                    .push(Some(NonNull::new(*func_addr).unwrap()));
-            } else {
-                metadata.trampoline.a2w.push(None);
-            }
+            let func_addr = unsafe { library.get_sym(&a2w_name) }.ok();
+            metadata.trampoline.a2w.push(func_addr);
             let w2a_name = format!("wa2xwtoa{}", i);
-            if let Ok(func_addr) = unsafe { lib.get::<*mut c_void>(w2a_name.as_bytes()) } {
-                metadata
-                    .trampoline
-                    .w2a
-                    .push(Some(NonNull::new(*func_addr).unwrap()));
-            } else {
-                metadata.trampoline.w2a.push(None);
-            }
+            let func_addr = unsafe { library.get_sym(&w2a_name) }.ok();
+            metadata.trampoline.w2a.push(func_addr);
         }
         metadata.offsets.fill_offset();
         Ok(Module {
             inner: Arc::new(ModuleInner {
                 engine: engine.clone(),
-                library: super::Library::AOTLibrary(lib),
+                library,
                 metadata,
             }),
         })
@@ -238,16 +262,16 @@ impl Module {
     }
 
     #[cfg(all(unix, feature = "libloading"))]
-    pub(crate) fn load_library(path: impl AsRef<OsStr>) -> Result<Library> {
+    pub(crate) fn load_library(path: impl AsRef<OsStr>) -> Result<AOTLibrary> {
         use libloading::os::unix::{RTLD_LOCAL, RTLD_NOW};
-        let lib =
-            unsafe { Library::open(Some(path), RTLD_NOW | RTLD_LOCAL) }.context(LibloadingSnafu)?;
+        let lib = unsafe { AOTLibrary::open(Some(path), RTLD_NOW | RTLD_LOCAL) }
+            .context(LibloadingSnafu)?;
         Ok(lib)
     }
 
     #[cfg(all(windows, feature = "libloading"))]
-    pub(crate) fn load_library(path: impl AsRef<OsStr>) -> Result<Library> {
-        let lib = unsafe { Library::new(dylib) }?;
+    pub(crate) fn load_library(path: impl AsRef<OsStr>) -> Result<AOTLibrary> {
+        let lib = unsafe { AOTLibrary::new(dylib) }.context(LibloadingSnafu)?;
         Ok(lib)
     }
 

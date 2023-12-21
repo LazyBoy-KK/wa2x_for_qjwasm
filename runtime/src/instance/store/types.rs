@@ -462,7 +462,9 @@ pub struct Table(Stored<VMTableInstance>);
 impl Table {
     pub fn new(mut store: impl AsContextMut, ty: TableType, init: Val) -> Result<Self> {
         let store = store.as_context_mut();
-        let init = init.funcref().ok_or_else(|| Box::new(Error::TypeMismatch))?;
+        let init = init
+            .funcref()
+            .ok_or_else(|| Box::new(Error::TypeMismatch))?;
         let func = match init {
             Some(init) => VMFuncRef::from_func(&mut store.0.arena, init)?,
             None => VMFuncRef::null(),
@@ -519,7 +521,9 @@ impl Table {
     #[inline]
     pub fn grow(&self, mut store: impl AsContextMut, delta: u32, init: Val) -> Result<u32> {
         let mut store = store.as_context_mut();
-        let init = init.funcref().ok_or_else(|| Box::new(Error::TypeMismatch))?;
+        let init = init
+            .funcref()
+            .ok_or_else(|| Box::new(Error::TypeMismatch))?;
         let func = match init {
             Some(init) => VMFuncRef::from_func(&mut store.0.arena, init)?,
             None => VMFuncRef::null(),

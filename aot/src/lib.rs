@@ -8,6 +8,7 @@
 
 use std::{cell::OnceCell, collections::HashMap};
 
+pub use color_eyre::eyre::Report as Error;
 use color_eyre::eyre::{anyhow, bail, ensure, ContextCompat, Result};
 
 mod driver;
@@ -17,8 +18,8 @@ mod utils;
 mod wasm;
 
 pub use driver::{
-    CodeGenContext, CodeGenOptions, CompileOptions, EnvOs, Format, MemoryMode,
-    ParsedCodeGenOptions, PointerWidth, VMContextMode, Linkage
+    CodeGenContext, CodeGenOptions, CompileOptions, EnvOs, Format, Linkage, MemoryMode,
+    ParsedCodeGenOptions, PointerWidth, VMContextMode,
 };
 use function::{BlockFrameItem, BlockInstType, FrameValue, FunctionContext};
 pub use inkwell;

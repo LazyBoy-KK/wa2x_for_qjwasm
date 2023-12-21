@@ -1,0 +1,1400 @@
+fn jit::<impl at runtime/src/module/jit.rs:40:1: 40:12>::from_binary(_1: &engine::Engine, _2: impl AsRef<[u8]>) -> std::result::Result<module::Module, std::boxed::Box<Error>> {
+    debug engine => _1;
+    debug binary => _2;
+    let mut _0: std::result::Result<module::Module, std::boxed::Box<Error>>;
+    let _3: wasm_llvm::inkwell::context::Context;
+    let mut _5: isize;
+    let mut _7: std::option::Option<wasm_llvm::Linkage>;
+    let mut _8: wasm_llvm::Linkage;
+    let mut _11: std::ops::ControlFlow<std::result::Result<std::convert::Infallible, std::boxed::Box<Error>>, (wasm_llvm::inkwell::module::Module<'_>, std::vec::Vec<u8>)>;
+    let mut _12: std::result::Result<(wasm_llvm::inkwell::module::Module<'_>, std::vec::Vec<u8>), std::boxed::Box<Error>>;
+    let mut _13: std::result::Result<(wasm_llvm::inkwell::module::Module<'_>, std::vec::Vec<u8>), eyre::Report>;
+    let mut _14: &wasm_llvm::inkwell::context::Context;
+    let mut _15: wasm_llvm::ParsedCodeGenOptions;
+    let mut _16: std::string::String;
+    let _17: &str;
+    let _18: &[u8];
+    let mut _19: &impl AsRef<[u8]>;
+    let mut _20: isize;
+    let mut _22: &[u8];
+    let mut _23: &std::vec::Vec<u8>;
+    let mut _25: std::ops::ControlFlow<std::result::Result<std::convert::Infallible, std::boxed::Box<Error>>, module::Metadata>;
+    let mut _26: std::result::Result<module::Metadata, std::boxed::Box<Error>>;
+    let mut _27: isize;
+    let mut _31: std::ops::ControlFlow<std::result::Result<std::convert::Infallible, std::boxed::Box<Error>>, wasm_llvm::inkwell::execution_engine::ExecutionEngine<'_>>;
+    let mut _32: std::result::Result<wasm_llvm::inkwell::execution_engine::ExecutionEngine<'_>, std::boxed::Box<Error>>;
+    let mut _33: std::result::Result<wasm_llvm::inkwell::execution_engine::ExecutionEngine<'_>, wasm_llvm::inkwell::support::LLVMString>;
+    let mut _34: &wasm_llvm::inkwell::module::Module<'_>;
+    let mut _35: isize;
+    let mut _39: &std::vec::Vec<module::ImportFunc>;
+    let mut _40: std::iter::Enumerate<std::slice::IterMut<'_, module::InternalFunc>>;
+    let mut _41: std::slice::IterMut<'_, module::InternalFunc>;
+    let mut _42: &mut std::vec::Vec<module::InternalFunc>;
+    let mut _44: std::option::Option<(usize, &mut module::InternalFunc)>;
+    let mut _45: &mut std::iter::Enumerate<std::slice::IterMut<'_, module::InternalFunc>>;
+    let mut _46: isize;
+    let mut _52: std::fmt::Arguments<'_>;
+    let mut _53: &[&str];
+    let mut _54: &[core::fmt::rt::Argument<'_>];
+    let mut _55: &[core::fmt::rt::Argument<'_>; 1];
+    let _56: [core::fmt::rt::Argument<'_>; 1];
+    let mut _57: core::fmt::rt::Argument<'_>;
+    let mut _58: &usize;
+    let mut _59: std::result::Result<usize, wasm_llvm::inkwell::execution_engine::FunctionLookupError>;
+    let mut _60: &wasm_llvm::inkwell::execution_engine::ExecutionEngine<'_>;
+    let _61: &str;
+    let mut _62: &std::string::String;
+    let mut _63: isize;
+    let mut _66: std::ptr::NonNull<std::ffi::c_void>;
+    let mut _67: std::option::Option<std::ptr::NonNull<std::ffi::c_void>>;
+    let mut _68: std::boxed::Box<Error>;
+    let mut _69: Error;
+    let mut _70: std::string::String;
+    let _71: ();
+    let mut _72: &mut module::VMOffsets;
+    let mut _74: module::jit::JITLibrary;
+    let mut _75: wasm_llvm::inkwell::context::Context;
+    let mut _76: *mut wasm_llvm::llvm_sys::LLVMModule;
+    let mut _77: wasm_llvm::inkwell::module::Module<'_>;
+    let mut _78: std::mem::ManuallyDrop<wasm_llvm::inkwell::execution_engine::ExecutionEngine<'_>>;
+    let mut _79: wasm_llvm::inkwell::execution_engine::ExecutionEngine<'_>;
+    let mut _80: std::vec::Vec<u8>;
+    let mut _81: module::Module;
+    let mut _82: std::sync::Arc<module::ModuleInner>;
+    let mut _83: module::ModuleInner;
+    let mut _84: engine::Engine;
+    let mut _85: module::Metadata;
+    let mut _86: module::Library;
+    let mut _88: bool;
+    let mut _89: bool;
+    let mut _90: bool;
+    let mut _91: bool;
+    let mut _92: bool;
+    let mut _93: bool;
+    let mut _94: bool;
+    let mut _95: bool;
+    scope 1 {
+        debug llvm_ctx => _3;
+        let mut _4: wasm_llvm::ParsedCodeGenOptions;
+        scope 2 {
+            debug opt => _4;
+            let _9: wasm_llvm::inkwell::module::Module<'_>;
+            let _10: std::vec::Vec<u8>;
+            let _21: std::result::Result<std::convert::Infallible, std::boxed::Box<Error>>;
+            let _174: wasm_llvm::inkwell::module::Module<'_>;
+            let _175: std::vec::Vec<u8>;
+            scope 3 {
+                debug linkage => _6;
+                let _6: module::ImportFuncLinkage;
+                scope 37 (inlined engine::Engine::config) {
+                    debug self => _1;
+                    let mut _96: &std::sync::Arc<engine::EngineInner>;
+                    scope 38 (inlined <Arc<EngineInner> as Deref>::deref) {
+                        debug self => _96;
+                        scope 39 (inlined Arc::<EngineInner>::inner) {
+                            debug self => _96;
+                            let mut _97: &std::ptr::NonNull<alloc::sync::ArcInner<engine::EngineInner>>;
+                            scope 40 {
+                                scope 41 (inlined std::ptr::NonNull::<alloc::sync::ArcInner<EngineInner>>::as_ref::<'_>) {
+                                    debug self => _97;
+                                    let _98: *const alloc::sync::ArcInner<engine::EngineInner>;
+                                    let mut _99: *mut alloc::sync::ArcInner<engine::EngineInner>;
+                                    let mut _100: std::ptr::NonNull<alloc::sync::ArcInner<engine::EngineInner>>;
+                                    scope 42 {
+                                        scope 43 (inlined std::ptr::NonNull::<alloc::sync::ArcInner<EngineInner>>::as_ptr) {
+                                            debug self => _100;
+                                            let mut _101: *const alloc::sync::ArcInner<engine::EngineInner>;
+                                        }
+                                        scope 44 (inlined ptr::mut_ptr::<impl *mut alloc::sync::ArcInner<EngineInner>>::cast_const) {
+                                            debug self => _99;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                scope 45 (inlined jit::<impl Into<wasm_llvm::Linkage> for module::ImportFuncLinkage>::into) {
+                    debug self => _6;
+                    let mut _102: isize;
+                }
+            }
+            scope 4 {
+                debug module => _9;
+                debug metadata_buf => _10;
+                scope 10 {
+                    debug metadata_slice => _22;
+                    let mut _24: module::Metadata;
+                    let _28: std::result::Result<std::convert::Infallible, std::boxed::Box<Error>>;
+                    let _29: module::Metadata;
+                    scope 12 {
+                        debug metadata => _24;
+                        let _30: wasm_llvm::inkwell::execution_engine::ExecutionEngine<'_>;
+                        let _36: std::result::Result<std::convert::Infallible, std::boxed::Box<Error>>;
+                        let _37: wasm_llvm::inkwell::execution_engine::ExecutionEngine<'_>;
+                        scope 17 {
+                            debug execution_engine => _30;
+                            let _38: usize;
+                            scope 22 {
+                                debug base => _38;
+                                let mut _43: std::iter::Enumerate<std::slice::IterMut<'_, module::InternalFunc>>;
+                                let _73: module::Library;
+                                scope 23 {
+                                    debug iter => _43;
+                                    let _47: usize;
+                                    let _48: &mut module::InternalFunc;
+                                    scope 24 {
+                                        debug i => _47;
+                                        debug funcs => _48;
+                                        let _49: usize;
+                                        scope 25 {
+                                            debug func_index => _49;
+                                            let _50: std::string::String;
+                                            let _51: std::string::String;
+                                            let mut _87: &[&str; 2];
+                                            scope 26 {
+                                                debug name => _50;
+                                                scope 28 {
+                                                    debug func_addr => _64;
+                                                    let _64: usize;
+                                                    let _65: *mut std::ffi::c_void;
+                                                    scope 29 {
+                                                        debug func_addr => _65;
+                                                        scope 142 (inlined std::ptr::NonNull::<c_void>::new) {
+                                                            debug ptr => _65;
+                                                            let mut _164: std::ptr::NonNull<std::ffi::c_void>;
+                                                            scope 143 {
+                                                                scope 150 (inlined std::ptr::NonNull::<c_void>::new_unchecked) {
+                                                                    debug ptr => _65;
+                                                                    let mut _168: *const std::ffi::c_void;
+                                                                    scope 151 {
+                                                                        scope 152 (inlined std::ptr::NonNull::<T>::new_unchecked::runtime::<c_void>) {
+                                                                            debug ptr => _65;
+                                                                            scope 153 (inlined ptr::mut_ptr::<impl *mut c_void>::is_null) {
+                                                                                debug self => _65;
+                                                                                let mut _169: *mut u8;
+                                                                                scope 154 {
+                                                                                    scope 155 (inlined ptr::mut_ptr::<impl *mut T>::is_null::runtime_impl) {
+                                                                                        debug ptr => _169;
+                                                                                        scope 156 (inlined ptr::mut_ptr::<impl *mut u8>::addr) {
+                                                                                            debug self => _169;
+                                                                                            scope 157 {
+                                                                                                scope 158 (inlined ptr::mut_ptr::<impl *mut u8>::cast::<()>) {
+                                                                                                    debug self => _169;
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            scope 144 (inlined ptr::mut_ptr::<impl *mut c_void>::is_null) {
+                                                                debug self => _65;
+                                                                let mut _165: *mut u8;
+                                                                scope 145 {
+                                                                    scope 146 (inlined ptr::mut_ptr::<impl *mut T>::is_null::runtime_impl) {
+                                                                        debug ptr => _165;
+                                                                        let mut _166: usize;
+                                                                        scope 147 (inlined ptr::mut_ptr::<impl *mut u8>::addr) {
+                                                                            debug self => _165;
+                                                                            let mut _167: *mut ();
+                                                                            scope 148 {
+                                                                                scope 149 (inlined ptr::mut_ptr::<impl *mut u8>::cast::<()>) {
+                                                                                    debug self => _165;
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        scope 159 (inlined #[track_caller] std::option::Option::<std::ptr::NonNull<c_void>>::unwrap) {
+                                                            debug self => _67;
+                                                            let mut _170: isize;
+                                                            let mut _171: !;
+                                                            scope 160 {
+                                                                debug val => _66;
+                                                            }
+                                                        }
+                                                    }
+                                                    scope 126 (inlined <std::string::String as Deref>::deref) {
+                                                        debug self => _62;
+                                                        let mut _152: &[u8];
+                                                        let mut _153: &std::vec::Vec<u8>;
+                                                        scope 127 {
+                                                            scope 128 (inlined <std::vec::Vec<u8> as Deref>::deref) {
+                                                                debug self => _153;
+                                                                let mut _154: *const u8;
+                                                                let mut _155: usize;
+                                                                scope 129 {
+                                                                    scope 130 (inlined std::vec::Vec::<u8>::as_ptr) {
+                                                                        debug self => _153;
+                                                                        let mut _156: *mut u8;
+                                                                        let mut _157: &alloc::raw_vec::RawVec<u8>;
+                                                                        scope 131 (inlined alloc::raw_vec::RawVec::<u8>::ptr) {
+                                                                            debug self => _157;
+                                                                            let mut _159: std::ptr::NonNull<u8>;
+                                                                            scope 132 (inlined Unique::<u8>::as_ptr) {
+                                                                                debug ((self: Unique<u8>).0: std::ptr::NonNull<u8>) => _159;
+                                                                                debug ((self: Unique<u8>).1: std::marker::PhantomData<u8>) => const PhantomData::<u8>;
+                                                                                scope 133 (inlined std::ptr::NonNull::<u8>::as_ptr) {
+                                                                                    debug self => _159;
+                                                                                    let mut _158: *const u8;
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    scope 134 (inlined std::slice::from_raw_parts::<'_, u8>) {
+                                                                        debug data => _154;
+                                                                        debug len => _155;
+                                                                        let _160: *const [u8];
+                                                                        scope 135 {
+                                                                            scope 136 (inlined slice_from_raw_parts::<u8>) {
+                                                                                debug data => _154;
+                                                                                debug len => _155;
+                                                                                let mut _161: *const ();
+                                                                                scope 137 (inlined ptr::const_ptr::<impl *const u8>::cast::<()>) {
+                                                                                    debug self => _154;
+                                                                                }
+                                                                                scope 138 (inlined std::ptr::from_raw_parts::<[u8]>) {
+                                                                                    debug data_address => _161;
+                                                                                    debug metadata => _155;
+                                                                                    let mut _162: std::ptr::metadata::PtrRepr<[u8]>;
+                                                                                    let mut _163: std::ptr::metadata::PtrComponents<[u8]>;
+                                                                                    scope 139 {
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            scope 140 (inlined from_utf8_unchecked) {
+                                                                debug v => _160;
+                                                                scope 141 {
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            scope 27 {
+                                                debug res => _51;
+                                            }
+                                            scope 123 (inlined core::fmt::rt::Argument::<'_>::new_display::<usize>) {
+                                                debug x => _58;
+                                                let mut _149: for<'a, 'b, 'c> fn(&'a usize, &'b mut std::fmt::Formatter<'c>) -> std::result::Result<(), std::fmt::Error>;
+                                                scope 124 (inlined core::fmt::rt::Argument::<'_>::new::<usize>) {
+                                                    debug x => _58;
+                                                    debug f => _149;
+                                                    let mut _150: for<'a, 'b, 'c> fn(&'a core::fmt::rt::Opaque, &'b mut std::fmt::Formatter<'c>) -> std::result::Result<(), std::fmt::Error>;
+                                                    let mut _151: &core::fmt::rt::Opaque;
+                                                    scope 125 {
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                scope 30 {
+                                    debug library => _73;
+                                    scope 162 (inlined <engine::Engine as Clone>::clone) {
+                                        debug self => _1;
+                                        let mut _172: std::sync::Arc<engine::EngineInner>;
+                                        let mut _173: &std::sync::Arc<engine::EngineInner>;
+                                    }
+                                }
+                                scope 31 {
+                                }
+                                scope 89 (inlined <std::vec::Vec<module::InternalFunc> as DerefMut>::deref_mut) {
+                                    debug self => _42;
+                                    let mut _130: *mut module::InternalFunc;
+                                    let mut _131: usize;
+                                    scope 90 {
+                                        scope 91 (inlined std::vec::Vec::<module::InternalFunc>::as_mut_ptr) {
+                                            debug self => _42;
+                                            let mut _132: &alloc::raw_vec::RawVec<module::InternalFunc>;
+                                            scope 92 (inlined alloc::raw_vec::RawVec::<module::InternalFunc>::ptr) {
+                                                debug self => _132;
+                                                let mut _134: std::ptr::NonNull<module::InternalFunc>;
+                                                scope 93 (inlined Unique::<module::InternalFunc>::as_ptr) {
+                                                    debug ((self: Unique<module::InternalFunc>).0: std::ptr::NonNull<module::InternalFunc>) => _134;
+                                                    debug ((self: Unique<module::InternalFunc>).1: std::marker::PhantomData<module::InternalFunc>) => const PhantomData::<module::InternalFunc>;
+                                                    scope 94 (inlined std::ptr::NonNull::<module::InternalFunc>::as_ptr) {
+                                                        debug self => _134;
+                                                        let mut _133: *const module::InternalFunc;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        scope 95 (inlined std::slice::from_raw_parts_mut::<'_, module::InternalFunc>) {
+                                            debug data => _130;
+                                            debug len => _131;
+                                            let mut _135: *mut [module::InternalFunc];
+                                            scope 96 {
+                                                scope 97 (inlined slice_from_raw_parts_mut::<module::InternalFunc>) {
+                                                    debug data => _130;
+                                                    debug len => _131;
+                                                    let mut _136: *mut ();
+                                                    scope 98 (inlined ptr::mut_ptr::<impl *mut module::InternalFunc>::cast::<()>) {
+                                                        debug self => _130;
+                                                    }
+                                                    scope 99 (inlined std::ptr::from_raw_parts_mut::<[module::InternalFunc]>) {
+                                                        debug data_address => _136;
+                                                        debug metadata => _131;
+                                                        let mut _137: std::ptr::metadata::PtrRepr<[module::InternalFunc]>;
+                                                        let mut _138: std::ptr::metadata::PtrComponents<[module::InternalFunc]>;
+                                                        let mut _139: *const ();
+                                                        scope 100 {
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                scope 101 (inlined core::slice::<impl [module::InternalFunc]>::iter_mut) {
+                                    debug self => _135;
+                                    scope 102 (inlined std::slice::IterMut::<'_, module::InternalFunc>::new) {
+                                        debug slice => _135;
+                                        let _140: *mut module::InternalFunc;
+                                        let mut _142: usize;
+                                        let mut _143: usize;
+                                        let mut _144: std::ptr::NonNull<module::InternalFunc>;
+                                        let mut _145: *mut module::InternalFunc;
+                                        scope 103 {
+                                            debug ptr => _140;
+                                            scope 104 {
+                                                let _141: *mut module::InternalFunc;
+                                                scope 105 {
+                                                    debug end_or_len => _141;
+                                                    scope 111 (inlined std::ptr::NonNull::<module::InternalFunc>::new_unchecked) {
+                                                        debug ptr => _140;
+                                                        let mut _147: *const module::InternalFunc;
+                                                        scope 112 {
+                                                            scope 113 (inlined std::ptr::NonNull::<T>::new_unchecked::runtime::<module::InternalFunc>) {
+                                                                debug ptr => _140;
+                                                                scope 114 (inlined ptr::mut_ptr::<impl *mut module::InternalFunc>::is_null) {
+                                                                    debug self => _140;
+                                                                    let mut _148: *mut u8;
+                                                                    scope 115 {
+                                                                        scope 116 (inlined ptr::mut_ptr::<impl *mut T>::is_null::runtime_impl) {
+                                                                            debug ptr => _148;
+                                                                            scope 117 (inlined ptr::mut_ptr::<impl *mut u8>::addr) {
+                                                                                debug self => _148;
+                                                                                scope 118 {
+                                                                                    scope 119 (inlined ptr::mut_ptr::<impl *mut u8>::cast::<()>) {
+                                                                                        debug self => _148;
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                scope 107 (inlined std::ptr::invalid_mut::<module::InternalFunc>) {
+                                                    debug addr => _142;
+                                                    scope 108 {
+                                                    }
+                                                }
+                                                scope 109 (inlined ptr::mut_ptr::<impl *mut module::InternalFunc>::add) {
+                                                    debug self => _140;
+                                                    debug count => _143;
+                                                    scope 110 {
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        scope 106 (inlined core::slice::<impl [module::InternalFunc]>::as_mut_ptr) {
+                                            debug self => _135;
+                                            let mut _146: *mut [module::InternalFunc];
+                                        }
+                                    }
+                                }
+                                scope 120 (inlined <std::slice::IterMut<'_, module::InternalFunc> as Iterator>::enumerate) {
+                                    debug self => _41;
+                                    scope 121 (inlined Enumerate::<std::slice::IterMut<'_, module::InternalFunc>>::new) {
+                                        debug iter => _41;
+                                    }
+                                }
+                                scope 122 (inlined <Enumerate<std::slice::IterMut<'_, module::InternalFunc>> as IntoIterator>::into_iter) {
+                                    debug self => _40;
+                                }
+                                scope 161 (inlined ManuallyDrop::<ExecutionEngine<'_>>::new) {
+                                    debug value => _79;
+                                }
+                            }
+                            scope 85 (inlined std::vec::Vec::<module::ImportFunc>::len) {
+                                debug self => _39;
+                            }
+                        }
+                        scope 18 {
+                            debug residual => _36;
+                            scope 19 {
+                                scope 86 (inlined #[track_caller] <std::result::Result<module::Module, std::boxed::Box<Error>> as FromResidual<std::result::Result<Infallible, std::boxed::Box<Error>>>>::from_residual) {
+                                    debug residual => _36;
+                                    let _129: std::boxed::Box<Error>;
+                                    scope 87 {
+                                        debug e => _129;
+                                        scope 88 (inlined <std::boxed::Box<Error> as From<std::boxed::Box<Error>>>::from) {
+                                            debug t => _129;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        scope 20 {
+                            debug val => _37;
+                            scope 21 {
+                            }
+                        }
+                        scope 82 (inlined <std::result::Result<ExecutionEngine<'_>, std::boxed::Box<Error>> as std::ops::Try>::branch) {
+                            debug self => _32;
+                            let mut _125: isize;
+                            let _126: wasm_llvm::inkwell::execution_engine::ExecutionEngine<'_>;
+                            let _127: std::boxed::Box<Error>;
+                            let mut _128: std::result::Result<std::convert::Infallible, std::boxed::Box<Error>>;
+                            scope 83 {
+                                debug v => _126;
+                            }
+                            scope 84 {
+                                debug e => _127;
+                            }
+                        }
+                    }
+                    scope 13 {
+                        debug residual => _28;
+                        scope 14 {
+                            scope 79 (inlined #[track_caller] <std::result::Result<module::Module, std::boxed::Box<Error>> as FromResidual<std::result::Result<Infallible, std::boxed::Box<Error>>>>::from_residual) {
+                                debug residual => _28;
+                                let _124: std::boxed::Box<Error>;
+                                scope 80 {
+                                    debug e => _124;
+                                    scope 81 (inlined <std::boxed::Box<Error> as From<std::boxed::Box<Error>>>::from) {
+                                        debug t => _124;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    scope 15 {
+                        debug val => _29;
+                        scope 16 {
+                        }
+                    }
+                    scope 76 (inlined <std::result::Result<module::Metadata, std::boxed::Box<Error>> as std::ops::Try>::branch) {
+                        debug self => _26;
+                        let mut _120: isize;
+                        let _121: module::Metadata;
+                        let _122: std::boxed::Box<Error>;
+                        let mut _123: std::result::Result<std::convert::Infallible, std::boxed::Box<Error>>;
+                        scope 77 {
+                            debug v => _121;
+                        }
+                        scope 78 {
+                            debug e => _122;
+                        }
+                    }
+                }
+                scope 11 {
+                    scope 60 (inlined std::vec::Vec::<u8>::as_slice) {
+                        debug self => _23;
+                        scope 61 (inlined <std::vec::Vec<u8> as Deref>::deref) {
+                            debug self => _23;
+                            let mut _109: *const u8;
+                            let mut _110: usize;
+                            scope 62 {
+                                scope 63 (inlined std::vec::Vec::<u8>::as_ptr) {
+                                    debug self => _23;
+                                    let mut _111: *mut u8;
+                                    let mut _112: &alloc::raw_vec::RawVec<u8>;
+                                    scope 64 (inlined alloc::raw_vec::RawVec::<u8>::ptr) {
+                                        debug self => _112;
+                                        let mut _114: std::ptr::NonNull<u8>;
+                                        scope 65 (inlined Unique::<u8>::as_ptr) {
+                                            debug ((self: Unique<u8>).0: std::ptr::NonNull<u8>) => _114;
+                                            debug ((self: Unique<u8>).1: std::marker::PhantomData<u8>) => const PhantomData::<u8>;
+                                            scope 66 (inlined std::ptr::NonNull::<u8>::as_ptr) {
+                                                debug self => _114;
+                                                let mut _113: *const u8;
+                                            }
+                                        }
+                                    }
+                                }
+                                scope 67 (inlined std::slice::from_raw_parts::<'_, u8>) {
+                                    debug data => _109;
+                                    debug len => _110;
+                                    let _115: *const [u8];
+                                    scope 68 {
+                                        scope 69 (inlined slice_from_raw_parts::<u8>) {
+                                            debug data => _109;
+                                            debug len => _110;
+                                            let mut _116: *const ();
+                                            scope 70 (inlined ptr::const_ptr::<impl *const u8>::cast::<()>) {
+                                                debug self => _109;
+                                            }
+                                            scope 71 (inlined std::ptr::from_raw_parts::<[u8]>) {
+                                                debug data_address => _116;
+                                                debug metadata => _110;
+                                                let mut _117: std::ptr::metadata::PtrRepr<[u8]>;
+                                                let mut _118: std::ptr::metadata::PtrComponents<[u8]>;
+                                                scope 72 {
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            scope 5 {
+            }
+            scope 6 {
+                debug residual => _21;
+                scope 7 {
+                    scope 73 (inlined #[track_caller] <std::result::Result<module::Module, std::boxed::Box<Error>> as FromResidual<std::result::Result<Infallible, std::boxed::Box<Error>>>>::from_residual) {
+                        debug residual => _21;
+                        let _119: std::boxed::Box<Error>;
+                        scope 74 {
+                            debug e => _119;
+                            scope 75 (inlined <std::boxed::Box<Error> as From<std::boxed::Box<Error>>>::from) {
+                                debug t => _119;
+                            }
+                        }
+                    }
+                }
+            }
+            scope 8 {
+                debug ((val: (wasm_llvm::inkwell::module::Module<'_>, std::vec::Vec<u8>)).0: wasm_llvm::inkwell::module::Module<'_>) => _174;
+                debug ((val: (wasm_llvm::inkwell::module::Module<'_>, std::vec::Vec<u8>)).1: std::vec::Vec<u8>) => _175;
+                scope 9 {
+                }
+            }
+            scope 46 (inlined <str as ToString>::to_string) {
+                debug self => const "jit_module";
+                scope 47 (inlined <std::string::String as From<&str>>::from) {
+                    debug s => const "jit_module";
+                    scope 48 (inlined std::str::<impl ToOwned for str>::to_owned) {
+                        debug self => const "jit_module";
+                        let mut _103: std::vec::Vec<u8>;
+                        let _104: &[u8];
+                        scope 49 {
+                            scope 50 (inlined core::str::<impl str>::as_bytes) {
+                                debug self => const "jit_module";
+                                scope 51 {
+                                }
+                            }
+                            scope 52 (inlined std::slice::<impl ToOwned for [u8]>::to_owned) {
+                                debug self => _104;
+                                scope 53 (inlined std::slice::<impl [u8]>::to_vec) {
+                                    debug self => _104;
+                                    scope 54 (inlined std::slice::<impl [u8]>::to_vec_in::<std::alloc::Global>) {
+                                        debug self => _104;
+                                        debug alloc => const std::alloc::Global;
+                                        scope 55 (inlined std::slice::hack::to_vec::<u8, std::alloc::Global>) {
+                                            debug s => _104;
+                                            debug alloc => const std::alloc::Global;
+                                        }
+                                    }
+                                }
+                            }
+                            scope 56 (inlined std::string::String::from_utf8_unchecked) {
+                                debug bytes => _103;
+                            }
+                        }
+                    }
+                }
+            }
+            scope 57 (inlined <std::result::Result<(wasm_llvm::inkwell::module::Module<'_>, std::vec::Vec<u8>), std::boxed::Box<Error>> as std::ops::Try>::branch) {
+                debug self => _12;
+                let mut _105: isize;
+                let _106: (wasm_llvm::inkwell::module::Module<'_>, std::vec::Vec<u8>);
+                let _107: std::boxed::Box<Error>;
+                let mut _108: std::result::Result<std::convert::Infallible, std::boxed::Box<Error>>;
+                scope 58 {
+                    debug v => _106;
+                }
+                scope 59 {
+                    debug e => _107;
+                }
+            }
+        }
+        scope 32 (inlined <ParsedCodeGenOptions as std::default::Default>::default) {
+            scope 33 (inlined <std::option::Option<wasm_llvm::Linkage> as std::default::Default>::default) {
+            }
+            scope 34 (inlined <VMContextMode as std::default::Default>::default) {
+            }
+            scope 35 (inlined <MemoryMode as std::default::Default>::default) {
+            }
+            scope 36 (inlined <PointerWidth as std::default::Default>::default) {
+            }
+        }
+    }
+
+    bb0: {
+        StorageLive(_3);
+        _3 = wasm_llvm::inkwell::context::Context::create() -> [return: bb1, unwind: bb39];
+    }
+
+    bb1: {
+        _95 = const true;
+        StorageLive(_4);
+        _4 = ParsedCodeGenOptions { force_linkage: const std::option::Option::<wasm_llvm::Linkage>::None, vmctx_mode: const FirstParam, memory_mode: const Hardware, pointer_width: const Bit64 };
+        StorageLive(_96);
+        _96 = &((*_1).0: std::sync::Arc<engine::EngineInner>);
+        StorageLive(_97);
+        _97 = &(((*_1).0: std::sync::Arc<engine::EngineInner>).0: std::ptr::NonNull<alloc::sync::ArcInner<engine::EngineInner>>);
+        StorageLive(_99);
+        StorageLive(_100);
+        _100 = (((*_1).0: std::sync::Arc<engine::EngineInner>).0: std::ptr::NonNull<alloc::sync::ArcInner<engine::EngineInner>>);
+        StorageLive(_101);
+        _101 = (_100.0: *const alloc::sync::ArcInner<engine::EngineInner>);
+        _99 = move _101 as *mut alloc::sync::ArcInner<engine::EngineInner> (PtrToPtr);
+        StorageDead(_101);
+        StorageDead(_100);
+        _98 = _99 as *const alloc::sync::ArcInner<engine::EngineInner> (PointerCoercion(MutToConstPointer));
+        StorageDead(_99);
+        StorageDead(_97);
+        StorageDead(_96);
+        _5 = discriminant(((((*_98).2: engine::EngineInner).0: engine::Config).3: std::option::Option<module::ImportFuncLinkage>));
+        switchInt(move _5) -> [1: bb2, otherwise: bb3];
+    }
+
+    bb2: {
+        _6 = ((((((*_98).2: engine::EngineInner).0: engine::Config).3: std::option::Option<module::ImportFuncLinkage>) as Some).0: module::ImportFuncLinkage);
+        StorageLive(_7);
+        StorageLive(_8);
+        StorageLive(_102);
+        _102 = discriminant(_6);
+        switchInt(move _102) -> [0: bb59, 1: bb58, otherwise: bb8];
+    }
+
+    bb3: {
+        StorageLive(_11);
+        StorageLive(_12);
+        StorageLive(_13);
+        _14 = &_3;
+        StorageLive(_15);
+        _15 = move _4;
+        StorageLive(_16);
+        _17 = const "jit_module";
+        StorageLive(_104);
+        StorageLive(_103);
+        _104 = _17 as &[u8] (Transmute);
+        _103 = <u8 as std::slice::hack::ConvertVec>::to_vec::<std::alloc::Global>(move _104, const std::alloc::Global) -> [return: bb60, unwind: bb56];
+    }
+
+    bb4: {
+        StorageDead(_19);
+        _94 = const false;
+        _13 = CodeGenContext::parse_raw::<'_, '_>(move _14, move _15, move _16, move _18) -> [return: bb5, unwind: bb54];
+    }
+
+    bb5: {
+        StorageDead(_16);
+        StorageDead(_15);
+        _12 = std::result::Result::<(wasm_llvm::inkwell::module::Module<'_>, std::vec::Vec<u8>), eyre::Report>::map_err::<std::boxed::Box<Error>, {closure@runtime/src/module/jit.rs:54:18: 54:21}>(move _13, const ZeroSized: {closure@runtime/src/module/jit.rs:54:18: 54:21}) -> [return: bb6, unwind: bb56];
+    }
+
+    bb6: {
+        StorageDead(_13);
+        StorageLive(_105);
+        StorageLive(_106);
+        StorageLive(_107);
+        _105 = discriminant(_12);
+        switchInt(move _105) -> [0: bb63, 1: bb62, otherwise: bb8];
+    }
+
+    bb7: {
+        _174 = move (((_11 as Continue).0: (wasm_llvm::inkwell::module::Module<'_>, std::vec::Vec<u8>)).0: wasm_llvm::inkwell::module::Module<'_>);
+        _175 = move (((_11 as Continue).0: (wasm_llvm::inkwell::module::Module<'_>, std::vec::Vec<u8>)).1: std::vec::Vec<u8>);
+        StorageLive(_9);
+        _93 = const true;
+        _9 = move _174;
+        StorageLive(_10);
+        _92 = const true;
+        _10 = move _175;
+        StorageDead(_11);
+        StorageLive(_23);
+        _23 = &_10;
+        StorageLive(_115);
+        StorageLive(_109);
+        StorageLive(_111);
+        StorageLive(_112);
+        _112 = &(_10.0: alloc::raw_vec::RawVec<u8>);
+        StorageLive(_114);
+        _114 = (((_10.0: alloc::raw_vec::RawVec<u8>).0: std::ptr::Unique<u8>).0: std::ptr::NonNull<u8>);
+        StorageLive(_113);
+        _113 = (_114.0: *const u8);
+        _111 = move _113 as *mut u8 (PtrToPtr);
+        StorageDead(_113);
+        StorageDead(_114);
+        _109 = move _111 as *const u8 (PointerCoercion(MutToConstPointer));
+        StorageDead(_112);
+        StorageDead(_111);
+        StorageLive(_110);
+        _110 = (_10.1: usize);
+        StorageLive(_116);
+        _116 = _109 as *const () (PtrToPtr);
+        StorageLive(_117);
+        StorageLive(_118);
+        _118 = ptr::metadata::PtrComponents::<[u8]> { data_address: _116, metadata: _110 };
+        _117 = ptr::metadata::PtrRepr::<[u8]> { const_ptr: move _118 };
+        StorageDead(_118);
+        _115 = (_117.0: *const [u8]);
+        StorageDead(_117);
+        StorageDead(_116);
+        StorageDead(_110);
+        StorageDead(_109);
+        _22 = &(*_115);
+        StorageDead(_115);
+        StorageDead(_23);
+        StorageLive(_24);
+        StorageLive(_25);
+        StorageLive(_26);
+        _26 = module::parse::<impl module::Module>::from_wasm_metadata_bytes(_1, move _22) -> [return: bb10, unwind: bb50];
+    }
+
+    bb8: {
+        unreachable;
+    }
+
+    bb9: {
+        _21 = move ((_11 as Break).0: std::result::Result<std::convert::Infallible, std::boxed::Box<Error>>);
+        _119 = move ((_21 as Err).0: std::boxed::Box<Error>);
+        _0 = std::result::Result::<module::Module, std::boxed::Box<Error>>::Err(move _119);
+        StorageDead(_11);
+        goto -> bb35;
+    }
+
+    bb10: {
+        StorageLive(_120);
+        StorageLive(_121);
+        StorageLive(_122);
+        _120 = discriminant(_26);
+        switchInt(move _120) -> [0: bb66, 1: bb65, otherwise: bb8];
+    }
+
+    bb11: {
+        StorageLive(_29);
+        _29 = move ((_25 as Continue).0: module::Metadata);
+        _91 = const true;
+        _24 = move _29;
+        StorageDead(_29);
+        StorageDead(_25);
+        StorageLive(_30);
+        StorageLive(_31);
+        StorageLive(_32);
+        StorageLive(_33);
+        StorageLive(_34);
+        _34 = &_9;
+        _33 = wasm_llvm::inkwell::module::Module::<'_>::create_jit_execution_engine(move _34, const wasm_llvm::inkwell::OptimizationLevel::Default) -> [return: bb13, unwind: bb48];
+    }
+
+    bb12: {
+        _28 = move ((_25 as Break).0: std::result::Result<std::convert::Infallible, std::boxed::Box<Error>>);
+        _124 = move ((_28 as Err).0: std::boxed::Box<Error>);
+        _0 = std::result::Result::<module::Module, std::boxed::Box<Error>>::Err(move _124);
+        StorageDead(_25);
+        goto -> bb32;
+    }
+
+    bb13: {
+        StorageDead(_34);
+        _32 = std::result::Result::<ExecutionEngine<'_>, LLVMString>::map_err::<std::boxed::Box<Error>, {closure@runtime/src/module/jit.rs:59:22: 59:25}>(move _33, const ZeroSized: {closure@runtime/src/module/jit.rs:59:22: 59:25}) -> [return: bb14, unwind: bb48];
+    }
+
+    bb14: {
+        StorageDead(_33);
+        StorageLive(_125);
+        StorageLive(_126);
+        StorageLive(_127);
+        _125 = discriminant(_32);
+        switchInt(move _125) -> [0: bb69, 1: bb68, otherwise: bb8];
+    }
+
+    bb15: {
+        StorageLive(_37);
+        _37 = move ((_31 as Continue).0: wasm_llvm::inkwell::execution_engine::ExecutionEngine<'_>);
+        _90 = const true;
+        _30 = move _37;
+        StorageDead(_37);
+        StorageDead(_31);
+        StorageLive(_39);
+        _39 = &((_24.0: module::VMOffsets).3: std::vec::Vec<module::ImportFunc>);
+        _38 = (((_24.0: module::VMOffsets).3: std::vec::Vec<module::ImportFunc>).1: usize);
+        StorageDead(_39);
+        StorageLive(_41);
+        StorageLive(_42);
+        _42 = &mut (_24.4: std::vec::Vec<module::InternalFunc>);
+        StorageLive(_130);
+        StorageLive(_132);
+        _132 = &((_24.4: std::vec::Vec<module::InternalFunc>).0: alloc::raw_vec::RawVec<module::InternalFunc>);
+        StorageLive(_134);
+        _134 = ((((_24.4: std::vec::Vec<module::InternalFunc>).0: alloc::raw_vec::RawVec<module::InternalFunc>).0: std::ptr::Unique<module::InternalFunc>).0: std::ptr::NonNull<module::InternalFunc>);
+        StorageLive(_133);
+        _133 = (_134.0: *const module::InternalFunc);
+        _130 = move _133 as *mut module::InternalFunc (PtrToPtr);
+        StorageDead(_133);
+        StorageDead(_134);
+        StorageDead(_132);
+        StorageLive(_131);
+        _131 = ((_24.4: std::vec::Vec<module::InternalFunc>).1: usize);
+        StorageLive(_136);
+        _136 = _130 as *mut () (PtrToPtr);
+        StorageLive(_137);
+        StorageLive(_138);
+        StorageLive(_139);
+        _139 = _136 as *const () (PointerCoercion(MutToConstPointer));
+        _138 = ptr::metadata::PtrComponents::<[module::InternalFunc]> { data_address: move _139, metadata: _131 };
+        StorageDead(_139);
+        _137 = ptr::metadata::PtrRepr::<[module::InternalFunc]> { const_ptr: move _138 };
+        StorageDead(_138);
+        _135 = (_137.1: *mut [module::InternalFunc]);
+        StorageDead(_137);
+        StorageDead(_136);
+        StorageDead(_131);
+        StorageDead(_130);
+        StorageDead(_42);
+        StorageLive(_140);
+        StorageLive(_146);
+        _146 = &raw mut (*_135);
+        _140 = move _146 as *mut module::InternalFunc (PtrToPtr);
+        StorageDead(_146);
+        StorageLive(_141);
+        StorageLive(_143);
+        _143 = Len((*_135));
+        _141 = Offset(_140, _143);
+        StorageDead(_143);
+        StorageLive(_144);
+        StorageLive(_147);
+        StorageLive(_148);
+        _147 = _140 as *const module::InternalFunc (PointerCoercion(MutToConstPointer));
+        _144 = std::ptr::NonNull::<module::InternalFunc> { pointer: _147 };
+        StorageDead(_148);
+        StorageDead(_147);
+        StorageLive(_145);
+        _145 = _141;
+        _41 = std::slice::IterMut::<'_, module::InternalFunc> { ptr: move _144, end_or_len: move _145, _marker: const PhantomData::<&mut module::InternalFunc> };
+        StorageDead(_145);
+        StorageDead(_144);
+        StorageDead(_141);
+        StorageDead(_140);
+        _40 = Enumerate::<std::slice::IterMut<'_, module::InternalFunc>> { iter: move _41, count: const 0_usize };
+        StorageDead(_41);
+        StorageLive(_43);
+        _43 = move _40;
+        goto -> bb17;
+    }
+
+    bb16: {
+        _36 = move ((_31 as Break).0: std::result::Result<std::convert::Infallible, std::boxed::Box<Error>>);
+        _129 = move ((_36 as Err).0: std::boxed::Box<Error>);
+        _0 = std::result::Result::<module::Module, std::boxed::Box<Error>>::Err(move _129);
+        StorageDead(_31);
+        goto -> bb31;
+    }
+
+    bb17: {
+        StorageLive(_44);
+        StorageLive(_45);
+        _45 = &mut _43;
+        _44 = <Enumerate<std::slice::IterMut<'_, module::InternalFunc>> as Iterator>::next(move _45) -> [return: bb18, unwind: bb46];
+    }
+
+    bb18: {
+        StorageDead(_45);
+        _46 = discriminant(_44);
+        switchInt(move _46) -> [0: bb20, 1: bb19, otherwise: bb8];
+    }
+
+    bb19: {
+        _47 = (((_44 as Some).0: (usize, &mut module::InternalFunc)).0: usize);
+        StorageLive(_48);
+        _48 = move (((_44 as Some).0: (usize, &mut module::InternalFunc)).1: &mut module::InternalFunc);
+        StorageLive(_49);
+        _49 = Add(_38, _47);
+        StorageLive(_50);
+        StorageLive(_51);
+        StorageLive(_52);
+        StorageLive(_53);
+        _87 = const _;
+        _53 = _87 as &[&str] (PointerCoercion(Unsize));
+        StorageLive(_54);
+        StorageLive(_55);
+        StorageLive(_56);
+        StorageLive(_57);
+        StorageLive(_58);
+        _58 = &_49;
+        StorageLive(_149);
+        _149 = <usize as std::fmt::Display>::fmt as for<'a, 'b, 'c> fn(&'a usize, &'b mut std::fmt::Formatter<'c>) -> std::result::Result<(), std::fmt::Error> (PointerCoercion(ReifyFnPointer));
+        StorageLive(_150);
+        _150 = _149 as for<'a, 'b, 'c> fn(&'a core::fmt::rt::Opaque, &'b mut std::fmt::Formatter<'c>) -> std::result::Result<(), std::fmt::Error> (Transmute);
+        StorageLive(_151);
+        _151 = _58 as &core::fmt::rt::Opaque (Transmute);
+        _57 = core::fmt::rt::Argument::<'_> { value: move _151, formatter: move _150 };
+        StorageDead(_151);
+        StorageDead(_150);
+        StorageDead(_149);
+        StorageDead(_58);
+        _56 = [move _57];
+        StorageDead(_57);
+        _55 = &_56;
+        _54 = move _55 as &[core::fmt::rt::Argument<'_>] (PointerCoercion(Unsize));
+        StorageDead(_55);
+        _52 = Arguments::<'_>::new_v1(move _53, move _54) -> [return: bb21, unwind: bb46];
+    }
+
+    bb20: {
+        StorageDead(_44);
+        StorageDead(_43);
+        StorageLive(_72);
+        _72 = &mut (_24.0: module::VMOffsets);
+        _71 = VMOffsets::fill_offset(move _72) -> [return: bb28, unwind: bb46];
+    }
+
+    bb21: {
+        StorageDead(_54);
+        StorageDead(_53);
+        _51 = format(move _52) -> [return: bb22, unwind: bb46];
+    }
+
+    bb22: {
+        StorageDead(_52);
+        StorageDead(_56);
+        _89 = const true;
+        _50 = move _51;
+        StorageDead(_51);
+        StorageLive(_59);
+        StorageLive(_60);
+        _60 = &_30;
+        StorageLive(_62);
+        _62 = &_50;
+        StorageLive(_160);
+        StorageLive(_152);
+        StorageLive(_153);
+        _153 = &(_50.0: std::vec::Vec<u8>);
+        StorageLive(_154);
+        StorageLive(_156);
+        StorageLive(_157);
+        _157 = &((_50.0: std::vec::Vec<u8>).0: alloc::raw_vec::RawVec<u8>);
+        StorageLive(_159);
+        _159 = ((((_50.0: std::vec::Vec<u8>).0: alloc::raw_vec::RawVec<u8>).0: std::ptr::Unique<u8>).0: std::ptr::NonNull<u8>);
+        StorageLive(_158);
+        _158 = (_159.0: *const u8);
+        _156 = move _158 as *mut u8 (PtrToPtr);
+        StorageDead(_158);
+        StorageDead(_159);
+        _154 = move _156 as *const u8 (PointerCoercion(MutToConstPointer));
+        StorageDead(_157);
+        StorageDead(_156);
+        StorageLive(_155);
+        _155 = ((_50.0: std::vec::Vec<u8>).1: usize);
+        StorageLive(_161);
+        _161 = _154 as *const () (PtrToPtr);
+        StorageLive(_162);
+        StorageLive(_163);
+        _163 = ptr::metadata::PtrComponents::<[u8]> { data_address: _161, metadata: _155 };
+        _162 = ptr::metadata::PtrRepr::<[u8]> { const_ptr: move _163 };
+        StorageDead(_163);
+        _160 = (_162.0: *const [u8]);
+        StorageDead(_162);
+        StorageDead(_161);
+        StorageDead(_155);
+        StorageDead(_154);
+        _152 = &(*_160);
+        StorageDead(_153);
+        _61 = _152 as &str (Transmute);
+        StorageDead(_152);
+        StorageDead(_160);
+        StorageDead(_62);
+        _59 = ExecutionEngine::<'_>::get_function_address(move _60, move _61) -> [return: bb23, unwind: bb44];
+    }
+
+    bb23: {
+        StorageDead(_60);
+        _63 = discriminant(_59);
+        switchInt(move _63) -> [0: bb24, otherwise: bb25];
+    }
+
+    bb24: {
+        _64 = ((_59 as Ok).0: usize);
+        _65 = _64 as *mut std::ffi::c_void (PointerFromExposedAddress);
+        StorageLive(_66);
+        StorageLive(_67);
+        StorageLive(_165);
+        _165 = _65 as *mut u8 (PtrToPtr);
+        StorageLive(_166);
+        StorageLive(_167);
+        _167 = _165 as *mut () (PtrToPtr);
+        _166 = move _167 as usize (Transmute);
+        StorageDead(_167);
+        StorageDead(_165);
+        switchInt(move _166) -> [0: bb71, otherwise: bb72];
+    }
+
+    bb25: {
+        StorageLive(_68);
+        StorageLive(_69);
+        StorageLive(_70);
+        _89 = const false;
+        _70 = move _50;
+        _69 = Error::SymbolMissing { symbol: move _70, msg: const "can't resolve internal func" };
+        StorageDead(_70);
+        _68 = std::boxed::Box::<Error>::new(move _69) -> [return: bb26, unwind: bb44];
+    }
+
+    bb26: {
+        StorageDead(_69);
+        _0 = std::result::Result::<module::Module, std::boxed::Box<Error>>::Err(move _68);
+        StorageDead(_68);
+        StorageDead(_50);
+        StorageDead(_49);
+        StorageDead(_59);
+        StorageDead(_48);
+        StorageDead(_44);
+        StorageDead(_43);
+        drop(_30) -> [return: bb31, unwind: bb48];
+    }
+
+    bb27: {
+        StorageDead(_50);
+        StorageDead(_49);
+        StorageDead(_59);
+        StorageDead(_48);
+        StorageDead(_44);
+        goto -> bb17;
+    }
+
+    bb28: {
+        StorageDead(_72);
+        StorageLive(_73);
+        StorageLive(_74);
+        StorageLive(_75);
+        _95 = const false;
+        _75 = move _3;
+        StorageLive(_76);
+        StorageLive(_77);
+        _93 = const false;
+        _77 = move _9;
+        _76 = wasm_llvm::inkwell::module::Module::<'_>::into_raw(move _77) -> [return: bb29, unwind: bb38];
+    }
+
+    bb29: {
+        StorageDead(_77);
+        StorageLive(_78);
+        _90 = const false;
+        _79 = move _30;
+        _78 = ManuallyDrop::<ExecutionEngine<'_>> { value: move _79 };
+        StorageLive(_80);
+        _92 = const false;
+        _80 = move _10;
+        _74 = JITLibrary { _llvm_ctx: move _75, module: move _76, _execution_engine: move _78, metadata: move _80 };
+        StorageDead(_80);
+        StorageDead(_78);
+        StorageDead(_76);
+        StorageDead(_75);
+        _88 = const true;
+        _73 = Library::JITLibrary(move _74);
+        StorageDead(_74);
+        StorageLive(_81);
+        StorageLive(_82);
+        StorageLive(_83);
+        StorageLive(_84);
+        StorageLive(_172);
+        StorageLive(_173);
+        _173 = &((*_1).0: std::sync::Arc<engine::EngineInner>);
+        _172 = <Arc<EngineInner> as Clone>::clone(move _173) -> [return: bb75, unwind: bb42];
+    }
+
+    bb30: {
+        StorageDead(_83);
+        _81 = module::Module { inner: move _82 };
+        StorageDead(_82);
+        _0 = std::result::Result::<module::Module, std::boxed::Box<Error>>::Ok(move _81);
+        StorageDead(_81);
+        StorageDead(_73);
+        StorageDead(_30);
+        StorageDead(_24);
+        StorageDead(_10);
+        StorageDead(_9);
+        StorageDead(_4);
+        StorageDead(_3);
+        drop(_2) -> [return: bb37, unwind continue];
+    }
+
+    bb31: {
+        StorageDead(_30);
+        drop(_24) -> [return: bb32, unwind: bb50];
+    }
+
+    bb32: {
+        StorageDead(_24);
+        drop(_10) -> [return: bb33, unwind: bb52];
+    }
+
+    bb33: {
+        StorageDead(_10);
+        drop(_9) -> [return: bb34, unwind: bb56];
+    }
+
+    bb34: {
+        StorageDead(_9);
+        goto -> bb35;
+    }
+
+    bb35: {
+        StorageDead(_4);
+        drop(_3) -> [return: bb36, unwind: bb39];
+    }
+
+    bb36: {
+        StorageDead(_3);
+        drop(_2) -> [return: bb37, unwind continue];
+    }
+
+    bb37: {
+        return;
+    }
+
+    bb38 (cleanup): {
+        drop(_75) -> [return: bb46, unwind terminate(cleanup)];
+    }
+
+    bb39 (cleanup): {
+        drop(_2) -> [return: bb40, unwind terminate(cleanup)];
+    }
+
+    bb40 (cleanup): {
+        resume;
+    }
+
+    bb41 (cleanup): {
+        drop(_73) -> [return: bb46, unwind terminate(cleanup)];
+    }
+
+    bb42 (cleanup): {
+        switchInt(_88) -> [0: bb46, otherwise: bb41];
+    }
+
+    bb43 (cleanup): {
+        drop(_50) -> [return: bb46, unwind terminate(cleanup)];
+    }
+
+    bb44 (cleanup): {
+        switchInt(_89) -> [0: bb46, otherwise: bb43];
+    }
+
+    bb45 (cleanup): {
+        drop(_30) -> [return: bb48, unwind terminate(cleanup)];
+    }
+
+    bb46 (cleanup): {
+        switchInt(_90) -> [0: bb48, otherwise: bb45];
+    }
+
+    bb47 (cleanup): {
+        drop(_24) -> [return: bb50, unwind terminate(cleanup)];
+    }
+
+    bb48 (cleanup): {
+        switchInt(_91) -> [0: bb50, otherwise: bb47];
+    }
+
+    bb49 (cleanup): {
+        drop(_10) -> [return: bb52, unwind terminate(cleanup)];
+    }
+
+    bb50 (cleanup): {
+        switchInt(_92) -> [0: bb52, otherwise: bb49];
+    }
+
+    bb51 (cleanup): {
+        drop(_9) -> [return: bb56, unwind terminate(cleanup)];
+    }
+
+    bb52 (cleanup): {
+        switchInt(_93) -> [0: bb56, otherwise: bb51];
+    }
+
+    bb53 (cleanup): {
+        drop(_16) -> [return: bb56, unwind terminate(cleanup)];
+    }
+
+    bb54 (cleanup): {
+        switchInt(_94) -> [0: bb56, otherwise: bb53];
+    }
+
+    bb55 (cleanup): {
+        drop(_3) -> [return: bb39, unwind terminate(cleanup)];
+    }
+
+    bb56 (cleanup): {
+        switchInt(_95) -> [0: bb39, otherwise: bb55];
+    }
+
+    bb57: {
+        StorageDead(_102);
+        _7 = std::option::Option::<wasm_llvm::Linkage>::Some(move _8);
+        StorageDead(_8);
+        (_4.0: std::option::Option<wasm_llvm::Linkage>) = move _7;
+        StorageDead(_7);
+        goto -> bb3;
+    }
+
+    bb58: {
+        _8 = const FuncRef;
+        goto -> bb57;
+    }
+
+    bb59: {
+        _8 = const Address;
+        goto -> bb57;
+    }
+
+    bb60: {
+        _16 = std::string::String { vec: move _103 };
+        StorageDead(_103);
+        StorageDead(_104);
+        _94 = const true;
+        StorageLive(_19);
+        _19 = &_2;
+        _18 = <impl AsRef<[u8]> as AsRef<[u8]>>::as_ref(move _19) -> [return: bb4, unwind: bb54];
+    }
+
+    bb61: {
+        StorageDead(_107);
+        StorageDead(_106);
+        StorageDead(_105);
+        StorageDead(_12);
+        _20 = discriminant(_11);
+        switchInt(move _20) -> [0: bb7, 1: bb9, otherwise: bb8];
+    }
+
+    bb62: {
+        _107 = move ((_12 as Err).0: std::boxed::Box<Error>);
+        StorageLive(_108);
+        _108 = std::result::Result::<Infallible, std::boxed::Box<Error>>::Err(move _107);
+        _11 = ControlFlow::<std::result::Result<Infallible, std::boxed::Box<Error>>, (wasm_llvm::inkwell::module::Module<'_>, std::vec::Vec<u8>)>::Break(move _108);
+        StorageDead(_108);
+        goto -> bb61;
+    }
+
+    bb63: {
+        _106 = move ((_12 as Ok).0: (wasm_llvm::inkwell::module::Module<'_>, std::vec::Vec<u8>));
+        _11 = ControlFlow::<std::result::Result<Infallible, std::boxed::Box<Error>>, (wasm_llvm::inkwell::module::Module<'_>, std::vec::Vec<u8>)>::Continue(move _106);
+        goto -> bb61;
+    }
+
+    bb64: {
+        StorageDead(_122);
+        StorageDead(_121);
+        StorageDead(_120);
+        StorageDead(_26);
+        _27 = discriminant(_25);
+        switchInt(move _27) -> [0: bb11, 1: bb12, otherwise: bb8];
+    }
+
+    bb65: {
+        _122 = move ((_26 as Err).0: std::boxed::Box<Error>);
+        StorageLive(_123);
+        _123 = std::result::Result::<Infallible, std::boxed::Box<Error>>::Err(move _122);
+        _25 = ControlFlow::<std::result::Result<Infallible, std::boxed::Box<Error>>, module::Metadata>::Break(move _123);
+        StorageDead(_123);
+        goto -> bb64;
+    }
+
+    bb66: {
+        _121 = move ((_26 as Ok).0: module::Metadata);
+        _25 = ControlFlow::<std::result::Result<Infallible, std::boxed::Box<Error>>, module::Metadata>::Continue(move _121);
+        goto -> bb64;
+    }
+
+    bb67: {
+        StorageDead(_127);
+        StorageDead(_126);
+        StorageDead(_125);
+        StorageDead(_32);
+        _35 = discriminant(_31);
+        switchInt(move _35) -> [0: bb15, 1: bb16, otherwise: bb8];
+    }
+
+    bb68: {
+        _127 = move ((_32 as Err).0: std::boxed::Box<Error>);
+        StorageLive(_128);
+        _128 = std::result::Result::<Infallible, std::boxed::Box<Error>>::Err(move _127);
+        _31 = ControlFlow::<std::result::Result<Infallible, std::boxed::Box<Error>>, ExecutionEngine<'_>>::Break(move _128);
+        StorageDead(_128);
+        goto -> bb67;
+    }
+
+    bb69: {
+        _126 = move ((_32 as Ok).0: wasm_llvm::inkwell::execution_engine::ExecutionEngine<'_>);
+        _31 = ControlFlow::<std::result::Result<Infallible, std::boxed::Box<Error>>, ExecutionEngine<'_>>::Continue(move _126);
+        goto -> bb67;
+    }
+
+    bb70: {
+        StorageLive(_170);
+        _170 = discriminant(_67);
+        switchInt(move _170) -> [0: bb73, 1: bb74, otherwise: bb8];
+    }
+
+    bb71: {
+        StorageDead(_166);
+        _67 = const std::option::Option::<std::ptr::NonNull<c_void>>::None;
+        goto -> bb70;
+    }
+
+    bb72: {
+        StorageDead(_166);
+        StorageLive(_164);
+        StorageLive(_168);
+        StorageLive(_169);
+        _168 = _65 as *const std::ffi::c_void (PointerCoercion(MutToConstPointer));
+        _164 = std::ptr::NonNull::<c_void> { pointer: _168 };
+        StorageDead(_169);
+        StorageDead(_168);
+        _67 = std::option::Option::<std::ptr::NonNull<c_void>>::Some(move _164);
+        StorageDead(_164);
+        goto -> bb70;
+    }
+
+    bb73: {
+        _171 = panic(const "called `Option::unwrap()` on a `None` value") -> bb44;
+    }
+
+    bb74: {
+        _66 = move ((_67 as Some).0: std::ptr::NonNull<std::ffi::c_void>);
+        StorageDead(_170);
+        StorageDead(_67);
+        ((*_48).1: std::ptr::NonNull<std::ffi::c_void>) = move _66;
+        StorageDead(_66);
+        drop(_50) -> [return: bb27, unwind: bb46];
+    }
+
+    bb75: {
+        StorageDead(_173);
+        _84 = engine::Engine { inner: move _172 };
+        StorageDead(_172);
+        StorageLive(_85);
+        _91 = const false;
+        _85 = move _24;
+        StorageLive(_86);
+        _88 = const false;
+        _86 = move _73;
+        _83 = ModuleInner { engine: move _84, metadata: move _85, library: move _86 };
+        StorageDead(_86);
+        StorageDead(_85);
+        StorageDead(_84);
+        _82 = Arc::<ModuleInner>::new(move _83) -> [return: bb30, unwind: bb42];
+    }
+}

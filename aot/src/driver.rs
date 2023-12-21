@@ -291,7 +291,7 @@ impl CodeGenContext {
         })
     }
 
-    fn init() {
+    pub fn init() {
         static INITIALIZED: OnceLock<()> = OnceLock::new();
         INITIALIZED.get_or_init(|| {
             let config = inkwell::targets::InitializationConfig::default();
