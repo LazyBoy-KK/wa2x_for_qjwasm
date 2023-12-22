@@ -58,7 +58,7 @@ pub unsafe extern "C-unwind" fn wa2x_type_check(
     type_index: u32,
     func: *const VMFuncRef,
 ) {
-    let ref_type = func.as_ref().unwrap().ty().as_ref().unwrap();
+    let ref_type = func.as_ref().unwrap().ty();
     let mismatch = InstanceInner::from_vmctx(vmctx, |inst| {
         let real_type = &inst.module.metadata().func_types[type_index as usize];
         ref_type != real_type

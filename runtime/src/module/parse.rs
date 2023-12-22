@@ -22,11 +22,10 @@ pub trait LibraryLoader {
     fn get_sym(&self, symbol: &str) -> Result<NonNull<c_void>>;
     fn get_metadata(&self) -> Result<&'static [u8]> {
         unsafe {
-            let section_ptr = self
+            let length_ptr = self
                 .get_sym(METADATA_SYMBOL_NAME)?
                 .as_ptr()
-                .cast::<*const u32>();
-            let length_ptr = section_ptr.read();
+                .cast::<u32>();
             let meta_ptr = length_ptr.offset(1);
             let magic = meta_ptr.read();
             if magic != WASM_MAGIC {

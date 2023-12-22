@@ -34,7 +34,7 @@ impl StoredFuncRef {
         match self {
             Self::HostArrayCall { ty, .. } => ty.clone(),
             Self::HostNativeCall { ty, .. } => ty.clone(),
-            Self::Wasm(func) => unsafe { func.ty().read() },
+            Self::Wasm(func) => unsafe { func.ty().clone() },
         }
     }
     pub(crate) fn drop_manually(&mut self) {

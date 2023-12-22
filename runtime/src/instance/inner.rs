@@ -1075,13 +1075,14 @@ pub struct VMFuncRef {
 }
 
 impl VMFuncRef {
-    pub unsafe fn ty(&self) -> *const FuncType {
+    pub unsafe fn ty(&self) -> &'static FuncType {
         debug_assert!(!self.caller.is_null());
-        unsafe {
-            return InstanceInner::from_vmctx(self.caller, |inst| {
+        let ptr = unsafe {
+            InstanceInner::from_vmctx(self.caller, |inst| {
                 &inst.module.metadata().func_types[self.type_index as usize] as *const FuncType
-            });
-        }
+            })
+        };
+        ptr.as_ref().unwrap()
     }
 
     pub fn type_check(&self, index: u32) -> Result<()> {
@@ -1114,7 +1115,7 @@ impl VMFuncRef {
     }
 
     pub unsafe fn call(&self, params: &[Val], results: &mut [Val]) -> Result<()> {
-        let ty = self.ty().as_ref().unwrap();
+        let ty = self.ty();
         if params.len() != ty.params().len() || results.len() != ty.results().len() {
             return Err(Box::new(Error::TypeMismatch));
         }

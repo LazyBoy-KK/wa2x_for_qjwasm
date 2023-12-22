@@ -105,6 +105,10 @@ pub fn init() {
 // https://maskray.me/blog/2022-04-10-unwinding-through-signal-handler
 // works on
 // * x86_64 linux glibc (gcc libgcc_s) (llvm libunwind)
+// * x86_64 linux musl (gcc libgcc_s) (llvm libunwind)
+// note that musl don't support this, you need apply a patch and rebuild musl
+// https://github.com/12101111/overlay/tree/master/sys-libs/musl/files/add_eh_frame_to_restore_rt.patch
+// note that this patch use code from bionic libc (AOSP)
 // * x86_64 macOS (test using rosetta2)
 // * aarch64 linux glibc (gcc libgcc_s) (llvm libunwind)
 // * aarch64 linux musl  (gcc libgcc_s) (llvm libunwind)
@@ -113,7 +117,6 @@ pub fn init() {
 // * riscv64 linux musl (gcc libgcc_s) (llvm libunwind) note that qemu-user is broken for libunwind
 // https://github.com/llvm/llvm-project/commit/f56ea14c299490671c1c157a6fb08ce3e452be2d
 // don't work
-// * x86_64 linux musl (gcc libgcc_s) (llvm libunwind)
 // * aarch64 macOS (broken by ARM PAC?)
 // To make aarch64 macOS work, see https://github.com/bytecodealliance/wasmtime/pull/2723
 // not tested
@@ -144,6 +147,7 @@ fn init_signal_handler() {
             });
             if let Some((base, size)) = mem {
                 if (base..base + crate::engine::MAX_MEM.get()).contains(&fault_address) {
+                    eprintln!("fault address: {fault_address:0x?}, memory base: {base:0x?}, memory size: {size:0x?} pages, memory offset: {:0x?}", fault_address - base);
                     panic_any(TrapCode(TrapEnum::MemoryOutOfBounds as i32));
                 }
             }

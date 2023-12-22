@@ -651,9 +651,9 @@ impl Instance {
                     let func = match func {
                         StoredFuncRef::Wasm(func) => {
                             let mut func = func.clone();
-                            let ty = func.ty().read();
+                            let ty = func.ty();
                             if type_check {
-                                module.type_check(&ty, import_ty.type_index)?;
+                                module.type_check(ty, import_ty.type_index)?;
                                 if import_ty.linkage != ImportFuncLinkage::FuncRef {
                                     return Error::type_mismatch();
                                 }

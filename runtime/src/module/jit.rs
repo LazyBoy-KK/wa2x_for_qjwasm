@@ -35,6 +35,8 @@ compile_error!("You need enable `target-aarch64` to use JIT compiler");
 ))]
 compile_error!("You need enable `target-riscv` to use JIT compiler");
 
+// don't mix use libgcc_s and libunwind, otherwise unwind based exception handling won't work.
+
 impl LibraryLoader for JITLibrary {
     fn get_sym(&self, symbol: &str) -> Result<NonNull<c_void>> {
         let sym = self
