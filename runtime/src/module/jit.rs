@@ -78,7 +78,7 @@ impl Module {
             Self::load_jit_library(engine, binary)
                 .map_err(|e| Box::new(Error::JITError { msg: e.to_string() }))?,
         );
-        unsafe { Self::load_from_library(engine, library) }
+        Self::load_from_library(engine, library)
     }
 
     // accept wasm

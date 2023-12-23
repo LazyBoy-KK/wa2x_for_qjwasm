@@ -501,7 +501,11 @@ impl VMGlobal {
     }
 
     pub fn mutablity(&self) -> bool {
-        matches!(self, VMGlobal::Mut(_))
+        if let VMGlobal::Mut(g) = self {
+            g.mutable
+        } else {
+            false
+        }
     }
 }
 
@@ -509,6 +513,7 @@ impl VMGlobal {
 pub struct VMStoredGlobal {
     pub offset: u32,
     pub ty: ValType,
+    pub mutable: bool,
     pub indirect: bool,
     pub init: Val,
 }

@@ -8,7 +8,7 @@
 #![feature(offset_of)]
 #![feature(vec_into_raw_parts)]
 #![feature(get_many_mut)]
-#![cfg_attr(feature = "unwinding", feature(core_intrinsics))]
+#![feature(core_intrinsics)]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![allow(unused_variables)]
 #![allow(unused_imports)]
@@ -88,7 +88,7 @@ pub enum Error {
     InvalidValue,
     UnResolvedImport,
     LinkerError,
-    #[snafu(display("trap with reason: {reason:?}"))]
+    #[snafu(display("trap with reason: {reason}"))]
     Trap {
         reason: TrapEnum,
     },

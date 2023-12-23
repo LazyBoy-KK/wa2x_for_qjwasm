@@ -62,7 +62,7 @@ optional=true
 [target."cfg(unix)".dependencies.nix]
 version = '0.27'
 default-features = false
-features = ['mman']
+features = ['mman', 'signal']
 optional = true
 
 [target."cfg(windows)".dependencies.windows-sys]
@@ -74,6 +74,9 @@ features = [
     'Win32_System_Threading',
 ]
 optional = true
+
+[build-dependencies]
+cc = "1.0"
 
 [features]
 default = ["std", "jit", "force-dynamic", "target-all", "wat", "mmap", "wasi", "libloading"]
@@ -104,8 +107,17 @@ fde-static = ["unwinding?/fde-static"]
 fde-gnu-eh-frame-hdr = ["unwinding?/fde-gnu-eh-frame-hdr"]
 # load aot library using custom loader, which is needed for no_std
 elf_loader = ["dep:elf","dep:phf","dep:gimli"]
-# TODO: plt
+# enable plt linking.
 plt_import = []
+# enable this if unwind is not working in signal handler 
+# (e.g. x86_64-unknown-linux-musl, aarch64-apple-darwin)
+unwind_is_broken_in_signal_handler = []
+# enable this if unwind is not working 
+# (e.g. bare metal and target without unwinding support)
+# WARNING: you should also set panic=abort in profile
+disable_unwind = []
+# enable softmmu based memory bound check
+softmmu = []
 
 prefer-dynamic = ["wasm-llvm?/prefer-dynamic"]
 force-dynamic = ["wasm-llvm?/force-dynamic"]

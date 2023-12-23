@@ -150,5 +150,5 @@ fn main() {
     let mut linker = link_wasi(&engine, &mut store).unwrap();
     let instance = linker.instantiate(&mut store, &module).unwrap();
     let start = instance.get_func(&mut store, "_start").unwrap();
-    start.call(&mut store, &[], &mut []).unwrap()
+    start.call(&mut store, &[], &mut []).unwrap();
 }

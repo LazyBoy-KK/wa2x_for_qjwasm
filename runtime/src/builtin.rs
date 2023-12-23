@@ -1,6 +1,8 @@
 // Copyright (C) 2023 韩朴宇.  All rights reserved.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+use core::fmt::Display;
+
 use crate::{
     instance::{InstanceInner, VMContext},
     VMFuncRef,
@@ -37,6 +39,19 @@ pub enum TrapEnum {
     UnreachableCodeReached = 5,
 }
 
+impl Display for TrapEnum {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            TrapEnum::Unknown => f.write_str("unknown error"),
+            TrapEnum::MemoryOutOfBounds => f.write_str("out of bounds memory access"),
+            TrapEnum::TableOutOfBounds => f.write_str("out of bounds table access"),
+            TrapEnum::IndirectCallToNull => f.write_str("call to null func ref"),
+            TrapEnum::BadSignature => f.write_str("signature mismatch"),
+            TrapEnum::UnreachableCodeReached => f.write_str("unreachable")
+        }
+    }
+}
+
 impl From<TrapCode> for TrapEnum {
     fn from(value: TrapCode) -> Self {
         match value.0 {
@@ -58,11 +73,17 @@ pub unsafe extern "C-unwind" fn wa2x_type_check(
     type_index: u32,
     func: *const VMFuncRef,
 ) {
-    let ref_type = func.as_ref().unwrap().ty();
-    let mismatch = InstanceInner::from_vmctx(vmctx, |inst| {
-        let real_type = &inst.module.metadata().func_types[type_index as usize];
-        ref_type != real_type
-    });
+    let ref_type = func.as_ref().unwrap();
+    println!("{:?}", ref_type);
+    let mut mismatch = false;
+    if !ref_type.is_null() {
+        mismatch = InstanceInner::from_vmctx(vmctx, |inst| {
+            let real_type = &inst.module.metadata().func_types[type_index as usize];
+            ref_type.ty() != real_type
+        });
+    } else {
+        mismatch = true
+    }
     if mismatch {
         crate::panic_any(TrapCode(TrapEnum::BadSignature as i32))
     }

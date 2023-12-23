@@ -13,6 +13,7 @@ use crate::{
 pub struct CoreWasmContext<'wasm> {
     llvm: ModuleContext<'wasm>,
     encoding: wasm_encoder::Module,
+    vmctx_finished: bool,
     func_count: u32,
     global_count: u32,
     table_count: u32,
@@ -27,6 +28,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
         Self {
             llvm: ModuleContext::new(llvm_ctx, opt, module_name),
             encoding: wasm_encoder::Module::new(),
+            vmctx_finished: false,
             func_count: 0,
             global_count: 0,
             table_count: 0,
@@ -34,9 +36,11 @@ impl<'wasm> CoreWasmContext<'wasm> {
     }
 
     pub fn parse_core_wasm_bytes(&mut self, bytes: &'wasm [u8]) -> Result<()> {
+        wasmparser::validate(bytes)?;
         for payload in Parser::new(0).parse_all(bytes) {
             self.parse_core_wasm_section(payload?)?
         }
+        self.finish_vmctx()?;
         Ok(())
     }
 
@@ -256,30 +260,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 log::debug!("Data sections parsed");
             }
             Payload::CodeSectionStart { .. } => {
-                self.llvm.finish_vmctx_setup()?;
-                // currently array call trampline will be generated only if vmctx mode is first param
-                if self.llvm.vmctx.vmctx_mode == VMContextMode::FirstParam {
-                    let mut have_wtoa = vec![false; self.llvm.types.len()];
-                    for (i, fty) in self.llvm.types.iter().enumerate() {
-                        // wasm to array trampoline will be generated for all type
-                        // host can get export function and non export function from table
-                        self.llvm.create_array_to_wasm_trampoline(i, fty)?;
-                    }
-                    for impfunc in self.llvm.vmctx.import_funcs.iter() {
-                        if impfunc.linkage == Linkage::FuncRef {
-                            // wasm to array trampoline will be generated if a type is used in import function
-                            // host can set function value for func table, but array call don't work because
-                            // js api don't declare the wasm type for js function
-                            have_wtoa[impfunc.ty_index as usize] = true;
-                        }
-                    }
-                    for (idx, have) in have_wtoa.into_iter().enumerate() {
-                        if have {
-                            self.llvm
-                                .create_wasm_to_array_trampoline(idx, &self.llvm.types[idx])?;
-                        }
-                    }
-                }
+                self.finish_vmctx()?;
                 log::debug!("CodeSection start parsed");
             }
             Payload::CodeSectionEntry(code) => {
@@ -338,6 +319,38 @@ impl<'wasm> CoreWasmContext<'wasm> {
         }
         Ok(())
     }
+
+    fn finish_vmctx(&mut self) -> Result<()> {
+        if self.vmctx_finished {
+            return Ok(())
+        }
+        self.llvm.finish_vmctx_setup()?;
+        // currently array call trampline will be generated only if vmctx mode is first param
+        if self.llvm.vmctx.vmctx_mode == VMContextMode::FirstParam {
+            let mut have_wtoa = vec![false; self.llvm.types.len()];
+            for (i, fty) in self.llvm.types.iter().enumerate() {
+                // wasm to array trampoline will be generated for all type
+                // host can get export function and non export function from table
+                self.llvm.create_array_to_wasm_trampoline(i, fty)?;
+            }
+            for impfunc in self.llvm.vmctx.import_funcs.iter() {
+                if impfunc.linkage == Linkage::FuncRef {
+                    // wasm to array trampoline will be generated if a type is used in import function
+                    // host can set function value for func table, but array call don't work because
+                    // js api don't declare the wasm type for js function
+                    have_wtoa[impfunc.ty_index as usize] = true;
+                }
+            }
+            for (idx, have) in have_wtoa.into_iter().enumerate() {
+                if have {
+                    self.llvm
+                        .create_wasm_to_array_trampoline(idx, &self.llvm.types[idx])?;
+                }
+            }
+        }
+        self.vmctx_finished = true;
+        Ok(())
+    } 
 
     pub fn finish(self) -> (inkwell::module::Module<'wasm>, Vec<u8>) {
         let module = self.llvm.module;

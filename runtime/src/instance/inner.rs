@@ -565,12 +565,16 @@ impl InstanceInner {
                 _ => {}
             }
         }
+        Ok(())
+    }
+
+    pub unsafe fn start(&mut self) -> Result<()> {
         // run start function
-        if let Some(start) = module.metadata().start_func {
-            let import_func_len = module.offsets().import_funcs.len();
-            let addr = module.metadata().funcs[start as usize - import_func_len].addr;
+        if let Some(start) = self.module.metadata().start_func {
+            let func = self.get_func(start);
+            let addr = func.native_call;
+            let vmctx = func.vmctx;
             let func: extern "C-unwind" fn(*mut VMContext) = unsafe { core::mem::transmute(addr) };
-            let vmctx = self.vmctx();
             crate::catch_unwind(vmctx, || func(vmctx))?;
         }
         Ok(())

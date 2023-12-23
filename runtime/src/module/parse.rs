@@ -227,7 +227,7 @@ impl Module {
         for (i, funcs) in metadata.funcs.iter_mut().enumerate() {
             let func_index = base + i;
             let name = format!("func{}\0", func_index);
-            if let Ok(func_addr) = unsafe { library.get_sym(&name) } {
+            if let Ok(func_addr) = library.get_sym(&name) {
                 funcs.addr = func_addr;
             } else {
                 return Err(Box::new(Error::SymbolMissing {
@@ -238,10 +238,10 @@ impl Module {
         }
         for i in 0..metadata.func_types.len() {
             let a2w_name = format!("wa2xatow{}", i);
-            let func_addr = unsafe { library.get_sym(&a2w_name) }.ok();
+            let func_addr = library.get_sym(&a2w_name).ok();
             metadata.trampoline.a2w.push(func_addr);
             let w2a_name = format!("wa2xwtoa{}", i);
-            let func_addr = unsafe { library.get_sym(&w2a_name) }.ok();
+            let func_addr = library.get_sym(&w2a_name).ok();
             metadata.trampoline.w2a.push(func_addr);
         }
         metadata.offsets.fill_offset();

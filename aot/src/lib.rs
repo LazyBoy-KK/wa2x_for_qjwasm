@@ -380,16 +380,16 @@ impl<'ctx> ModuleContext<'ctx> {
         let linkage = self.import_function_linkage(module);
         let ptr = if linkage == Linkage::GOT {
             self.module.add_function(
-                &format!("{}.{}", module, name),
+                &format!("wa2x.{}.{}", module, name),
                 llvm_ty,
                 Some(inkwell::module::Linkage::External),
             )
         } else {
             // function body is created in finish_vmctx_setup
             let ptr = self.module.add_function(
-                &format!("{}.{}", module, name),
+                &format!("wa2x.{}.{}.plt", module, name),
                 llvm_ty,
-                Some(inkwell::module::Linkage::Private),
+                Some(inkwell::module::Linkage::External),
             );
             utils::set_dso_local(ptr, true);
             ptr
@@ -1137,6 +1137,7 @@ impl<'ctx> ModuleContext<'ctx> {
         }
     }
 
+    /// this return a 64bit memory size
     pub(crate) fn get_memory_size(&mut self) -> Result<IntValue<'ctx>> {
         self.visit_memory_size(0, 0)?;
         let page_num = self
@@ -1144,14 +1145,14 @@ impl<'ctx> ModuleContext<'ctx> {
             .pop()
             .context("get memory size")?
             .get_i32()?;
-        let page_num64 =
-            self.builder
-                .build_int_z_extend(page_num, self.ctx.i64_type(), "page_num64");
-        let page_shift = self.ctx.i64_type().const_int(16, false);
+        let page_shift = self.ctx.i32_type().const_int(16, false);
         let memory_size = self
             .builder
             .build_left_shift(page_num, page_shift, "memory_size")?;
-        Ok(memory_size)
+        let memory_size_64 =
+            self.builder
+                .build_int_z_extend(memory_size, self.ctx.i64_type(), "memory_size_64")?;
+        Ok(memory_size_64)
     }
 
     pub(crate) fn get_memory_ptr(
@@ -1161,9 +1162,6 @@ impl<'ctx> ModuleContext<'ctx> {
         name: &str,
     ) -> Result<PointerValue<'ctx>> {
         ensure!(memarg.memory == 0, "don't support multi-memory");
-        if self.vmctx.memory_mode != MemoryMode::Hardware {
-            todo!("{:?} is WIP", self.vmctx.memory_mode)
-        }
         let base = self.get_memory_base()?;
         let offset = self
             .frame_mut()
@@ -1186,7 +1184,7 @@ impl<'ctx> ModuleContext<'ctx> {
                 self.builder
                     .build_int_add(offset64, access_size, "addr_offset_end")?;
             let outofbound = self.builder.build_int_compare(
-                IntPredicate::UGE,
+                IntPredicate::UGT,
                 offset_end,
                 memory_size,
                 "memory_outofbound",
@@ -2109,7 +2107,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         };
         let outofbound =
             self.builder
-                .build_int_compare(IntPredicate::UGE, val, len, "table_outofbound")?;
+                .build_int_compare(IntPredicate::UGT, val, len, "table_outofbound")?;
         self.trap_if(outofbound, TrapEnum::TableOutOfBounds)?;
 
         let mut table_ptr = self
@@ -2958,7 +2956,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_i32_clz(&mut self) -> Self::Output {
         let val = self.frame_pop().context("i32.clz")?.get_i32()?;
-        let ctlz = Intrinsic::find("llvm.ctlz.i32").context("llvm.ctlz.i32")?;
+        let ctlz = Intrinsic::find("llvm.ctlz").context("llvm.ctlz")?;
         let ctlz = ctlz
             .get_declaration(&self.module, &[BasicTypeEnum::IntType(self.ctx.i32_type())])
             .context("llvm.ctlz.i32")?;
@@ -2975,7 +2973,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_i32_ctz(&mut self) -> Self::Output {
         let val = self.frame_pop().context("i32.ctz")?.get_i32()?;
-        let cttz = Intrinsic::find("llvm.cttz.i32").context("llvm.cttz.i32")?;
+        let cttz = Intrinsic::find("llvm.cttz").context("llvm.cttz")?;
         let cttz = cttz
             .get_declaration(&self.module, &[BasicTypeEnum::IntType(self.ctx.i32_type())])
             .context("llvm.cttz.i32")?;
@@ -2992,7 +2990,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_i32_popcnt(&mut self) -> Self::Output {
         let val = self.frame_pop().context("i32.popcnt")?.get_i32()?;
-        let cttz = Intrinsic::find("llvm.ctpop.i32").context("llvm.ctpop.i32")?;
+        let cttz = Intrinsic::find("llvm.ctpop").context("llvm.ctpop")?;
         let cttz = cttz
             .get_declaration(&self.module, &[BasicTypeEnum::IntType(self.ctx.i32_type())])
             .context("llvm.ctpop.i32")?;
@@ -3148,7 +3146,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_i64_clz(&mut self) -> Self::Output {
         let val = self.frame_pop().context("i64.clz")?.get_i64()?;
-        let ctlz = Intrinsic::find("llvm.ctlz.i64").context("llvm.ctlz.i64")?;
+        let ctlz = Intrinsic::find("llvm.ctlz").context("llvm.ctlz")?;
         let ctlz = ctlz
             .get_declaration(&self.module, &[BasicTypeEnum::IntType(self.ctx.i64_type())])
             .context("llvm.ctlz.i64")?;
@@ -3165,7 +3163,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_i64_ctz(&mut self) -> Self::Output {
         let val = self.frame_pop().context("i64.ctz")?.get_i64()?;
-        let cttz = Intrinsic::find("llvm.cttz.i64").context("llvm.cttz.i64")?;
+        let cttz = Intrinsic::find("llvm.cttz").context("llvm.cttz")?;
         let cttz = cttz
             .get_declaration(&self.module, &[BasicTypeEnum::IntType(self.ctx.i64_type())])
             .context("llvm.cttz.i32")?;
@@ -3182,7 +3180,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_i64_popcnt(&mut self) -> Self::Output {
         let val = self.frame_pop().context("i64.popcnt")?.get_i64()?;
-        let cttz = Intrinsic::find("llvm.ctpop.i64").context("llvm.ctpop.i64")?;
+        let cttz = Intrinsic::find("llvm.ctpop").context("llvm.ctpop")?;
         let cttz = cttz
             .get_declaration(&self.module, &[BasicTypeEnum::IntType(self.ctx.i64_type())])
             .context("llvm.ctpop.i64")?;
@@ -3338,7 +3336,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_f32_abs(&mut self) -> Self::Output {
         let val = self.frame_pop().context("f32.abs")?.get_f32()?;
-        let fabs = Intrinsic::find("llvm.fabs.f32").context("llvm.fabs.f32")?;
+        let fabs = Intrinsic::find("llvm.fabs").context("llvm.fabs")?;
         let fabs = fabs
             .get_declaration(
                 &self.module,
@@ -3360,7 +3358,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_f32_ceil(&mut self) -> Self::Output {
         let val = self.frame_pop().context("f32.ceil")?.get_f32()?;
-        let ceil = Intrinsic::find("llvm.ceil.f32").context("llvm.ceil.f32")?;
+        let ceil = Intrinsic::find("llvm.ceil").context("llvm.ceil")?;
         let ceil = ceil
             .get_declaration(
                 &self.module,
@@ -3375,7 +3373,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_f32_floor(&mut self) -> Self::Output {
         let val = self.frame_pop().context("f32.floor")?.get_f32()?;
-        let floor = Intrinsic::find("llvm.floor.f32").context("llvm.floor.f32")?;
+        let floor = Intrinsic::find("llvm.floor").context("llvm.floor.f32")?;
         let floor = floor
             .get_declaration(
                 &self.module,
@@ -3390,7 +3388,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_f32_trunc(&mut self) -> Self::Output {
         let val = self.frame_pop().context("f32.trunc")?.get_f32()?;
-        let trunc = Intrinsic::find("llvm.trunc.f32").context("llvm.trunc.f32")?;
+        let trunc = Intrinsic::find("llvm.trunc").context("llvm.trunc.f32")?;
         let trunc = trunc
             .get_declaration(
                 &self.module,
@@ -3405,7 +3403,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_f32_nearest(&mut self) -> Self::Output {
         let val = self.frame_pop().context("f32.nearest")?.get_f32()?;
-        let rint = Intrinsic::find("llvm.rint.f32").context("llvm.rint.f32")?;
+        let rint = Intrinsic::find("llvm.rint").context("llvm.rint.f32")?;
         let rint = rint
             .get_declaration(
                 &self.module,
@@ -3422,7 +3420,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_f32_sqrt(&mut self) -> Self::Output {
         let val = self.frame_pop().context("f32.sqrt")?.get_f32()?;
-        let sqrt = Intrinsic::find("llvm.sqrt.f32").context("llvm.sqrt.f32")?;
+        let sqrt = Intrinsic::find("llvm.sqrt").context("llvm.sqrt.f32")?;
         let sqrt = sqrt
             .get_declaration(
                 &self.module,
@@ -3523,7 +3521,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_f64_abs(&mut self) -> Self::Output {
         let val = self.frame_pop().context("f64.abs")?.get_f64()?;
-        let fabs = Intrinsic::find("llvm.fabs.f64").context("llvm.fabs.f64")?;
+        let fabs = Intrinsic::find("llvm.fabs").context("llvm.fabs.f64")?;
         let fabs = fabs
             .get_declaration(
                 &self.module,
@@ -3545,7 +3543,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_f64_ceil(&mut self) -> Self::Output {
         let val = self.frame_pop().context("f64.ceil")?.get_f64()?;
-        let ceil = Intrinsic::find("llvm.ceil.f64").context("llvm.ceil.f64")?;
+        let ceil = Intrinsic::find("llvm.ceil").context("llvm.ceil.f64")?;
         let ceil = ceil
             .get_declaration(
                 &self.module,
@@ -3560,7 +3558,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_f64_floor(&mut self) -> Self::Output {
         let val = self.frame_pop().context("f64.floor")?.get_f64()?;
-        let floor = Intrinsic::find("llvm.floor.f64").context("llvm.floor.f64")?;
+        let floor = Intrinsic::find("llvm.floor").context("llvm.floor.f64")?;
         let floor = floor
             .get_declaration(
                 &self.module,
@@ -3575,7 +3573,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_f64_trunc(&mut self) -> Self::Output {
         let val = self.frame_pop().context("f64.trunc")?.get_f64()?;
-        let trunc = Intrinsic::find("llvm.trunc.f64").context("llvm.trunc.f64")?;
+        let trunc = Intrinsic::find("llvm.trunc").context("llvm.trunc.f64")?;
         let trunc = trunc
             .get_declaration(
                 &self.module,
@@ -3590,7 +3588,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_f64_nearest(&mut self) -> Self::Output {
         let val = self.frame_pop().context("f64.nearest")?.get_f64()?;
-        let rint = Intrinsic::find("llvm.rint.f64").context("llvm.rint.f64")?;
+        let rint = Intrinsic::find("llvm.rint").context("llvm.rint.f64")?;
         let rint = rint
             .get_declaration(
                 &self.module,
@@ -3607,7 +3605,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_f64_sqrt(&mut self) -> Self::Output {
         let val = self.frame_pop().context("f64.sqrt")?.get_f64()?;
-        let sqrt = Intrinsic::find("llvm.sqrt.f64").context("llvm.sqrt.f64")?;
+        let sqrt = Intrinsic::find("llvm.sqrt").context("llvm.sqrt.f64")?;
         let sqrt = sqrt
             .get_declaration(
                 &self.module,
@@ -4057,12 +4055,14 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // representable signed integer is returned.
     fn visit_i32_trunc_sat_f32_s(&mut self) -> Self::Output {
         let val = self.frame_pop().context("i32.trunc_sat_f32_s")?.get_f32()?;
-        let trunc =
-            Intrinsic::find("llvm.fptosi.sat.i32.f32").context("llvm.fptosi.sat.i32.f32")?;
+        let trunc = Intrinsic::find("llvm.fptosi.sat").context("llvm.fptosi.sat.i32.f32")?;
         let trunc = trunc
             .get_declaration(
                 &self.module,
-                &[BasicTypeEnum::FloatType(self.ctx.f32_type())],
+                &[
+                    BasicTypeEnum::IntType(self.ctx.i32_type()),
+                    BasicTypeEnum::FloatType(self.ctx.f32_type()),
+                ],
             )
             .context("llvm.fptosi.sat.i32.f32")?;
         let val = self
@@ -4076,12 +4076,14 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // wasm 2.0 nontrapping-float-to-int-conversions
     fn visit_i32_trunc_sat_f32_u(&mut self) -> Self::Output {
         let val = self.frame_pop().context("i32.trunc_sat_f32_u")?.get_f32()?;
-        let trunc =
-            Intrinsic::find("llvm.fptoui.sat.i32.f32").context("llvm.fptoui.sat.i32.f32")?;
+        let trunc = Intrinsic::find("llvm.fptoui.sat").context("llvm.fptoui.sat.i32.f32")?;
         let trunc = trunc
             .get_declaration(
                 &self.module,
-                &[BasicTypeEnum::FloatType(self.ctx.f32_type())],
+                &[
+                    BasicTypeEnum::IntType(self.ctx.i32_type()),
+                    BasicTypeEnum::FloatType(self.ctx.f32_type()),
+                ],
             )
             .context("llvm.fptoui.sat.i32.f32")?;
         let val = self
@@ -4095,12 +4097,14 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // wasm 2.0 nontrapping-float-to-int-conversions
     fn visit_i32_trunc_sat_f64_s(&mut self) -> Self::Output {
         let val = self.frame_pop().context("i32.trunc_sat_f64_s")?.get_f64()?;
-        let trunc =
-            Intrinsic::find("llvm.fptosi.sat.i32.f64").context("llvm.fptosi.sat.i32.f64")?;
+        let trunc = Intrinsic::find("llvm.fptosi.sat").context("llvm.fptosi.sat.i32.f64")?;
         let trunc = trunc
             .get_declaration(
                 &self.module,
-                &[BasicTypeEnum::FloatType(self.ctx.f64_type())],
+                &[
+                    BasicTypeEnum::IntType(self.ctx.i32_type()),
+                    BasicTypeEnum::FloatType(self.ctx.f64_type()),
+                ],
             )
             .context("llvm.fptosi.sat.i32.f64")?;
         let val = self
@@ -4114,12 +4118,14 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // wasm 2.0 nontrapping-float-to-int-conversions
     fn visit_i32_trunc_sat_f64_u(&mut self) -> Self::Output {
         let val = self.frame_pop().context("i32.trunc_sat_f64_u")?.get_f64()?;
-        let trunc =
-            Intrinsic::find("llvm.fptoui.sat.i32.f64").context("llvm.fptoui.sat.i32.f64")?;
+        let trunc = Intrinsic::find("llvm.fptoui.sat").context("llvm.fptoui.sat.i32.f64")?;
         let trunc = trunc
             .get_declaration(
                 &self.module,
-                &[BasicTypeEnum::FloatType(self.ctx.f64_type())],
+                &[
+                    BasicTypeEnum::IntType(self.ctx.i32_type()),
+                    BasicTypeEnum::FloatType(self.ctx.f64_type()),
+                ],
             )
             .context("llvm.fptoui.sat.i32.f64")?;
         let val = self
@@ -4133,12 +4139,14 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // wasm 2.0 nontrapping-float-to-int-conversions
     fn visit_i64_trunc_sat_f32_s(&mut self) -> Self::Output {
         let val = self.frame_pop().context("i64.trunc_sat_f32_s")?.get_f32()?;
-        let trunc =
-            Intrinsic::find("llvm.fptosi.sat.i64.f32").context("llvm.fptosi.sat.i64.f32")?;
+        let trunc = Intrinsic::find("llvm.fptosi.sat").context("llvm.fptosi.sat.i64.f32")?;
         let trunc = trunc
             .get_declaration(
                 &self.module,
-                &[BasicTypeEnum::FloatType(self.ctx.f32_type())],
+                &[
+                    BasicTypeEnum::IntType(self.ctx.i64_type()),
+                    BasicTypeEnum::FloatType(self.ctx.f32_type()),
+                ],
             )
             .context("llvm.fptosi.sat.i64.f32")?;
         let val = self
@@ -4152,12 +4160,14 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // wasm 2.0 nontrapping-float-to-int-conversions
     fn visit_i64_trunc_sat_f32_u(&mut self) -> Self::Output {
         let val = self.frame_pop().context("i64.trunc_sat_f32_u")?.get_f32()?;
-        let trunc =
-            Intrinsic::find("llvm.fptoui.sat.i64.f32").context("llvm.fptoui.sat.i64.f32")?;
+        let trunc = Intrinsic::find("llvm.fptoui.sat").context("llvm.fptoui.sat.i64.f32")?;
         let trunc = trunc
             .get_declaration(
                 &self.module,
-                &[BasicTypeEnum::FloatType(self.ctx.f32_type())],
+                &[
+                    BasicTypeEnum::IntType(self.ctx.i64_type()),
+                    BasicTypeEnum::FloatType(self.ctx.f32_type()),
+                ],
             )
             .context("llvm.fptoui.sat.i64.f32")?;
         let val = self
@@ -4171,12 +4181,14 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // wasm 2.0 nontrapping-float-to-int-conversions
     fn visit_i64_trunc_sat_f64_s(&mut self) -> Self::Output {
         let val = self.frame_pop().context("i64.trunc_sat_f64_s")?.get_f64()?;
-        let trunc =
-            Intrinsic::find("llvm.fptosi.sat.i64.f64").context("llvm.fptosi.sat.i64.f64")?;
+        let trunc = Intrinsic::find("llvm.fptosi.sat").context("llvm.fptosi.sat.i64.f64")?;
         let trunc = trunc
             .get_declaration(
                 &self.module,
-                &[BasicTypeEnum::FloatType(self.ctx.f64_type())],
+                &[
+                    BasicTypeEnum::IntType(self.ctx.i64_type()),
+                    BasicTypeEnum::FloatType(self.ctx.f64_type()),
+                ],
             )
             .context("llvm.fptosi.sat.i64.f64")?;
         let val = self
@@ -4190,12 +4202,14 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // wasm 2.0 nontrapping-float-to-int-conversions
     fn visit_i64_trunc_sat_f64_u(&mut self) -> Self::Output {
         let val = self.frame_pop().context("i64.trunc_sat_f64_u")?.get_f64()?;
-        let trunc =
-            Intrinsic::find("llvm.fptoui.sat.i64.f64").context("llvm.fptoui.sat.i64.f64")?;
+        let trunc = Intrinsic::find("llvm.fptoui.sat").context("llvm.fptoui.sat.i64.f64")?;
         let trunc = trunc
             .get_declaration(
                 &self.module,
-                &[BasicTypeEnum::FloatType(self.ctx.f64_type())],
+                &[
+                    BasicTypeEnum::IntType(self.ctx.i64_type()),
+                    BasicTypeEnum::FloatType(self.ctx.f64_type()),
+                ],
             )
             .context("llvm.fptoui.sat.i64.f64")?;
         let val = self
@@ -4234,7 +4248,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                 .builder
                 .build_int_add(src64, size, "memory.copy.src_end")?;
             let src_outofbound = self.builder.build_int_compare(
-                IntPredicate::UGE,
+                IntPredicate::UGT,
                 src_end,
                 memory_size,
                 "memory.copy.memory_outofbount_src",
@@ -4247,7 +4261,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                 .builder
                 .build_int_add(dst64, size, "memory.copy.dst_end")?;
             let outofbound = self.builder.build_int_compare(
-                IntPredicate::UGE,
+                IntPredicate::UGT,
                 dst_end,
                 memory_size,
                 "memory.copy.memory_outofbound_dst",
@@ -4283,7 +4297,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                     .build_int_z_extend(dest, self.ctx.i64_type(), "memory.fill.dest64")?;
             let dst_end = self.builder.build_int_add(dst64, size, "memory.fill.end")?;
             let outofbound = self.builder.build_int_compare(
-                IntPredicate::UGE,
+                IntPredicate::UGT,
                 dst_end,
                 memory_size,
                 "memory_outofbound",

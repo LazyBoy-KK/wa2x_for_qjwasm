@@ -82,6 +82,7 @@ impl Metadata {
                                 offset: 0,
                                 ty: global.content_type,
                                 indirect: global.mutable,
+                                mutable: global.mutable,
                                 init: Val::zero(global.content_type),
                             }))
                         }
@@ -218,6 +219,7 @@ impl Metadata {
                             offset: 0,
                             ty,
                             indirect: false,
+                            mutable: true,
                             init,
                         })
                     } else {

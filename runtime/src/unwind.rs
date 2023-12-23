@@ -2,17 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 use alloc::boxed::Box;
-use core::{any::Any, panic::UnwindSafe, sync::atomic::AtomicBool};
+use core::{any::Any, cell::Cell, panic::UnwindSafe, ptr::null_mut, sync::atomic::AtomicBool};
 
-#[cfg(all(unix, feature = "mmap", target_pointer_width = "64"))]
-use std::cell::Cell;
+use crate::{builtin::TrapEnum, Error, Result, VMContext};
 
-#[cfg(all(unix, feature = "mmap", target_pointer_width = "64"))]
+#[cfg(all(feature = "std", any(target_pointer_width = "64", feature = "softmmu")))]
 thread_local! {
     static CUR_INST: Cell<Option<*mut VMContext>> = Cell::new(None);
 }
-
-use crate::{builtin::TrapEnum, Error, Result, VMContext};
 
 fn map_err(e: Box<dyn Any + Send>) -> Box<Error> {
     match e.downcast::<Box<Error>>() {
@@ -32,21 +29,31 @@ fn map_err(e: Box<dyn Any + Send>) -> Box<Error> {
     }
 }
 
-#[cfg(all(feature = "std", not(feature = "unwinding")))]
+#[cfg(all(
+    feature = "std",
+    feature = "aaaa",
+    not(feature = "unwinding"),
+    not(feature = "disable_unwind")
+))]
 #[inline]
 pub fn panic_any<M: 'static + Any + Send>(msg: M) -> ! {
-    // note that std::panic::panic_any will trigger default panic hook
-    // which print a message to stderr
+    // std::panic::panic_any will trigger default panic hook
+    // which print a message to stderr, but this function do not.
     std::panic::resume_unwind(Box::new(msg))
 }
 
-#[cfg(all(feature = "std", not(feature = "unwinding")))]
-#[inline(never)]
-pub fn catch_unwind<F: FnOnce() -> R + UnwindSafe, R>(ctx: *mut VMContext, f: F) -> Result<R> {
-    #[cfg(all(unix, feature = "std", target_pointer_width = "64"))]
+#[cfg(all(
+    feature = "std",
+    feature = "aaaa",
+    not(feature = "unwinding"),
+    not(feature = "disable_unwind")
+))]
+#[inline]
+pub fn catch_unwind<F: Fn() + UnwindSafe>(ctx: *mut VMContext, f: F) -> Result<()> {
+    #[cfg(all(feature = "std", any(target_pointer_width = "64", feature = "softmmu")))]
     CUR_INST.set(Some(ctx));
     match std::panic::catch_unwind(f) {
-        Ok(r) => Ok(r),
+        Ok(_) => Ok(()),
         Err(e) => match e.downcast::<Box<Error>>() {
             Ok(e) => Err(*e),
             Err(e) => Err(map_err(e)),
@@ -54,20 +61,20 @@ pub fn catch_unwind<F: FnOnce() -> R + UnwindSafe, R>(ctx: *mut VMContext, f: F)
     }
 }
 
-#[cfg(feature = "unwinding")]
+#[cfg(all(feature = "unwinding", not(feature = "disable_unwind")))]
 #[inline]
 pub fn panic_any<M: 'static + Any + Send>(msg: M) -> ! {
     unwinding::panic::begin_panic(Box::new(msg));
     core::intrinsics::abort();
 }
 
-#[cfg(feature = "unwinding")]
-#[inline(never)]
-pub fn catch_unwind<F: FnOnce() -> R + UnwindSafe, R>(ctx: *mut VMContext, f: F) -> Result<R> {
-    #[cfg(all(unix, feature = "std", target_pointer_width = "64"))]
+#[cfg(all(feature = "unwinding", not(feature = "disable_unwind")))]
+#[inline]
+pub fn catch_unwind<F: Fn() + UnwindSafe>(ctx: *mut VMContext, f: F) -> Result<()> {
+    #[cfg(all(feature = "std", any(target_pointer_width = "64", feature = "softmmu")))]
     CUR_INST.set(Some(ctx));
     match unwinding::panic::catch_unwind(f) {
-        Ok(r) => Ok(r),
+        Ok(_) => Ok(()),
         Err(e) => match e.downcast::<Box<Error>>() {
             Ok(e) => Err(*e),
             Err(e) => Err(map_err(e)),
@@ -75,19 +82,75 @@ pub fn catch_unwind<F: FnOnce() -> R + UnwindSafe, R>(ctx: *mut VMContext, f: F)
     }
 }
 
-#[cfg(not(any(feature = "unwinding", feature = "std")))]
+// #[cfg(any(
+//     feature = "disable_unwind",
+//     all(not(feature = "unwinding"), not(feature = "std")),
+//     feature = "unwind_is_broken_in_signal_handler"
+// ))]
+thread_local! {
+    static JMPBUF_PTR: Cell<*mut usize> = Cell::new(null_mut());
+    static ERROR: Cell<Option<Box<dyn Any + Send>>> = Cell::new(None);
+}
+
+// #[cfg(any(
+//     feature = "disable_unwind",
+//     all(not(feature = "unwinding"), not(feature = "std"))
+// ))]
 #[inline]
 pub fn panic_any<M: 'static + Any + Send>(msg: M) -> ! {
-    // TODO: setjmp longjmp
-    // https://github.com/rust-lang/rfcs/issues/2625
-    // https://docs.rs/setjmp/latest/setjmp/
+    extern "C" {
+        fn wa2x_longjmp(buf: *mut usize);
+    }
+    ERROR.set(Some(Box::new(msg)));
+    let ptr = JMPBUF_PTR.get();
+    unsafe { wa2x_longjmp(ptr) };
     core::intrinsics::abort();
 }
 
-#[cfg(not(any(feature = "unwinding", feature = "std")))]
-#[inline(never)]
-pub fn catch_unwind<F: FnOnce() -> R + UnwindSafe, R>(_ctx: *mut VMContext, f: F) -> Result<R> {
-    Ok(f())
+// #[cfg(any(
+//     feature = "disable_unwind",
+//     all(not(feature = "unwinding"), not(feature = "std"))
+// ))]
+#[inline]
+pub fn catch_unwind<F: Fn() + UnwindSafe>(ctx: *mut VMContext, mut f: F) -> Result<()> {
+    extern "C" {
+        fn wa2x_setjmp(buf: *mut usize, callback: extern "C" fn(*mut u8), payload: *mut u8) -> i32;
+    }
+    let mut jmpbuf = [0usize; 5];
+    JMPBUF_PTR.set(jmpbuf.as_mut_ptr());
+    #[cfg(all(feature = "std", any(target_pointer_width = "64", feature = "softmmu")))]
+    CUR_INST.set(Some(ctx));
+    let res = unsafe {
+        wa2x_setjmp(
+            jmpbuf.as_mut_ptr(),
+            callback::<F>,
+            &mut f as *mut F as *mut u8,
+        )
+    };
+
+    extern "C" fn callback<F: Fn()>(payload: *mut u8) {
+        unsafe { (*(payload as *mut F))() }
+    }
+
+    if res != 0 {
+        let err = ERROR.take();
+        let err = map_err(err.unwrap_or_else(|| Box::new(Error::Unknown)));
+        if matches!(
+            err.as_ref(),
+            Error::Trap {
+                reason: TrapEnum::MemoryOutOfBounds,
+            }
+        ) {
+            use nix::sys::signal;
+            let mut sigset = signal::SigSet::empty();
+            sigset.add(signal::SIGSEGV);
+            sigset.add(signal::SIGBUS);
+            signal::pthread_sigmask(signal::SigmaskHow::SIG_UNBLOCK, Some(&sigset), None).unwrap();
+        }
+        Err(err)
+    } else {
+        Ok(())
+    }
 }
 
 pub fn init() {
@@ -98,15 +161,15 @@ pub fn init() {
     }
 }
 
-// signal.h:
+// ## signal.h:
 // https://man.freebsd.org/cgi/man.cgi?query=siginfo&apropos=0&sektion=3&manpath=FreeBSD+14.0-RELEASE&arch=default&format=html
 // https://man7.org/linux/man-pages/man2/sigaction.2.html
 // signal handler and unwind:
 // https://maskray.me/blog/2022-04-10-unwinding-through-signal-handler
-// works on
+// ## works on:
 // * x86_64 linux glibc (gcc libgcc_s) (llvm libunwind)
 // * x86_64 linux musl (gcc libgcc_s) (llvm libunwind)
-// note that musl don't support this, you need apply a patch and rebuild musl
+// note that upstream musl don't support this, you need apply a patch and rebuild musl
 // https://github.com/12101111/overlay/tree/master/sys-libs/musl/files/add_eh_frame_to_restore_rt.patch
 // note that this patch use code from bionic libc (AOSP)
 // * x86_64 macOS (test using rosetta2)
@@ -116,14 +179,15 @@ pub fn init() {
 // * riscv64 linux glibc (gcc libgcc_s) (llvm libunwind)
 // * riscv64 linux musl (gcc libgcc_s) (llvm libunwind) note that qemu-user is broken for libunwind
 // https://github.com/llvm/llvm-project/commit/f56ea14c299490671c1c157a6fb08ce3e452be2d
-// don't work
+// ## don't work
 // * aarch64 macOS (broken by ARM PAC?)
 // To make aarch64 macOS work, see https://github.com/bytecodealliance/wasmtime/pull/2723
-// not tested
-// * x86_64 linux android (useless)
+// ## not tested
+// * x86_64 linux android (maybe works, musl patch use same assembly code)
 // * riscv64 linux android (unstable target)
 #[cfg(all(unix, feature = "mmap", target_pointer_width = "64"))]
 fn init_signal_handler() {
+    use crate::{builtin::TrapCode, InstanceInner};
     use core::{
         ffi::c_void,
         mem::{zeroed, MaybeUninit},
@@ -134,7 +198,8 @@ fn init_signal_handler() {
         SIG_DFL,
     };
 
-    use crate::{builtin::TrapCode, InstanceInner};
+    static mut OLD_SIGSEGV_HANDLER: Option<sigaction> = None;
+    static mut OLD_SIGBUS_HANDLER: Option<sigaction> = None;
 
     unsafe extern "C-unwind" fn handler(sig: i32, siginfo: *mut siginfo_t, ucontext: *mut c_void) {
         let siginfo = unsafe { siginfo.as_ref().unwrap() };
@@ -149,12 +214,18 @@ fn init_signal_handler() {
                 if (base..base + crate::engine::MAX_MEM.get()).contains(&fault_address) {
                     eprintln!("fault address: {fault_address:0x?}, memory base: {base:0x?}, memory size: {size:0x?} pages, memory offset: {:0x?}", fault_address - base);
                     panic_any(TrapCode(TrapEnum::MemoryOutOfBounds as i32));
+                    core::intrinsics::abort();
                 }
             }
         }
-        let mut action: sigaction = zeroed();
-        action.sa_sigaction = SIG_DFL;
-        sigaction(sig, &action, null_mut());
+        eprintln!("restore signal handler");
+        if sig == SIGSEGV {
+            sigaction(sig, OLD_SIGSEGV_HANDLER.as_mut().unwrap(), null_mut());
+        } else if sig == SIGBUS {
+            sigaction(sig, OLD_SIGBUS_HANDLER.as_mut().unwrap(), null_mut());
+        } else {
+            std::process::abort()
+        }
     }
 
     let mut action: sigaction = unsafe { zeroed() };
@@ -162,7 +233,9 @@ fn init_signal_handler() {
     action.sa_flags = SA_SIGINFO;
 
     unsafe {
-        sigaction(SIGSEGV, &action, null_mut());
-        sigaction(SIGBUS, &action, null_mut());
+        OLD_SIGSEGV_HANDLER = Some(zeroed());
+        OLD_SIGBUS_HANDLER = Some(zeroed());
+        sigaction(SIGSEGV, &action, OLD_SIGSEGV_HANDLER.as_mut().unwrap());
+        sigaction(SIGBUS, &action, OLD_SIGBUS_HANDLER.as_mut().unwrap());
     }
 }
