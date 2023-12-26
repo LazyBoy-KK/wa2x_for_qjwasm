@@ -55,10 +55,14 @@ pub struct CodeGenOptions {
     /// force all import functions are linked as gaven linkage
     #[arg(long)]
     pub force_linkage: Option<Linkage>,
+    /// which register is used as vmctx
     #[arg(long, value_enum, default_value_t)]
     pub vmctx: VMContextMode,
+    /// mode of bound check
     #[arg(long, value_enum, default_value_t)]
     pub bound_check: MemoryMode,
+    #[arg(long)]
+    pub check_divided_by_zero: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -67,6 +71,7 @@ pub struct ParsedCodeGenOptions {
     pub vmctx_mode: VMContextMode,
     pub memory_mode: MemoryMode,
     pub pointer_width: PointerWidth,
+    pub check_divided_by_zero: bool,
 }
 
 impl From<ParsedCodeGenOptions> for CodeGenOptions {
@@ -75,6 +80,7 @@ impl From<ParsedCodeGenOptions> for CodeGenOptions {
             force_linkage: value.force_linkage,
             vmctx: value.vmctx_mode,
             bound_check: value.memory_mode,
+            check_divided_by_zero: Some(value.check_divided_by_zero),
         }
     }
 }
@@ -114,7 +120,7 @@ pub enum VMContextMode {
 
 #[derive(Debug, PartialEq, Eq, ValueEnum, Clone, Copy, Default)]
 pub enum MemoryMode {
-    /// no-check
+    /// no bound check code is generated
     #[default]
     Hardware,
     /// check using conditional branch
@@ -244,7 +250,8 @@ impl CodeGenContext {
                 String::new()
             }
         });
-        log::debug!("Target triple: {}", triple.to_string());
+        let triple_string = triple.to_string();
+        log::debug!("Target triple: {}", triple_string);
         log::debug!("Target CPU: {}", cpu);
         log::debug!("Target features: {}", features);
         let target = Target::from_triple(&triple).map_err(|e| eyre!("{}", e.to_string()))?;
@@ -271,6 +278,9 @@ impl CodeGenContext {
             vmctx_mode: codegen_opt.vmctx,
             memory_mode: codegen_opt.bound_check,
             pointer_width: PointerWidth::from(&triple),
+            check_divided_by_zero: codegen_opt
+                .check_divided_by_zero
+                .unwrap_or_else(|| !triple_string.contains("x86")),
         };
         if opt.pointer_width == PointerWidth::Bit32 {
             if opt.memory_mode == MemoryMode::Hardware {
@@ -427,6 +437,13 @@ impl CodeGenContext {
         log::debug!("Run LLVM Pass on module");
         let pm = PassManager::create(());
         self.pm.populate_module_pass_manager(&pm);
+        if let Err(e) = module.verify() {
+            bail!(
+                "LLVM Module verfiy error: {}\nmodule:{}\n",
+                e.to_string(),
+                module.to_string()
+            )
+        }
         pm.run_on(&module);
         if let Err(e) = module.verify() {
             bail!(

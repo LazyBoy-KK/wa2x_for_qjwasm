@@ -9,7 +9,7 @@ use std::{ffi::OsStr, path::Path};
 use wasmparser::Parser;
 
 use crate::{engine::Engine, module::*};
-pub(crate) const METADATA_SYMBOL_NAME: &str = "__wasm";
+pub(crate) const METADATA_SYMBOL_NAME: &str = "__wasm\0";
 pub(crate) const WASM_MAGIC: u32 = u32::from_le_bytes([b'\0', b'a', b's', b'm']);
 pub(crate) const ELF_MAGIC: u32 = u32::from_le_bytes([0x7fu8, b'E', b'L', b'F']);
 const MACHO_MAGIC: u32 = 0xfeedfacf;
@@ -22,10 +22,7 @@ pub trait LibraryLoader {
     fn get_sym(&self, symbol: &str) -> Result<NonNull<c_void>>;
     fn get_metadata(&self) -> Result<&'static [u8]> {
         unsafe {
-            let length_ptr = self
-                .get_sym(METADATA_SYMBOL_NAME)?
-                .as_ptr()
-                .cast::<u32>();
+            let length_ptr = self.get_sym(METADATA_SYMBOL_NAME)?.as_ptr().cast::<u32>();
             let meta_ptr = length_ptr.offset(1);
             let magic = meta_ptr.read();
             if magic != WASM_MAGIC {

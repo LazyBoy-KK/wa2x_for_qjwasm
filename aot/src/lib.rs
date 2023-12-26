@@ -64,6 +64,11 @@ pub enum TrapEnum {
     BadSignature = 4,
     /// `unreachable` instruction
     UnreachableCodeReached = 5,
+    StackOverflow = 6,
+    HeapMisaligned = 7,
+    IntegerOverflow = 8,
+    IntegerDivisionByZero = 9,
+    BadConversionToInteger = 10,
 }
 
 #[derive(Debug)]
@@ -82,6 +87,7 @@ struct VMContext<'ctx> {
     force_linkage: Option<Linkage>,
     vmctx_mode: VMContextMode,
     memory_mode: MemoryMode,
+    check_divided_by_zero: bool,
     pointer_width: PointerWidth,
 }
 
@@ -105,6 +111,7 @@ impl<'ctx> VMContext<'ctx> {
             force_linkage: opt.force_linkage,
             vmctx_mode: opt.vmctx_mode,
             memory_mode: opt.memory_mode,
+            check_divided_by_zero: opt.check_divided_by_zero,
             pointer_width: opt.pointer_width,
         }
     }
@@ -146,17 +153,40 @@ impl<'a, 'ctx> ModuleContext<'ctx> {
         self.frame_mut().push(val)
     }
 
+    fn get_block_frame(&self, depth: u32) -> Result<&BlockFrameItem<'ctx>> {
+        self.current().get_block_frame(depth)
+    }
+
     fn get_block_frame_mut(&'a mut self, depth: u32) -> Result<&'a mut BlockFrameItem<'ctx>> {
-        let ctx = self.current_mut();
-        ensure!(
-            (depth as usize) < ctx.block_stack.len(),
-            "depth out of bound"
-        );
-        let frame = ctx.block_stack[ctx.block_stack.len() - (depth as usize + 1)];
-        match &mut ctx.frames[frame] {
-            FrameValue::Block(b) => Ok(b),
-            _ => bail!("mismatch frame type"),
-        }
+        self.current_mut().get_block_frame_mut(depth)
+    }
+
+    fn block_depth(&self) -> usize {
+        self.current().block_depth()
+    }
+
+    pub fn block_is_unreachable(&self, depth: u32) -> Result<bool> {
+        self.current().block_is_unreachable(depth)
+    }
+
+    pub fn get_block(&self, depth: u32) -> Result<BasicBlock<'ctx>> {
+        self.current().get_block(depth)
+    }
+
+    pub fn last_block(&self) -> BasicBlock<'ctx> {
+        self.current().last_block()
+    }
+
+    pub fn last_frame_name(&self) -> &'static str {
+        self.current().last_frame_name()
+    }
+
+    pub fn last_block_is_unreachable(&self) -> bool {
+        self.current().last_block_is_unreachable()
+    }
+
+    pub fn append_basic_block(&mut self, depth: u32, block: BasicBlock<'ctx>) {
+        self.current_mut().append_basic_block(depth, block)
     }
 }
 
@@ -862,20 +892,8 @@ impl<'ctx> ModuleContext<'ctx> {
         );
         utils::set_dso_local(ptr, true);
         let block = self.ctx.append_basic_block(ptr, "entry");
-        let frame_item = BlockFrameItem {
-            inst: BlockInstType::Func,
-            frame_ty: ty.clone(),
-            block,
-            unreachable: false,
-        };
-        self.funcs.push(FunctionContext {
-            locals: vec![],
-            frames: vec![FrameValue::Block(Box::new(frame_item))],
-            block_stack: vec![0],
-            ptr,
-            ty,
-            memory_base: OnceCell::new(),
-        });
+        let func_ctx = FunctionContext::new(block, ty.clone(), ptr);
+        self.funcs.push(func_ctx);
         Ok(())
     }
 
@@ -884,7 +902,7 @@ impl<'ctx> ModuleContext<'ctx> {
         locals: LocalsReader<'ctx>,
         mut ops: OperatorsReader<'ctx>,
     ) -> Result<()> {
-        let block = self.get_basic_block(0)?;
+        let block = self.last_block();
         self.builder.position_at_end(block);
 
         for (i, param) in self
@@ -1009,30 +1027,16 @@ impl<'ctx> ModuleContext<'ctx> {
         Ok(local)
     }
 
-    pub(crate) fn get_block_frame(&self, depth: u32) -> Result<Box<BlockFrameItem<'ctx>>> {
-        let ctx = self.current();
-        ensure!(
-            (depth as usize) < ctx.block_stack.len(),
-            "depth out of bound"
-        );
-        let frame = ctx.block_stack[ctx.block_stack.len() - (depth as usize + 1)];
-        ctx.frames[frame].clone().get_block()
-    }
-
-    pub(crate) fn get_basic_block(&self, depth: u32) -> Result<BasicBlock<'ctx>> {
-        Ok(self.get_block_frame(depth)?.block)
-    }
-
     pub(crate) fn enter_block(
         &mut self,
         mut inst: BlockInstType<'ctx>,
-        frame_ty: FuncType,
+        ty: FuncType,
     ) -> Result<()> {
-        let current_depth = self.current().block_stack.len();
+        let current_depth = self.block_depth();
         let this_name = format!("b{}{}", current_depth, inst);
         let this_block = self
             .ctx
-            .insert_basic_block_after(self.get_basic_block(0)?, &this_name);
+            .insert_basic_block_after(self.last_block(), &this_name);
         let mut after = this_block;
         match &mut inst {
             BlockInstType::If { else_block, .. } => {
@@ -1047,23 +1051,12 @@ impl<'ctx> ModuleContext<'ctx> {
         let then_name = format!(
             "b{}{}_after_{}",
             current_depth - 1,
-            self.get_block_frame(0)?.inst,
+            self.last_frame_name(),
             inst
         );
         let then_block = self.ctx.insert_basic_block_after(after, &then_name);
-        self.get_block_frame_mut(0)?.block = then_block;
-        let current_frame = self.frame().len();
-        let frame_index = current_frame - frame_ty.params().len();
-        self.current_mut().frames.insert(
-            frame_index,
-            FrameValue::Block(Box::new(BlockFrameItem {
-                inst,
-                frame_ty,
-                block: this_block,
-                unreachable: false,
-            })),
-        );
-        self.current_mut().block_stack.push(current_frame);
+        self.current_mut()
+            .enter_block(inst, ty, this_block, then_block);
         Ok(())
     }
 
@@ -1086,46 +1079,53 @@ impl<'ctx> ModuleContext<'ctx> {
         Ok(())
     }
 
-    pub(crate) fn create_br_target(&self, relative_depth: u32) -> Result<BasicBlock> {
-        ensure!(
-            !self.get_block_frame(relative_depth)?.unreachable,
-            "br to unreachable block"
-        );
-        let target_block = match &self.get_block_frame(relative_depth)?.inst {
+    pub(crate) fn add_br_target_and_get_block(&self, relative_depth: u32) -> Result<BasicBlock> {
+        self.add_br_table_target(relative_depth)?;
+        match &self.get_block_frame(relative_depth)?.inst {
             BlockInstType::Func => {
-                let current_block = self.get_basic_block(0)?;
+                let current_block = self.last_block();
                 let return_block = self.ctx.insert_basic_block_after(current_block, "b0func");
                 self.builder.position_at_end(return_block);
                 self.build_return()?;
                 self.builder.position_at_end(current_block);
-                return_block
+                Ok(return_block)
             }
             BlockInstType::Block { result }
             | BlockInstType::Else { result }
+            | BlockInstType::If { result, .. } => self.get_block(relative_depth + 1),
+            BlockInstType::Loop { label, .. } => Ok(*label),
+        }
+    }
+
+    pub(crate) fn add_br_table_target(&self, relative_depth: u32) -> Result<()> {
+        if self.last_block_is_unreachable() {
+            return Ok(());
+        }
+        let target_block = match &self.get_block_frame(relative_depth)?.inst {
+            BlockInstType::Func => {}
+            BlockInstType::Block { result }
+            | BlockInstType::Else { result }
             | BlockInstType::If { result, .. } => {
-                let incoming_block = self.get_basic_block(0)?;
-                let ty = self.get_block_frame(relative_depth)?.frame_ty;
+                let incoming_block = self.last_block();
+                let ty = self.current().get_block_frame_ty(relative_depth)?;
                 self.br_add_phi_incoming(&result, ty.results(), incoming_block)?;
-                self.get_basic_block(relative_depth + 1)?
             }
-            BlockInstType::Loop { params, label } => {
-                let incoming_block = self.get_basic_block(0)?;
-                let ty = self.get_block_frame(relative_depth)?.frame_ty;
+            BlockInstType::Loop { params, .. } => {
+                let incoming_block = self.last_block();
+                let ty = self.current().get_block_frame_ty(relative_depth)?;
                 self.br_add_phi_incoming(&params, ty.params(), incoming_block)?;
-                *label
             }
         };
-        Ok(target_block)
+        Ok(())
     }
 
     pub(crate) fn create_unreachable_block(&mut self) -> Result<()> {
-        let current_block = self.get_basic_block(0)?;
+        let current_block = self.last_block();
         let tmp_block = self
             .ctx
             .insert_basic_block_after(current_block, "unreachable_block");
         self.builder.position_at_end(tmp_block);
-        self.get_block_frame_mut(0)?.block = tmp_block;
-        self.get_block_frame_mut(0)?.unreachable = true;
+        self.current_mut().append_unreachable_block(tmp_block);
         Ok(())
     }
 
@@ -1137,14 +1137,37 @@ impl<'ctx> ModuleContext<'ctx> {
         }
     }
 
+    pub(crate) fn get_memory_page_num(&mut self) -> Result<IntValue<'ctx>> {
+        if let Some(mem) = &self.vmctx.memory {
+            let mut ptr = self.build_get_current_vmctx(mem.page_num, "page_num_ptr")?;
+            if mem.vis != MemoryVisibility::Private {
+                ptr = self
+                    .builder
+                    .build_load(self.ptr_ty(), ptr, "page_num_export_ptr")?
+                    .into_pointer_value();
+            }
+            let val = self
+                .builder
+                .build_load(self.ctx.i32_type(), ptr, "page_num")?
+                .into_int_value();
+            if mem.vis == MemoryVisibility::Shared {
+                let inst = self
+                    .last_block()
+                    .get_last_instruction()
+                    .context("last inst")?;
+                inst.set_alignment(4).unwrap();
+                inst.set_atomic_ordering(inkwell::AtomicOrdering::Acquire)
+                    .unwrap();
+            }
+            Ok(val)
+        } else {
+            bail!("memory is not exsit")
+        }
+    }
+
     /// this return a 64bit memory size
-    pub(crate) fn get_memory_size(&mut self) -> Result<IntValue<'ctx>> {
-        self.visit_memory_size(0, 0)?;
-        let page_num = self
-            .frame_mut()
-            .pop()
-            .context("get memory size")?
-            .get_i32()?;
+    pub(crate) fn get_memory_size64(&mut self) -> Result<IntValue<'ctx>> {
+        let page_num = self.get_memory_page_num()?;
         let page_shift = self.ctx.i32_type().const_int(16, false);
         let memory_size = self
             .builder
@@ -1163,11 +1186,7 @@ impl<'ctx> ModuleContext<'ctx> {
     ) -> Result<PointerValue<'ctx>> {
         ensure!(memarg.memory == 0, "don't support multi-memory");
         let base = self.get_memory_base()?;
-        let offset = self
-            .frame_mut()
-            .pop()
-            .context("get memory offset")?
-            .get_i32()?;
+        let offset = self.frame_pop().context("get memory offset")?.get_i32()?;
         let mut offset64 =
             self.builder
                 .build_int_z_extend(offset, self.ctx.i64_type(), "addr_base")?;
@@ -1178,7 +1197,7 @@ impl<'ctx> ModuleContext<'ctx> {
             offset64 = self.builder.build_int_add(offset64, rhs, "addr_offset")?;
         }
         if self.vmctx.memory_mode == MemoryMode::Branch {
-            let memory_size = self.get_memory_size()?;
+            let memory_size = self.get_memory_size64()?;
             let access_size = self.ctx.i64_type().const_int(size as u64, false);
             let offset_end =
                 self.builder
@@ -1205,7 +1224,7 @@ impl<'ctx> ModuleContext<'ctx> {
         let val = self
             .builder
             .build_int_z_extend(val, self.ctx.i32_type(), "i1toi32")?;
-        self.frame_mut().push(FrameValue::I32(val));
+        self.frame_push(FrameValue::I32(val));
         Ok(())
     }
 
@@ -1216,7 +1235,7 @@ impl<'ctx> ModuleContext<'ctx> {
         let val = self
             .builder
             .build_int_z_extend(val, self.ctx.i32_type(), "i1toi32")?;
-        self.frame_mut().push(FrameValue::I32(val));
+        self.frame_push(FrameValue::I32(val));
         Ok(())
     }
 
@@ -1227,7 +1246,7 @@ impl<'ctx> ModuleContext<'ctx> {
         let val = self
             .builder
             .build_int_z_extend(val, self.ctx.i32_type(), "i1toi32")?;
-        self.frame_mut().push(FrameValue::I32(val));
+        self.frame_push(FrameValue::I32(val));
         Ok(())
     }
 
@@ -1238,7 +1257,7 @@ impl<'ctx> ModuleContext<'ctx> {
         let val = self
             .builder
             .build_int_z_extend(val, self.ctx.i32_type(), "i1toi32")?;
-        self.frame_mut().push(FrameValue::I32(val));
+        self.frame_push(FrameValue::I32(val));
         Ok(())
     }
 
@@ -1288,21 +1307,29 @@ impl<'ctx> ModuleContext<'ctx> {
         }
     }
 
+    // TODO: set unlikely attribute to trap branch
     fn trap_if(&mut self, val: IntValue<'ctx>, reason: TrapEnum) -> Result<()> {
         let fail_block = self
             .ctx
-            .insert_basic_block_after(self.get_basic_block(0)?, "check_fail");
-        let current_depth = self.current().block_stack.len();
-        let this_name = format!("b{}{}", current_depth, self.get_block_frame(0)?.inst);
+            .insert_basic_block_after(self.last_block(), "check_fail");
+        let this_name = format!("b{}{}", self.block_depth(), self.last_frame_name());
         let then_block = self.ctx.insert_basic_block_after(fail_block, &this_name);
         self.builder
             .build_conditional_branch(val, fail_block, then_block)?;
         self.builder.position_at_end(fail_block);
         self.build_trap(reason)?;
         self.builder.position_at_end(then_block);
-        self.get_block_frame_mut(0)?.block = then_block;
+        self.append_basic_block(0, then_block);
         Ok(())
     }
+}
+
+macro_rules! ignore_unreachable_code {
+    ($self: expr) => {
+        if $self.last_block_is_unreachable() {
+            return Ok(());
+        }
+    };
 }
 
 macro_rules! visit_proposal_threads_self {
@@ -1712,7 +1739,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // 2.4.8. Control Instructions
 
     fn visit_unreachable(&mut self) -> Self::Output {
-        // FIXME: using throw
+        ignore_unreachable_code!(self);
         self.build_trap(TrapEnum::UnreachableCodeReached)?;
         self.create_unreachable_block()?;
         Ok(())
@@ -1723,21 +1750,20 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_block(&mut self, blockty: BlockType) -> Self::Output {
-        self.enter_block(
-            BlockInstType::Block { result: vec![] },
-            self.block_to_func_ty(blockty),
-        )?;
-        let this_block = self.get_basic_block(0)?;
+        ignore_unreachable_code!(self);
+        let ty = self.block_to_func_ty(blockty);
+        self.enter_block(BlockInstType::Block { result: vec![] }, ty.clone())?;
+        let this_block = self.get_block(0)?;
         self.builder.build_unconditional_branch(this_block)?;
-        let ty = self.get_block_frame(0)?.frame_ty.clone();
         if !ty.results().is_empty() {
-            let then_block = self.get_basic_block(1)?;
+            let then_block = self.get_block(1)?;
             self.builder.position_at_end(then_block);
-            let name = format!("block{}_param", self.current().block_stack.len());
-            let result = ty.results().to_vec();
+            let name = format!("block{}_param", self.block_depth());
+            let result = ty.results();
             for i in 0..result.len() {
-                let ty = result[i];
-                let phi = self.builder.build_phi(self.map_wasm_type(ty), &name)?;
+                let phi = self
+                    .builder
+                    .build_phi(self.map_wasm_type(result[i]), &name)?;
                 match &mut self.get_block_frame_mut(0)?.inst {
                     BlockInstType::Block { result } => result.push(phi),
                     _ => unreachable!(),
@@ -1749,21 +1775,21 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_loop(&mut self, blockty: BlockType) -> Self::Output {
-        let incoming_block = self.get_basic_block(0)?;
-        let tmp = self.get_basic_block(0)?; // replaced by enter_block to this_block;
+        ignore_unreachable_code!(self);
+        let ty = self.block_to_func_ty(blockty);
+        let incoming_block = self.last_block();
         self.enter_block(
             BlockInstType::Loop {
                 params: vec![],
-                label: tmp,
+                label: self.last_block(), // replaced by enter_block to this_block;
             },
-            self.block_to_func_ty(blockty),
+            ty.clone(),
         )?;
-        let this_block = self.get_basic_block(0)?;
+        let this_block = self.last_block();
         self.builder.build_unconditional_branch(this_block)?;
         self.builder.position_at_end(this_block);
-        let ty = self.get_block_frame(0)?.frame_ty.clone();
         if !ty.params().is_empty() {
-            let name = format!("loop{}_param", self.current().block_stack.len());
+            let name = format!("loop{}_param", self.block_depth());
             let param = ty.params();
             let frame_base = self.frame().len() - param.len();
             for i in 0..param.len() {
@@ -1783,28 +1809,36 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_if(&mut self, blockty: BlockType) -> Self::Output {
-        let cond = self.get_i32_to_i1()?;
-        let tmp = self.get_basic_block(0)?; // replaced by enter_block
+        let ty = self.block_to_func_ty(blockty);
+        let double_unreachable = self.block_is_unreachable(1).ok() == Some(true);
+        let cond = if !double_unreachable {
+            self.get_i32_to_i1()?
+        } else {
+            self.ctx.i32_type().const_zero()
+        };
         self.enter_block(
             BlockInstType::If {
                 params: vec![],
                 result: vec![],
-                else_block: tmp,
+                else_block: self.last_block(), // replaced by enter_block to new_block;
             },
-            self.block_to_func_ty(blockty),
+            ty.clone(),
         )?;
-        let then_block = self.get_basic_block(0)?;
-        let else_block = match self.get_block_frame(0)?.inst {
-            BlockInstType::If { else_block, .. } => else_block,
+        // unreachable if block in unreachable block
+        if double_unreachable {
+            return Ok(());
+        }
+        let then_block = self.last_block();
+        let else_block = match &self.get_block_frame(0)?.inst {
+            BlockInstType::If { else_block, .. } => *else_block,
             _ => unreachable!(),
         };
-        let end_block = self.get_basic_block(1)?;
+        let end_block = self.get_block(1)?;
         self.builder
             .build_conditional_branch(cond, then_block, else_block)?;
-        let ty = self.get_block_frame(0)?.frame_ty.clone();
         if !ty.results().is_empty() {
             self.builder.position_at_end(end_block);
-            let name = format!("if_else{}_result", self.current().block_stack.len());
+            let name = format!("if_else{}_result", self.block_depth());
             let result = ty.results();
             for i in 0..result.len() {
                 let ty = result[i];
@@ -1828,49 +1862,10 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_else(&mut self) -> Self::Output {
-        let if_block = self.get_basic_block(0)?;
-        let end_block = self.get_basic_block(1)?;
-        let is_unreachable = self.get_block_frame(0)?.unreachable;
-        let inst = std::mem::replace(
-            &mut self.get_block_frame_mut(0)?.inst,
-            BlockInstType::Else { result: vec![] },
-        );
-        let (else_block, params, result) = match inst {
-            BlockInstType::If {
-                else_block,
-                params,
-                result,
-            } => (else_block, params, result),
-            _ => unreachable!(),
-        };
-        self.get_block_frame_mut(0)?.block = else_block;
-        let ty = self.get_block_frame_mut(0)?.frame_ty.clone();
-        if !ty.results().is_empty() {
-            let frame_base = self.frame().len() - result.len();
-            if !is_unreachable {
-                for i in 0..result.len() {
-                    let phi = result[i];
-                    let val = self.frame()[frame_base + i].clone().into_val();
-                    phi.add_incoming(&[(&val, if_block)]);
-                }
-            }
-            let frame = *self.current().block_stack.last().unwrap();
-            self.frame_mut().truncate(frame + 1);
-            match &mut self.get_block_frame_mut(0)?.inst {
-                BlockInstType::Else {
-                    result: else_result,
-                } => *else_result = result,
-                _ => unreachable!(),
-            }
-        }
-        if !ty.params().is_empty() {
-            self.frame_mut().extend_from_slice(&params);
-        }
-        if is_unreachable {
-            if_block.remove_from_function().unwrap();
-            self.get_block_frame_mut(0)?.unreachable = false;
-        } else {
-            self.builder.build_unconditional_branch(end_block)?;
+        let (else_block, is_unreachable) = self.current_mut().enter_else()?;
+        if !is_unreachable {
+            self.builder
+                .build_unconditional_branch(self.get_block(1)?)?;
         }
         self.builder.position_at_end(else_block);
         Ok(())
@@ -1893,127 +1888,74 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_end(&mut self) -> Self::Output {
-        let inst = self.get_block_frame(0)?.inst.clone();
-        let is_unreachable = self.get_block_frame(0)?.unreachable;
-        if is_unreachable {
-            let block = self.get_basic_block(0)?;
-            block
-                .remove_from_function()
-                .map_err(|_| anyhow!("can't remove basic block"))?;
-        }
+        let (inst, is_unreachable) = self.current_mut().exit_block()?;
         match inst {
             BlockInstType::Func => {
                 if !is_unreachable {
                     return self.build_return();
                 }
             }
-            BlockInstType::Loop { params, label } => {
-                let target = self.get_basic_block(1)?;
-                if !is_unreachable {
-                    self.builder.build_unconditional_branch(target)?;
-                    let result_len = self.get_block_frame(0)?.frame_ty.results().len();
-                    let frame_base = self.frame().len() - result_len;
-                    let frame = self.current_mut().block_stack.pop().context("end")?;
-                    ensure!(frame == frame_base - 1, "frame is not balanced");
-                    self.frame_mut().remove(frame);
-                } else {
-                    self.get_block_frame_mut(1)?.unreachable = true;
-                    let frame = self.current_mut().block_stack.pop().context("end")?;
-                    self.frame_mut().truncate(frame);
-                }
-                self.builder.position_at_end(target);
-            }
-            BlockInstType::Block { result } | BlockInstType::Else { result } => {
-                let target = self.get_basic_block(1)?;
-                let incoming_block = self.get_basic_block(0)?;
-                let result_ty = self.get_block_frame(0)?.frame_ty.to_owned();
+            BlockInstType::Loop { .. }
+            | BlockInstType::Block { .. }
+            | BlockInstType::Else { .. } => {
+                let target = self.last_block();
                 if !is_unreachable {
                     self.builder.build_unconditional_branch(target)?;
                 }
                 self.builder.position_at_end(target);
-                let frame_base = self.frame().len() - result.len();
-                let frame = self.current_mut().block_stack.pop().context("end")?;
-                if !is_unreachable {
-                    ensure!(frame == frame_base - 1, "frame is not balanced");
-                    for i in 0..result.len() {
-                        let val = self.frame()[frame_base + i].clone().into_val();
-                        result[i].add_incoming(&[(&val, incoming_block)])
-                    }
-                }
-                self.frame_mut().truncate(frame);
-                for i in 0..result.len() {
-                    let val = result[i].as_basic_value();
-                    self.frame_mut()
-                        .push(Self::basic_value_to_frame(val, result_ty.results()[i])?);
-                }
             }
             BlockInstType::If {
                 params,
                 result,
                 else_block,
             } => {
-                ensure!(
-                    params.is_empty(),
-                    "missing else branch for if block with params"
-                );
-                ensure!(
-                    result.is_empty(),
-                    "missing else branch for if block with result"
-                );
-                let target = self.get_basic_block(1)?;
+                let target = self.last_block();
                 if !is_unreachable {
                     self.builder.build_unconditional_branch(target)?;
                 }
                 self.builder.position_at_end(else_block);
                 self.builder.build_unconditional_branch(target)?;
                 self.builder.position_at_end(target);
-                let frame_base = self.frame().len();
-                let frame = self.current_mut().block_stack.pop().context("end")?;
-                ensure!(
-                    is_unreachable || (frame == frame_base - 1),
-                    "frame is not balanced"
-                );
-                self.frame_mut().truncate(frame);
             }
         }
         Ok(())
     }
 
     fn visit_br(&mut self, relative_depth: u32) -> Self::Output {
-        let target_block = self.create_br_target(relative_depth)?;
+        ignore_unreachable_code!(self);
+        let target_block = self.add_br_target_and_get_block(relative_depth)?;
         let val = self.builder.build_unconditional_branch(target_block)?;
         self.create_unreachable_block()?;
         Ok(())
     }
 
     fn visit_br_if(&mut self, relative_depth: u32) -> Self::Output {
+        ignore_unreachable_code!(self);
         let cond = self.get_i32_to_i1()?;
-        let current_block = self.get_basic_block(0)?;
-        let target_block = self.create_br_target(relative_depth)?;
-        let else_name = format!(
-            "b{}{}",
-            self.current().block_stack.len() - 1,
-            self.get_block_frame(0)?.inst
-        );
+        let current_block = self.last_block();
+        let target_block = self.add_br_target_and_get_block(relative_depth)?;
+        let else_name = format!("b{}{}", self.block_depth() - 1, self.last_frame_name());
         let else_block = self.ctx.insert_basic_block_after(current_block, &else_name);
         self.builder
             .build_conditional_branch(cond, target_block, else_block)?;
-        self.get_block_frame_mut(0)?.block = else_block;
+        self.append_basic_block(0, else_block);
         self.builder.position_at_end(else_block);
         Ok(())
     }
 
     fn visit_br_table(&mut self, targets: BrTable<'ctx>) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("br_table")?.get_i32()?;
         let mut cases = vec![];
         let mut maps = HashMap::new();
         for (val, depth) in targets.targets().enumerate() {
             let depth = depth?;
             let target_block = if !maps.contains_key(&depth) {
-                let block = self.create_br_target(depth)?;
+                let block = self.add_br_target_and_get_block(depth)?;
                 maps.insert(depth, block);
                 block
             } else {
+                self.add_br_table_target(depth)?;
                 *maps.get(&depth).unwrap()
             };
             let val = self.ctx.i32_type().const_int(val as u64, false);
@@ -2021,9 +1963,10 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         }
         let default_depth = targets.default();
         let else_block = if maps.contains_key(&default_depth) {
+            self.add_br_table_target(default_depth)?;
             *maps.get(&default_depth).unwrap()
         } else {
-            self.create_br_target(default_depth)?
+            self.add_br_target_and_get_block(default_depth)?
         };
         let switch = self.builder.build_switch(val, else_block, &cases)?;
         self.create_unreachable_block()?;
@@ -2031,12 +1974,14 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_return(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_return()?;
         self.create_unreachable_block()?;
         Ok(())
     }
 
     fn visit_call(&mut self, function_index: u32) -> Self::Output {
+        ignore_unreachable_code!(self);
         let (ptr, ty) = if (function_index as usize) < self.vmctx.import_funcs.len() {
             let func = &self.vmctx.import_funcs[function_index as usize];
             (func.ptr, func.ty.clone())
@@ -2078,6 +2023,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         table_index: u32,
         table_byte: u8,
     ) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("call_indirect")?.get_i32()?;
         // FIXME: what's table_byte
         let vmctx = self.get_current_vmctx_ptr()?;
@@ -2107,7 +2053,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         };
         let outofbound =
             self.builder
-                .build_int_compare(IntPredicate::UGT, val, len, "table_outofbound")?;
+                .build_int_compare(IntPredicate::UGE, val, len, "table_outofbound")?;
         self.trap_if(outofbound, TrapEnum::TableOutOfBounds)?;
 
         let mut table_ptr = self
@@ -2233,10 +2179,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // 2.4.4. Parametric Instructions
 
     fn visit_drop(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.frame_pop().context("drop").map(|_| ())
     }
 
     fn visit_select(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let cond = self.get_i32_to_i1()?;
         let val0 = self.frame_pop().context("select")?;
         let val1 = self.frame_pop().context("select")?;
@@ -2258,6 +2206,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // wasm 2.0: reference-types
     fn visit_typed_select(&mut self, ty: ValType) -> Self::Output {
+        ignore_unreachable_code!(self);
         let cond = self.get_i32_to_i1()?;
         let val0 = self.frame_pop().context("select")?;
         let val1 = self.frame_pop().context("select")?;
@@ -2275,6 +2224,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // 2.4.5. Variable Instructions
 
     fn visit_local_get(&mut self, local_index: u32) -> Self::Output {
+        ignore_unreachable_code!(self);
         let (ptr, ty) = self.get_local_ty(local_index)?;
         let val = self.builder.build_load(
             self.map_wasm_type(ty),
@@ -2286,6 +2236,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_local_set(&mut self, local_index: u32) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("local.set")?;
         let local = self.get_local(local_index, val.ty())?;
         self.builder.build_store(local, val.into_val())?;
@@ -2293,6 +2244,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_local_tee(&mut self, local_index: u32) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame().last().context("local.tee")?.to_owned();
         let local = self.get_local(local_index, val.ty())?;
         self.builder.build_store(local, val.into_val())?;
@@ -2300,6 +2252,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_global_get(&mut self, index: u32) -> Self::Output {
+        ignore_unreachable_code!(self);
         match self
             .vmctx
             .globals
@@ -2330,6 +2283,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_global_set(&mut self, index: u32) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("global.set")?;
         match self
             .vmctx
@@ -2360,12 +2314,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     //    2.4.7. Memory Instructions
 
     fn visit_i32_load(&mut self, memarg: MemArg) -> Self::Output {
+        ignore_unreachable_code!(self);
         let ptr = self.get_memory_ptr(&memarg, 4, "i32.load.ptr")?;
         let val = self
             .builder
             .build_load(self.ctx.i32_type(), ptr, "i32.load")?;
-        self.get_block_frame(0)?
-            .block
+        self.last_block()
             .get_last_instruction()
             .context("last inst")?
             .set_alignment(2u32.pow(memarg.align as u32))
@@ -2376,12 +2330,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_load(&mut self, memarg: MemArg) -> Self::Output {
+        ignore_unreachable_code!(self);
         let ptr = self.get_memory_ptr(&memarg, 8, "i64.load.ptr")?;
         let val = self
             .builder
             .build_load(self.ctx.i64_type(), ptr, "i64.load")?;
-        self.get_block_frame(0)?
-            .block
+        self.last_block()
             .get_last_instruction()
             .context("last inst")?
             .set_alignment(2u32.pow(memarg.align as u32))
@@ -2392,12 +2346,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_load(&mut self, memarg: MemArg) -> Self::Output {
+        ignore_unreachable_code!(self);
         let ptr = self.get_memory_ptr(&memarg, 4, "f32.load.ptr")?;
         let val = self
             .builder
             .build_load(self.ctx.f32_type(), ptr, "f32.load")?;
-        self.get_block_frame(0)?
-            .block
+        self.last_block()
             .get_last_instruction()
             .context("last inst")?
             .set_alignment(2u32.pow(memarg.align as u32))
@@ -2408,12 +2362,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_load(&mut self, memarg: MemArg) -> Self::Output {
+        ignore_unreachable_code!(self);
         let ptr = self.get_memory_ptr(&memarg, 8, "f64.load.ptr")?;
         let val = self
             .builder
             .build_load(self.ctx.f64_type(), ptr, "f64.load")?;
-        self.get_block_frame(0)?
-            .block
+        self.last_block()
             .get_last_instruction()
             .context("last inst")?
             .set_alignment(2u32.pow(memarg.align as u32))
@@ -2424,10 +2378,10 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_load8_s(&mut self, memarg: MemArg) -> Self::Output {
+        ignore_unreachable_code!(self);
         let ptr = self.get_memory_ptr(&memarg, 1, "i32.load.ptr")?;
         let val = self.builder.build_load(self.ctx.i8_type(), ptr, "load8")?;
-        self.get_block_frame(0)?
-            .block
+        self.last_block()
             .get_last_instruction()
             .context("last inst")?
             .set_alignment(2u32.pow(memarg.align as u32))
@@ -2442,10 +2396,10 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_load8_u(&mut self, memarg: MemArg) -> Self::Output {
+        ignore_unreachable_code!(self);
         let ptr = self.get_memory_ptr(&memarg, 1, "i32.load.ptr")?;
         let val = self.builder.build_load(self.ctx.i8_type(), ptr, "load8")?;
-        self.get_block_frame(0)?
-            .block
+        self.last_block()
             .get_last_instruction()
             .context("last inst")?
             .set_alignment(2u32.pow(memarg.align as u32))
@@ -2460,12 +2414,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_load16_s(&mut self, memarg: MemArg) -> Self::Output {
+        ignore_unreachable_code!(self);
         let ptr = self.get_memory_ptr(&memarg, 2, "i32.load.ptr")?;
         let val = self
             .builder
             .build_load(self.ctx.i16_type(), ptr, "load16")?;
-        self.get_block_frame(0)?
-            .block
+        self.last_block()
             .get_last_instruction()
             .context("last inst")?
             .set_alignment(2u32.pow(memarg.align as u32))
@@ -2480,12 +2434,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_load16_u(&mut self, memarg: MemArg) -> Self::Output {
+        ignore_unreachable_code!(self);
         let ptr = self.get_memory_ptr(&memarg, 2, "i32.load.ptr")?;
         let val = self
             .builder
             .build_load(self.ctx.i16_type(), ptr, "load16")?;
-        self.get_block_frame(0)?
-            .block
+        self.last_block()
             .get_last_instruction()
             .context("last inst")?
             .set_alignment(2u32.pow(memarg.align as u32))
@@ -2500,10 +2454,10 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_load8_s(&mut self, memarg: MemArg) -> Self::Output {
+        ignore_unreachable_code!(self);
         let ptr = self.get_memory_ptr(&memarg, 1, "i64.load.ptr")?;
         let val = self.builder.build_load(self.ctx.i8_type(), ptr, "load8")?;
-        self.get_block_frame(0)?
-            .block
+        self.last_block()
             .get_last_instruction()
             .context("last inst")?
             .set_alignment(2u32.pow(memarg.align as u32))
@@ -2518,10 +2472,10 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_load8_u(&mut self, memarg: MemArg) -> Self::Output {
+        ignore_unreachable_code!(self);
         let ptr = self.get_memory_ptr(&memarg, 1, "i64.load.ptr")?;
         let val = self.builder.build_load(self.ctx.i8_type(), ptr, "load8")?;
-        self.get_block_frame(0)?
-            .block
+        self.last_block()
             .get_last_instruction()
             .context("last inst")?
             .set_alignment(2u32.pow(memarg.align as u32))
@@ -2536,12 +2490,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_load16_s(&mut self, memarg: MemArg) -> Self::Output {
+        ignore_unreachable_code!(self);
         let ptr = self.get_memory_ptr(&memarg, 2, "i64.load.ptr")?;
         let val = self
             .builder
             .build_load(self.ctx.i16_type(), ptr, "load16")?;
-        self.get_block_frame(0)?
-            .block
+        self.last_block()
             .get_last_instruction()
             .context("last inst")?
             .set_alignment(2u32.pow(memarg.align as u32))
@@ -2556,12 +2510,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_load16_u(&mut self, memarg: MemArg) -> Self::Output {
+        ignore_unreachable_code!(self);
         let ptr = self.get_memory_ptr(&memarg, 2, "i64.load.ptr")?;
         let val = self
             .builder
             .build_load(self.ctx.i16_type(), ptr, "load16")?;
-        self.get_block_frame(0)?
-            .block
+        self.last_block()
             .get_last_instruction()
             .context("last inst")?
             .set_alignment(2u32.pow(memarg.align as u32))
@@ -2576,12 +2530,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_load32_s(&mut self, memarg: MemArg) -> Self::Output {
+        ignore_unreachable_code!(self);
         let ptr = self.get_memory_ptr(&memarg, 4, "i64.load.ptr")?;
         let val = self
             .builder
             .build_load(self.ctx.i32_type(), ptr, "load32")?;
-        self.get_block_frame(0)?
-            .block
+        self.last_block()
             .get_last_instruction()
             .context("last inst")?
             .set_alignment(2u32.pow(memarg.align as u32))
@@ -2596,12 +2550,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_load32_u(&mut self, memarg: MemArg) -> Self::Output {
+        ignore_unreachable_code!(self);
         let ptr = self.get_memory_ptr(&memarg, 4, "i64.load.ptr")?;
         let val = self
             .builder
             .build_load(self.ctx.i32_type(), ptr, "load32")?;
-        self.get_block_frame(0)?
-            .block
+        self.last_block()
             .get_last_instruction()
             .context("last inst")?
             .set_alignment(2u32.pow(memarg.align as u32))
@@ -2616,6 +2570,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_store(&mut self, memarg: MemArg) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i32.store")?.get_i32()?;
         let ptr = self.get_memory_ptr(&memarg, 4, "i32.store.ptr")?;
         let inst = self.builder.build_store(ptr, val)?;
@@ -2624,6 +2579,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_store(&mut self, memarg: MemArg) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i64.store")?.get_i64()?;
         let ptr = self.get_memory_ptr(&memarg, 8, "i64.store.ptr")?;
         let inst = self.builder.build_store(ptr, val)?;
@@ -2632,6 +2588,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_store(&mut self, memarg: MemArg) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f32.store")?.get_f32()?;
         let ptr = self.get_memory_ptr(&memarg, 4, "f32.store.ptr")?;
         let inst = self.builder.build_store(ptr, val)?;
@@ -2640,6 +2597,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_store(&mut self, memarg: MemArg) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f64.store")?.get_f64()?;
         let ptr = self.get_memory_ptr(&memarg, 8, "f64.store.ptr")?;
         let inst = self.builder.build_store(ptr, val)?;
@@ -2648,6 +2606,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_store8(&mut self, memarg: MemArg) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i32.store8")?.get_i32()?;
         let val = self
             .builder
@@ -2659,6 +2618,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_store16(&mut self, memarg: MemArg) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i32.store16")?.get_i32()?;
         let val = self
             .builder
@@ -2670,6 +2630,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_store8(&mut self, memarg: MemArg) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i64.store8")?.get_i64()?;
         let val = self
             .builder
@@ -2681,6 +2642,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_store16(&mut self, memarg: MemArg) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i64.store16")?.get_i64()?;
         let val = self
             .builder
@@ -2692,6 +2654,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_store32(&mut self, memarg: MemArg) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i64.store32")?.get_i64()?;
         let val = self
             .builder
@@ -2703,38 +2666,16 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_memory_size(&mut self, mem: u32, mem_byte: u8) -> Self::Output {
-        if let Some(mem) = &self.vmctx.memory {
-            let mut ptr = self.build_get_current_vmctx(mem.page_num, "page_num_ptr")?;
-            if mem.vis != MemoryVisibility::Private {
-                ptr = self
-                    .builder
-                    .build_load(self.ptr_ty(), ptr, "page_num_export_ptr")?
-                    .into_pointer_value();
-            }
-            let val = self
-                .builder
-                .build_load(self.ctx.i32_type(), ptr, "page_num")?
-                .into_int_value();
-            if mem.vis == MemoryVisibility::Shared {
-                let inst = self
-                    .get_block_frame(0)?
-                    .block
-                    .get_last_instruction()
-                    .context("last inst")?;
-                inst.set_alignment(4).unwrap();
-                inst.set_atomic_ordering(inkwell::AtomicOrdering::Acquire)
-                    .unwrap();
-            }
-            self.frame_push(FrameValue::I32(val));
-        } else {
-            bail!("memory is not exsit")
-        }
+        ignore_unreachable_code!(self);
+        let val = self.get_memory_page_num()?;
+        self.frame_push(FrameValue::I32(val));
         Ok(())
     }
 
     fn visit_memory_grow(&mut self, mem: u32, mem_byte: u8) -> Self::Output {
         ensure!(mem == 0, "don't support multi-memory");
         ensure!(mem_byte == 0, "TODO");
+        ignore_unreachable_code!(self);
         let size = self.frame_pop().context("memory.grow")?.get_i32()?;
         let get_func = self.get_wasm_memory_grow();
         let func = self.builder.build_call(
@@ -2750,18 +2691,21 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // 2.4.1. Numeric Instructions
 
     fn visit_i32_const(&mut self, value: i32) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.ctx.i32_type().const_int(value as u64, false);
         self.frame_push(FrameValue::I32(val));
         Ok(())
     }
 
     fn visit_i64_const(&mut self, value: i64) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.ctx.i64_type().const_int(value as u64, false);
         self.frame_push(FrameValue::I64(val));
         Ok(())
     }
 
     fn visit_f32_const(&mut self, value: Ieee32) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self
             .ctx
             .f32_type()
@@ -2771,6 +2715,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_const(&mut self, value: Ieee64) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self
             .ctx
             .f64_type()
@@ -2799,6 +2744,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // 2.4.1. Numeric Instructions
 
     fn visit_i32_eqz(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i32.eqz")?.get_i32()?;
         let zero = self.ctx.i32_type().const_zero();
         let val = self
@@ -2812,46 +2758,57 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_eq(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_i32_binop("i32.eq", IntPredicate::EQ)
     }
 
     fn visit_i32_ne(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_i32_binop("i32.ne", IntPredicate::NE)
     }
 
     fn visit_i32_lt_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_i32_binop("i32.lt_s", IntPredicate::SLT)
     }
 
     fn visit_i32_lt_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_i32_binop("i32.lt_u", IntPredicate::ULT)
     }
 
     fn visit_i32_gt_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_i32_binop("i32.gt_s", IntPredicate::SGT)
     }
 
     fn visit_i32_gt_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_i32_binop("i32.gt_u", IntPredicate::UGT)
     }
 
     fn visit_i32_le_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_i32_binop("i32.le_s", IntPredicate::SLE)
     }
 
     fn visit_i32_le_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_i32_binop("i32.le_u", IntPredicate::ULE)
     }
 
     fn visit_i32_ge_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_i32_binop("i32.ge_s", IntPredicate::SGE)
     }
 
     fn visit_i32_ge_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_i32_binop("i32.ge_u", IntPredicate::UGE)
     }
 
     fn visit_i64_eqz(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i64.eqz")?.get_i64()?;
         let zero = self.ctx.i64_type().const_zero();
         let val = self
@@ -2865,96 +2822,119 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_eq(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_i64_binop("i64.eq", IntPredicate::EQ)
     }
 
     fn visit_i64_ne(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_i64_binop("i64.ne", IntPredicate::NE)
     }
 
     fn visit_i64_lt_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_i64_binop("i64.lt_s", IntPredicate::SLT)
     }
 
     fn visit_i64_lt_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_i64_binop("i64.lt_u", IntPredicate::ULT)
     }
 
     fn visit_i64_gt_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_i64_binop("i64.gt_s", IntPredicate::SGT)
     }
 
     fn visit_i64_gt_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_i64_binop("i64.gt_u", IntPredicate::UGT)
     }
 
     fn visit_i64_le_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_i64_binop("i64.le_s", IntPredicate::SLE)
     }
 
     fn visit_i64_le_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_i64_binop("i64.le_u", IntPredicate::ULE)
     }
 
     fn visit_i64_ge_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_i64_binop("i64.ge_s", IntPredicate::SGE)
     }
 
     fn visit_i64_ge_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_i64_binop("i64.ge_u", IntPredicate::UGE)
     }
 
     fn visit_f32_eq(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         // Returns true if `left` == `right` and neither are NaN
         self.build_f32_binop("f32.eq", FloatPredicate::OEQ)
     }
 
     fn visit_f32_ne(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         // Returns true if `left` != `right` or either is NaN
         self.build_f32_binop("f32.ne", FloatPredicate::UNE)
     }
 
     fn visit_f32_lt(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_f32_binop("f32.lt", FloatPredicate::OLT)
     }
 
     fn visit_f32_gt(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_f32_binop("f32.gt", FloatPredicate::OGT)
     }
 
     fn visit_f32_le(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_f32_binop("f32.le", FloatPredicate::OLE)
     }
 
     fn visit_f32_ge(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_f32_binop("f32.ge", FloatPredicate::OGE)
     }
 
     fn visit_f64_eq(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_f64_binop("f64.eq", FloatPredicate::OEQ)
     }
 
     fn visit_f64_ne(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_f64_binop("f64.ne", FloatPredicate::UNE)
     }
 
     fn visit_f64_lt(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_f64_binop("f64.lt", FloatPredicate::OLT)
     }
 
     fn visit_f64_gt(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_f64_binop("f64.gt", FloatPredicate::OGT)
     }
 
     fn visit_f64_le(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_f64_binop("f64.le", FloatPredicate::OLE)
     }
 
     fn visit_f64_ge(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         self.build_f64_binop("f64.ge", FloatPredicate::OGE)
     }
 
     fn visit_i32_clz(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i32.clz")?.get_i32()?;
         let ctlz = Intrinsic::find("llvm.ctlz").context("llvm.ctlz")?;
         let ctlz = ctlz
@@ -2972,6 +2952,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_ctz(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i32.ctz")?.get_i32()?;
         let cttz = Intrinsic::find("llvm.cttz").context("llvm.cttz")?;
         let cttz = cttz
@@ -2989,6 +2970,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_popcnt(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i32.popcnt")?.get_i32()?;
         let cttz = Intrinsic::find("llvm.ctpop").context("llvm.ctpop")?;
         let cttz = cttz
@@ -3001,6 +2983,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_add(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i32.add")?.get_i32()?;
         let val1 = self.frame_pop().context("i32.add")?.get_i32()?;
         let val = self.builder.build_int_add(val1, val2, "i32.add")?;
@@ -3009,6 +2992,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_sub(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i32.sub")?.get_i32()?;
         let val1 = self.frame_pop().context("i32.sub")?.get_i32()?;
         let val = self.builder.build_int_sub(val1, val2, "i32.sub")?;
@@ -3017,6 +3001,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_mul(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i32.mul")?.get_i32()?;
         let val1 = self.frame_pop().context("i32.mul")?.get_i32()?;
         let val = self.builder.build_int_mul(val1, val2, "i32.mul")?;
@@ -3025,16 +3010,52 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_div_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i32.div_s")?.get_i32()?;
         let val1 = self.frame_pop().context("i32.div_s")?.get_i32()?;
+        if self.vmctx.check_divided_by_zero {
+            let devided_by_zero = self.builder.build_int_compare(
+                IntPredicate::EQ,
+                val2,
+                self.ctx.i32_type().const_int(0, false),
+                "devided_by_zero",
+            )?;
+            self.trap_if(devided_by_zero, TrapEnum::IntegerDivisionByZero)?;
+        }
+        let lhs_is_min = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            val1,
+            self.ctx.i32_type().const_int(i32::MIN as u64, false),
+            "is_i32_min",
+        )?;
+        let rhs_is_minus_one = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            val2,
+            self.ctx.i32_type().const_int((-1i32) as u64, false),
+            "is_minus_one",
+        )?;
+        let will_overflow = self
+            .builder
+            .build_and(lhs_is_min, rhs_is_minus_one, "int_overflow")?;
+        self.trap_if(will_overflow, TrapEnum::IntegerOverflow)?;
         let val = self.builder.build_int_signed_div(val1, val2, "i32.div_s")?;
         self.frame_push(FrameValue::I32(val));
         Ok(())
     }
 
     fn visit_i32_div_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i32.div_u")?.get_i32()?;
         let val1 = self.frame_pop().context("i32.div_u")?.get_i32()?;
+        if self.vmctx.check_divided_by_zero {
+            let devided_by_zero = self.builder.build_int_compare(
+                IntPredicate::EQ,
+                val2,
+                self.ctx.i32_type().const_int(0, false),
+                "devided_by_zero",
+            )?;
+            self.trap_if(devided_by_zero, TrapEnum::IntegerDivisionByZero)?;
+        }
         let val = self
             .builder
             .build_int_unsigned_div(val1, val2, "i32.div_u")?;
@@ -3043,16 +3064,61 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_rem_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i32.rem_s")?.get_i32()?;
         let val1 = self.frame_pop().context("i32.rem_s")?.get_i32()?;
+        if self.vmctx.check_divided_by_zero {
+            let devided_by_zero = self.builder.build_int_compare(
+                IntPredicate::EQ,
+                val2,
+                self.ctx.i32_type().const_int(0, false),
+                "devided_by_zero",
+            )?;
+            self.trap_if(devided_by_zero, TrapEnum::IntegerDivisionByZero)?;
+        }
+        let rhs_is_minus_one = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            val2,
+            self.ctx.i32_type().const_int((-1i32) as u64, false),
+            "is_minus_one",
+        )?;
+        let current_block = self.last_block();
+        let normal_block = self
+            .ctx
+            .insert_basic_block_after(current_block, "rem_s_normal");
+        let then_name = format!("b{}{}", self.block_depth(), self.last_frame_name());
+        let then_block = self.ctx.insert_basic_block_after(normal_block, &then_name);
+        self.builder
+            .build_conditional_branch(rhs_is_minus_one, then_block, normal_block)?;
+        self.builder.position_at_end(normal_block);
         let val = self.builder.build_int_signed_rem(val1, val2, "i32.rem_s")?;
-        self.frame_push(FrameValue::I32(val));
+        self.builder.build_unconditional_branch(then_block)?;
+        self.append_basic_block(0, then_block);
+        self.builder.position_at_end(then_block);
+        let phi = self
+            .builder
+            .build_phi(self.ctx.i32_type(), "i32.rem_s.final")?;
+        phi.add_incoming(&[
+            (&self.ctx.i32_type().const_zero(), current_block),
+            (&val, normal_block),
+        ]);
+        self.frame_push(FrameValue::I32(phi.as_basic_value().into_int_value()));
         Ok(())
     }
 
     fn visit_i32_rem_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i32.rem_u")?.get_i32()?;
         let val1 = self.frame_pop().context("i32.rem_u")?.get_i32()?;
+        if self.vmctx.check_divided_by_zero {
+            let devided_by_zero = self.builder.build_int_compare(
+                IntPredicate::EQ,
+                val2,
+                self.ctx.i32_type().const_int(0, false),
+                "devided_by_zero",
+            )?;
+            self.trap_if(devided_by_zero, TrapEnum::IntegerDivisionByZero)?;
+        }
         let val = self
             .builder
             .build_int_unsigned_rem(val1, val2, "i32.rem_u")?;
@@ -3061,6 +3127,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_and(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i32.and")?.get_i32()?;
         let val1 = self.frame_pop().context("i32.and")?.get_i32()?;
         let val = self.builder.build_and(val1, val2, "i32.and")?;
@@ -3069,6 +3136,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_or(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i32.and")?.get_i32()?;
         let val1 = self.frame_pop().context("i32.and")?.get_i32()?;
         let val = self.builder.build_or(val1, val2, "i32.or")?;
@@ -3077,6 +3145,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_xor(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i32.xor")?.get_i32()?;
         let val1 = self.frame_pop().context("i32.xor")?.get_i32()?;
         let val = self.builder.build_xor(val1, val2, "i32.xor")?;
@@ -3085,6 +3154,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_shl(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i32.shl")?.get_i32()?;
         let val1 = self.frame_pop().context("i32.shl")?.get_i32()?;
         let val = self.builder.build_left_shift(val1, val2, "i32.shl")?;
@@ -3093,6 +3163,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_shr_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i32.shr_s")?.get_i32()?;
         let val1 = self.frame_pop().context("i32.shr_s")?.get_i32()?;
         let val = self
@@ -3103,6 +3174,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_shr_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i32.shr_u")?.get_i32()?;
         let val1 = self.frame_pop().context("i32.shr_u")?.get_i32()?;
         let val = self
@@ -3113,6 +3185,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_rotl(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let left = self.frame_pop().context("i32.rotl")?.get_i32()?;
         let val = self.frame_pop().context("i32.rotl")?.get_i32()?;
         let const32 = self.ctx.i32_type().const_int(32, false);
@@ -3129,6 +3202,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_rotr(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let right = self.frame_pop().context("i32.rotr")?.get_i32()?;
         let val = self.frame_pop().context("i32.rotr")?.get_i32()?;
         let const32 = self.ctx.i32_type().const_int(32, false);
@@ -3145,6 +3219,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_clz(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i64.clz")?.get_i64()?;
         let ctlz = Intrinsic::find("llvm.ctlz").context("llvm.ctlz")?;
         let ctlz = ctlz
@@ -3162,11 +3237,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_ctz(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i64.ctz")?.get_i64()?;
         let cttz = Intrinsic::find("llvm.cttz").context("llvm.cttz")?;
         let cttz = cttz
             .get_declaration(&self.module, &[BasicTypeEnum::IntType(self.ctx.i64_type())])
-            .context("llvm.cttz.i32")?;
+            .context("llvm.cttz.i64")?;
         let const_false = self.ctx.bool_type().const_zero();
         let val = self.builder.build_call(
             cttz,
@@ -3179,6 +3255,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_popcnt(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i64.popcnt")?.get_i64()?;
         let cttz = Intrinsic::find("llvm.ctpop").context("llvm.ctpop")?;
         let cttz = cttz
@@ -3191,6 +3268,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_add(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i64.add")?.get_i64()?;
         let val1 = self.frame_pop().context("i64.add")?.get_i64()?;
         let val = self.builder.build_int_add(val1, val2, "i64.add")?;
@@ -3199,6 +3277,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_sub(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i64.sub")?.get_i64()?;
         let val1 = self.frame_pop().context("i64.sub")?.get_i64()?;
         let val = self.builder.build_int_sub(val1, val2, "i64.sub")?;
@@ -3207,6 +3286,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_mul(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i64.mul")?.get_i64()?;
         let val1 = self.frame_pop().context("i64.mul")?.get_i64()?;
         let val = self.builder.build_int_mul(val1, val2, "i64.mul")?;
@@ -3215,16 +3295,52 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_div_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i64.div_s")?.get_i64()?;
         let val1 = self.frame_pop().context("i64.div_s")?.get_i64()?;
+        if self.vmctx.check_divided_by_zero {
+            let devided_by_zero = self.builder.build_int_compare(
+                IntPredicate::EQ,
+                val2,
+                self.ctx.i64_type().const_int(0, false),
+                "devided_by_zero",
+            )?;
+            self.trap_if(devided_by_zero, TrapEnum::IntegerDivisionByZero)?;
+        }
+        let lhs_is_min = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            val1,
+            self.ctx.i64_type().const_int(i64::MIN as u64, false),
+            "is_i64_min",
+        )?;
+        let rhs_is_minus_one = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            val2,
+            self.ctx.i64_type().const_int((-1i64) as u64, false),
+            "is_minus_one",
+        )?;
+        let will_overflow = self
+            .builder
+            .build_and(lhs_is_min, rhs_is_minus_one, "int_overflow")?;
+        self.trap_if(will_overflow, TrapEnum::IntegerOverflow)?;
         let val = self.builder.build_int_signed_div(val1, val2, "i64.div_s")?;
         self.frame_push(FrameValue::I64(val));
         Ok(())
     }
 
     fn visit_i64_div_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i64.div_u")?.get_i64()?;
         let val1 = self.frame_pop().context("i64.div_u")?.get_i64()?;
+        if self.vmctx.check_divided_by_zero {
+            let devided_by_zero = self.builder.build_int_compare(
+                IntPredicate::EQ,
+                val2,
+                self.ctx.i64_type().const_int(0, false),
+                "devided_by_zero",
+            )?;
+            self.trap_if(devided_by_zero, TrapEnum::IntegerDivisionByZero)?;
+        }
         let val = self
             .builder
             .build_int_unsigned_div(val1, val2, "i64.div_u")?;
@@ -3233,16 +3349,61 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_rem_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i64.rem_s")?.get_i64()?;
         let val1 = self.frame_pop().context("i64.rem_s")?.get_i64()?;
+        if self.vmctx.check_divided_by_zero {
+            let devided_by_zero = self.builder.build_int_compare(
+                IntPredicate::EQ,
+                val2,
+                self.ctx.i64_type().const_int(0, false),
+                "devided_by_zero",
+            )?;
+            self.trap_if(devided_by_zero, TrapEnum::IntegerDivisionByZero)?;
+        }
+        let rhs_is_minus_one = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            val2,
+            self.ctx.i64_type().const_int((-1i64) as u64, false),
+            "is_minus_one",
+        )?;
+        let current_block = self.last_block();
+        let normal_block = self
+            .ctx
+            .insert_basic_block_after(current_block, "rem_s_normal");
+        let then_name = format!("b{}{}", self.block_depth(), self.last_frame_name());
+        let then_block = self.ctx.insert_basic_block_after(normal_block, &then_name);
+        self.builder
+            .build_conditional_branch(rhs_is_minus_one, then_block, normal_block)?;
+        self.builder.position_at_end(normal_block);
         let val = self.builder.build_int_signed_rem(val1, val2, "i64.rem_s")?;
-        self.frame_push(FrameValue::I64(val));
+        self.builder.build_unconditional_branch(then_block)?;
+        self.append_basic_block(0, then_block);
+        self.builder.position_at_end(then_block);
+        let phi = self
+            .builder
+            .build_phi(self.ctx.i64_type(), "i64.rem_s.final")?;
+        phi.add_incoming(&[
+            (&self.ctx.i64_type().const_zero(), current_block),
+            (&val, normal_block),
+        ]);
+        self.frame_push(FrameValue::I32(phi.as_basic_value().into_int_value()));
         Ok(())
     }
 
     fn visit_i64_rem_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i64.rem_u")?.get_i64()?;
         let val1 = self.frame_pop().context("i64.rem_u")?.get_i64()?;
+        if self.vmctx.check_divided_by_zero {
+            let devided_by_zero = self.builder.build_int_compare(
+                IntPredicate::EQ,
+                val2,
+                self.ctx.i64_type().const_int(0, false),
+                "devided_by_zero",
+            )?;
+            self.trap_if(devided_by_zero, TrapEnum::IntegerDivisionByZero)?;
+        }
         let val = self
             .builder
             .build_int_unsigned_rem(val1, val2, "i64.rem_u")?;
@@ -3251,6 +3412,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_and(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i64.and")?.get_i64()?;
         let val1 = self.frame_pop().context("i64.and")?.get_i64()?;
         let val = self.builder.build_and(val1, val2, "i64.and")?;
@@ -3259,6 +3421,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_or(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i64.or")?.get_i64()?;
         let val1 = self.frame_pop().context("i64.or")?.get_i64()?;
         let val = self.builder.build_or(val1, val2, "i64.or")?;
@@ -3267,6 +3430,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_xor(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i64.xor")?.get_i64()?;
         let val1 = self.frame_pop().context("i64.xor")?.get_i64()?;
         let val = self.builder.build_xor(val1, val2, "i64.xor")?;
@@ -3275,6 +3439,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_shl(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i64.shl")?.get_i64()?;
         let val1 = self.frame_pop().context("i64.shl")?.get_i64()?;
         let val = self.builder.build_left_shift(val1, val2, "i64.shl")?;
@@ -3283,6 +3448,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_shr_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i64.shr_s")?.get_i64()?;
         let val1 = self.frame_pop().context("i64.shr_s")?.get_i64()?;
         let val = self
@@ -3293,6 +3459,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_shr_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("i64.shr_u")?.get_i64()?;
         let val1 = self.frame_pop().context("i64.shr_u")?.get_i64()?;
         let val = self
@@ -3303,6 +3470,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_rotl(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let left = self.frame_pop().context("i64.rotl")?.get_i64()?;
         let val = self.frame_pop().context("i64.rotl")?.get_i64()?;
         let const64 = self.ctx.i64_type().const_int(64, false);
@@ -3319,6 +3487,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_rotr(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let right = self.frame_pop().context("i64.rotr")?.get_i64()?;
         let val = self.frame_pop().context("i64.rotr")?.get_i64()?;
         let const32 = self.ctx.i64_type().const_int(64, false);
@@ -3335,6 +3504,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_abs(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f32.abs")?.get_f32()?;
         let fabs = Intrinsic::find("llvm.fabs").context("llvm.fabs")?;
         let fabs = fabs
@@ -3350,6 +3520,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_neg(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f32.neg")?.get_f32()?;
         let val = self.builder.build_float_neg(val, "f32.neg")?;
         self.frame_push(FrameValue::F32(val));
@@ -3357,6 +3528,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_ceil(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f32.ceil")?.get_f32()?;
         let ceil = Intrinsic::find("llvm.ceil").context("llvm.ceil")?;
         let ceil = ceil
@@ -3372,6 +3544,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_floor(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f32.floor")?.get_f32()?;
         let floor = Intrinsic::find("llvm.floor").context("llvm.floor.f32")?;
         let floor = floor
@@ -3387,6 +3560,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_trunc(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f32.trunc")?.get_f32()?;
         let trunc = Intrinsic::find("llvm.trunc").context("llvm.trunc.f32")?;
         let trunc = trunc
@@ -3402,6 +3576,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_nearest(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f32.nearest")?.get_f32()?;
         let rint = Intrinsic::find("llvm.rint").context("llvm.rint.f32")?;
         let rint = rint
@@ -3419,6 +3594,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_sqrt(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f32.sqrt")?.get_f32()?;
         let sqrt = Intrinsic::find("llvm.sqrt").context("llvm.sqrt.f32")?;
         let sqrt = sqrt
@@ -3434,6 +3610,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_add(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("f32.add.rhs")?.get_f32()?;
         let val1 = self.frame_pop().context("f32.add.lhs")?.get_f32()?;
         let val = self.builder.build_float_add(val1, val2, "f32.add")?;
@@ -3442,6 +3619,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_sub(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("f32.sub.rhs")?.get_f32()?;
         let val1 = self.frame_pop().context("f32.sub.lhs")?.get_f32()?;
         let val = self.builder.build_float_sub(val1, val2, "f32.sub")?;
@@ -3450,6 +3628,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_mul(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("f32.mul.rhs")?.get_f32()?;
         let val1 = self.frame_pop().context("f32.mul.lhs")?.get_f32()?;
         let val = self.builder.build_float_mul(val1, val2, "f32.mul")?;
@@ -3458,6 +3637,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_div(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("f32.div.rhs")?.get_f32()?;
         let val1 = self.frame_pop().context("f32.div.lhs")?.get_f32()?;
         let val = self.builder.build_float_div(val1, val2, "f32.div")?;
@@ -3466,6 +3646,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_min(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("f32.min.rhs")?.get_f32()?;
         let val1 = self.frame_pop().context("f32.min.lhs")?.get_f32()?;
         let min = Intrinsic::find("llvm.minnum").context("llvm.minnum")?;
@@ -3484,6 +3665,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_max(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("f32.max.rhs")?.get_f32()?;
         let val1 = self.frame_pop().context("f32.max.lhs")?.get_f32()?;
         let max = Intrinsic::find("llvm.maxnum").context("llvm.maxnum")?;
@@ -3502,6 +3684,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_copysign(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let sign = self.frame_pop().context("f32.copysign.sign")?.get_f32()?;
         let val = self.frame_pop().context("f32.copysign.val")?.get_f32()?;
         let copysign = Intrinsic::find("llvm.copysign").context("llvm.copysign")?;
@@ -3520,6 +3703,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_abs(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f64.abs")?.get_f64()?;
         let fabs = Intrinsic::find("llvm.fabs").context("llvm.fabs.f64")?;
         let fabs = fabs
@@ -3535,6 +3719,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_neg(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f64.neg")?.get_f64()?;
         let val = self.builder.build_float_neg(val, "f64.neg")?;
         self.frame_push(FrameValue::F64(val));
@@ -3542,6 +3727,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_ceil(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f64.ceil")?.get_f64()?;
         let ceil = Intrinsic::find("llvm.ceil").context("llvm.ceil.f64")?;
         let ceil = ceil
@@ -3557,6 +3743,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_floor(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f64.floor")?.get_f64()?;
         let floor = Intrinsic::find("llvm.floor").context("llvm.floor.f64")?;
         let floor = floor
@@ -3572,6 +3759,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_trunc(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f64.trunc")?.get_f64()?;
         let trunc = Intrinsic::find("llvm.trunc").context("llvm.trunc.f64")?;
         let trunc = trunc
@@ -3587,6 +3775,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_nearest(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f64.nearest")?.get_f64()?;
         let rint = Intrinsic::find("llvm.rint").context("llvm.rint.f64")?;
         let rint = rint
@@ -3604,6 +3793,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_sqrt(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f64.sqrt")?.get_f64()?;
         let sqrt = Intrinsic::find("llvm.sqrt").context("llvm.sqrt.f64")?;
         let sqrt = sqrt
@@ -3619,6 +3809,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_add(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("f64.add.lhs")?.get_f64()?;
         let val1 = self.frame_pop().context("f64.add.rhs")?.get_f64()?;
         let val = self.builder.build_float_add(val1, val2, "f64.add")?;
@@ -3627,6 +3818,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_sub(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("f64.sub.lhs")?.get_f64()?;
         let val1 = self.frame_pop().context("f64.sub.rhs")?.get_f64()?;
         let val = self.builder.build_float_sub(val1, val2, "f64.sub")?;
@@ -3635,6 +3827,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_mul(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("f64.mul.lhs")?.get_f64()?;
         let val1 = self.frame_pop().context("f64.mul.rhs")?.get_f64()?;
         let val = self.builder.build_float_mul(val1, val2, "f64.mul")?;
@@ -3643,6 +3836,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_div(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("f64.div.lhs")?.get_f64()?;
         let val1 = self.frame_pop().context("f64.div.rhs")?.get_f64()?;
         let val = self.builder.build_float_div(val1, val2, "f64.div")?;
@@ -3651,6 +3845,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_min(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("f64.min.rhs")?.get_f64()?;
         let val1 = self.frame_pop().context("f64.min.lhs")?.get_f64()?;
         let min = Intrinsic::find("llvm.minnum").context("llvm.minnum")?;
@@ -3669,6 +3864,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_max(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val2 = self.frame_pop().context("f64.max.rhs")?.get_f64()?;
         let val1 = self.frame_pop().context("f64.max.lhs")?.get_f64()?;
         let max = Intrinsic::find("llvm.maxnum").context("llvm.maxnum")?;
@@ -3687,6 +3883,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_copysign(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let sign = self.frame_pop().context("f64.copysign.sign")?.get_f64()?;
         let val = self.frame_pop().context("f64.copysign.val")?.get_f64()?;
         let copysign = Intrinsic::find("llvm.copysign").context("llvm.copysign")?;
@@ -3705,6 +3902,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_wrap_i64(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i32.wrap_i64")?.get_i64()?;
         let val = self
             .builder
@@ -3719,6 +3917,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // value. https://github.com/WebAssembly/nontrapping-float-to-int-conversions/blob/main/proposals/nontrapping-float-to-int-conversion/Overview.md
     // FIXME: trap on overflow or NaN?
     fn visit_i32_trunc_f32_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i32.trunc_f32_s")?.get_f32()?;
         let val =
             self.builder
@@ -3729,6 +3928,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // FIXME: trap on overflow or NaN?
     fn visit_i32_trunc_f32_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i32.trunc_f32_u")?.get_f32()?;
         let val = self.builder.build_float_to_unsigned_int(
             val,
@@ -3741,6 +3941,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // FIXME: trap on overflow or NaN?
     fn visit_i32_trunc_f64_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i32.trunc_f64_s")?.get_f64()?;
         let val =
             self.builder
@@ -3751,6 +3952,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // FIXME: trap on overflow or NaN?
     fn visit_i32_trunc_f64_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i32.trunc_f64_u")?.get_f64()?;
         let val = self.builder.build_float_to_unsigned_int(
             val,
@@ -3762,6 +3964,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_extend_i32_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i64.extend_i32_s")?.get_i32()?;
         let val = self
             .builder
@@ -3771,6 +3974,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_extend_i32_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i64.extend_i32_u")?.get_i32()?;
         let val = self
             .builder
@@ -3781,6 +3985,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // FIXME: trap on overflow or NaN?
     fn visit_i64_trunc_f32_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i64.trunc_f32_s")?.get_f32()?;
         let val =
             self.builder
@@ -3791,6 +3996,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // FIXME: trap on overflow or NaN?
     fn visit_i64_trunc_f32_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i64.trunc_f32_u")?.get_f32()?;
         let val = self.builder.build_float_to_unsigned_int(
             val,
@@ -3803,6 +4009,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // FIXME: trap on overflow or NaN?
     fn visit_i64_trunc_f64_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i64.trunc_f64_s")?.get_f64()?;
         let val =
             self.builder
@@ -3813,6 +4020,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // FIXME: trap on overflow or NaN?
     fn visit_i64_trunc_f64_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i64.trunc_f64_u")?.get_f64()?;
         let val = self.builder.build_float_to_unsigned_int(
             val,
@@ -3824,6 +4032,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_convert_i32_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f32.convert_i32_s")?.get_i32()?;
         let float = self.builder.build_signed_int_to_float(
             val,
@@ -3835,6 +4044,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_convert_i32_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f32.convert_i32_u")?.get_i32()?;
         let float = self.builder.build_unsigned_int_to_float(
             val,
@@ -3846,6 +4056,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_convert_i64_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f32.convert_i64_s")?.get_i64()?;
         let float = self.builder.build_signed_int_to_float(
             val,
@@ -3857,6 +4068,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_convert_i64_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f32.convert_i64_u")?.get_i64()?;
         let float = self.builder.build_unsigned_int_to_float(
             val,
@@ -3868,6 +4080,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_demote_f64(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f32.demote_f64")?.get_f64()?;
         let float = self
             .builder
@@ -3877,6 +4090,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_convert_i32_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f64.convert_i32_s")?.get_i32()?;
         let float = self.builder.build_signed_int_to_float(
             val,
@@ -3888,6 +4102,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_convert_i32_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f64.convert_i32_u")?.get_i32()?;
         let float = self.builder.build_unsigned_int_to_float(
             val,
@@ -3899,6 +4114,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_convert_i64_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f64.convert_i64_s")?.get_i64()?;
         let float = self.builder.build_signed_int_to_float(
             val,
@@ -3910,6 +4126,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_convert_i64_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f64.convert_i64_u")?.get_i64()?;
         let float = self.builder.build_unsigned_int_to_float(
             val,
@@ -3921,6 +4138,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_promote_f32(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f64.promote_f32")?.get_f32()?;
         let float = self
             .builder
@@ -3930,6 +4148,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_reinterpret_f32(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i32.reinterpret_f32")?.get_f32()?;
         let val = self
             .builder
@@ -3939,6 +4158,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i64_reinterpret_f64(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i64.reinterpret_f64")?.get_f64()?;
         let val = self
             .builder
@@ -3948,6 +4168,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_reinterpret_i32(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f32.reinterpret_i32")?.get_i32()?;
         let val = self
             .builder
@@ -3957,6 +4178,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_reinterpret_i64(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("f64.reinterpret_i64")?.get_i64()?;
         let val = self
             .builder
@@ -3967,6 +4189,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // wasm 2.0 sign-extension-ops
     fn visit_i32_extend8_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i32.extend8_s")?.get_i32()?;
         let val = self
             .builder
@@ -3980,6 +4203,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // wasm 2.0 sign-extension-ops
     fn visit_i32_extend16_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i32.extend16_s")?.get_i32()?;
         let val = self
             .builder
@@ -3993,6 +4217,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // wasm 2.0 sign-extension-ops
     fn visit_i64_extend8_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i64.extend8_s")?.get_i64()?;
         let val = self
             .builder
@@ -4006,6 +4231,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // wasm 2.0 sign-extension-ops
     fn visit_i64_extend16_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i64.extend16_s")?.get_i64()?;
         let val = self
             .builder
@@ -4019,6 +4245,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // wasm 2.0 sign-extension-ops
     fn visit_i64_extend32_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i64.extend32_s")?.get_i64()?;
         let val = self
             .builder
@@ -4054,6 +4281,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // the result type (this includes positive infinity), the largest
     // representable signed integer is returned.
     fn visit_i32_trunc_sat_f32_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i32.trunc_sat_f32_s")?.get_f32()?;
         let trunc = Intrinsic::find("llvm.fptosi.sat").context("llvm.fptosi.sat.i32.f32")?;
         let trunc = trunc
@@ -4075,6 +4303,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // wasm 2.0 nontrapping-float-to-int-conversions
     fn visit_i32_trunc_sat_f32_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i32.trunc_sat_f32_u")?.get_f32()?;
         let trunc = Intrinsic::find("llvm.fptoui.sat").context("llvm.fptoui.sat.i32.f32")?;
         let trunc = trunc
@@ -4096,6 +4325,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // wasm 2.0 nontrapping-float-to-int-conversions
     fn visit_i32_trunc_sat_f64_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i32.trunc_sat_f64_s")?.get_f64()?;
         let trunc = Intrinsic::find("llvm.fptosi.sat").context("llvm.fptosi.sat.i32.f64")?;
         let trunc = trunc
@@ -4117,6 +4347,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // wasm 2.0 nontrapping-float-to-int-conversions
     fn visit_i32_trunc_sat_f64_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i32.trunc_sat_f64_u")?.get_f64()?;
         let trunc = Intrinsic::find("llvm.fptoui.sat").context("llvm.fptoui.sat.i32.f64")?;
         let trunc = trunc
@@ -4138,6 +4369,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // wasm 2.0 nontrapping-float-to-int-conversions
     fn visit_i64_trunc_sat_f32_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i64.trunc_sat_f32_s")?.get_f32()?;
         let trunc = Intrinsic::find("llvm.fptosi.sat").context("llvm.fptosi.sat.i64.f32")?;
         let trunc = trunc
@@ -4159,6 +4391,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // wasm 2.0 nontrapping-float-to-int-conversions
     fn visit_i64_trunc_sat_f32_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i64.trunc_sat_f32_u")?.get_f32()?;
         let trunc = Intrinsic::find("llvm.fptoui.sat").context("llvm.fptoui.sat.i64.f32")?;
         let trunc = trunc
@@ -4180,6 +4413,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // wasm 2.0 nontrapping-float-to-int-conversions
     fn visit_i64_trunc_sat_f64_s(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i64.trunc_sat_f64_s")?.get_f64()?;
         let trunc = Intrinsic::find("llvm.fptosi.sat").context("llvm.fptosi.sat.i64.f64")?;
         let trunc = trunc
@@ -4201,6 +4435,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // wasm 2.0 nontrapping-float-to-int-conversions
     fn visit_i64_trunc_sat_f64_u(&mut self) -> Self::Output {
+        ignore_unreachable_code!(self);
         let val = self.frame_pop().context("i64.trunc_sat_f64_u")?.get_f64()?;
         let trunc = Intrinsic::find("llvm.fptoui.sat").context("llvm.fptoui.sat.i64.f64")?;
         let trunc = trunc
@@ -4234,19 +4469,26 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // wasm 2.0 bulk-memory-operations. required by LLVM !
     fn visit_memory_copy(&mut self, dst_mem: u32, src_mem: u32) -> Self::Output {
+        ignore_unreachable_code!(self);
         let size = self.frame_pop().context("memory.copy.size")?.get_i32()?;
         let src = self.frame_pop().context("memory.src")?.get_i32()?;
         let dst = self.frame_pop().context("memory.copy.dst")?.get_i32()?;
         let base = self.get_memory_base()?;
+        let size64 =
+            self.builder
+                .build_int_z_extend(size, self.ctx.i64_type(), "memory.copy.size64")?;
+        let src64 =
+            self.builder
+                .build_int_z_extend(src, self.ctx.i64_type(), "memory.copy.src64")?;
+        let dst64 =
+            self.builder
+                .build_int_z_extend(dst, self.ctx.i64_type(), "memory.copy.dst64")?;
         // check
         if self.vmctx.memory_mode == MemoryMode::Branch {
-            let memory_size = self.get_memory_size()?;
-            let src64 =
-                self.builder
-                    .build_int_z_extend(src, self.ctx.i64_type(), "memory.copy.src64")?;
+            let memory_size = self.get_memory_size64()?;
             let src_end = self
                 .builder
-                .build_int_add(src64, size, "memory.copy.src_end")?;
+                .build_int_add(src64, size64, "memory.copy.src_end")?;
             let src_outofbound = self.builder.build_int_compare(
                 IntPredicate::UGT,
                 src_end,
@@ -4254,12 +4496,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                 "memory.copy.memory_outofbount_src",
             )?;
             self.trap_if(src_outofbound, TrapEnum::MemoryOutOfBounds)?;
-            let dst64 =
-                self.builder
-                    .build_int_z_extend(dst, self.ctx.i64_type(), "memory.copy.dst64")?;
             let dst_end = self
                 .builder
-                .build_int_add(dst64, size, "memory.copy.dst_end")?;
+                .build_int_add(dst64, size64, "memory.copy.dst_end")?;
             let outofbound = self.builder.build_int_compare(
                 IntPredicate::UGT,
                 dst_end,
@@ -4270,11 +4509,11 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         }
         let src_ptr = unsafe {
             self.builder
-                .build_gep(self.ctx.i8_type(), base, &[src], "memory.copy.src")?
+                .build_gep(self.ctx.i8_type(), base, &[src64], "memory.copy.src")?
         };
         let dst_ptr = unsafe {
             self.builder
-                .build_gep(self.ctx.i8_type(), base, &[dst], "memory.copy.dst")?
+                .build_gep(self.ctx.i8_type(), base, &[dst64], "memory.copy.dst")?
         };
         self.builder.build_memcpy(dst_ptr, 1, src_ptr, 1, size)?;
         Ok(())
@@ -4283,19 +4522,23 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // wasm 2.0 bulk-memory-operations. required by LLVM !
     fn visit_memory_fill(&mut self, mem: u32) -> Self::Output {
         ensure!(mem == 0, "multi memory is not supported");
+        ignore_unreachable_code!(self);
         let size = self.frame_pop().context("memory.fill")?.get_i32()?;
         let val = self.frame_pop().context("memory.fill")?.get_i32()?;
+        let dest = self.frame_pop().context("memory.fill")?.get_i32()?;
         let val = self
             .builder
             .build_int_truncate(val, self.ctx.i8_type(), "memory.fill.val")?;
-        let dest = self.frame_pop().context("memory.fill")?.get_i32()?;
+        let size64 =
+            self.builder
+                .build_int_z_extend(size, self.ctx.i64_type(), "memory.copy.size64")?;
+        let dst64 =
+            self.builder
+                .build_int_z_extend(dest, self.ctx.i64_type(), "memory.fill.dest64")?;
         let base = self.get_memory_base()?;
         if self.vmctx.memory_mode == MemoryMode::Branch {
-            let memory_size = self.get_memory_size()?;
-            let dst64 =
-                self.builder
-                    .build_int_z_extend(dest, self.ctx.i64_type(), "memory.fill.dest64")?;
-            let dst_end = self.builder.build_int_add(dst64, size, "memory.fill.end")?;
+            let memory_size = self.get_memory_size64()?;
+            let dst_end = self.builder.build_int_add(dst64, size64, "memory.fill.end")?;
             let outofbound = self.builder.build_int_compare(
                 IntPredicate::UGT,
                 dst_end,
@@ -4306,7 +4549,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         }
         let dest = unsafe {
             self.builder
-                .build_gep(self.ctx.i8_type(), base, &[dest], "memory.fill.dst")?
+                .build_gep(self.ctx.i8_type(), base, &[dst64], "memory.fill.dst")?
         };
         let func = self.builder.build_memset(dest, 1, val, size)?;
         Ok(())

@@ -16,9 +16,41 @@ fn map_err(e: Box<dyn Any + Send>) -> Box<Error> {
         Ok(e) => *e,
         Err(e) => {
             if let Some(code) = e.downcast_ref::<crate::builtin::TrapCode>() {
-                return Box::new(Error::Trap {
-                    reason: TrapEnum::from(*code),
-                });
+                let reason = TrapEnum::from(*code);
+                #[cfg(all(
+                    unix,
+                    feature = "std",
+                    any(target_pointer_width = "64", feature = "softmmu")
+                ))]
+                {
+                    use nix::sys::signal;
+                    match reason {
+                        TrapEnum::MemoryOutOfBounds => {
+                            let mut sigset = signal::SigSet::empty();
+                            sigset.add(signal::SIGSEGV);
+                            sigset.add(signal::SIGBUS);
+                            signal::pthread_sigmask(
+                                signal::SigmaskHow::SIG_UNBLOCK,
+                                Some(&sigset),
+                                None,
+                            )
+                            .unwrap();
+                        }
+                        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+                        TrapEnum::IntegerDivisionByZero | TrapEnum::IntegerOverflow => {
+                            let mut sigset = signal::SigSet::empty();
+                            sigset.add(signal::SIGFPE);
+                            signal::pthread_sigmask(
+                                signal::SigmaskHow::SIG_UNBLOCK,
+                                Some(&sigset),
+                                None,
+                            )
+                            .unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+                return Box::new(Error::Trap { reason });
             }
             #[cfg(all(feature = "wasi", feature = "std"))]
             if let Some(code) = e.downcast_ref::<crate::wasi::ProcExitCode>() {
@@ -135,18 +167,6 @@ pub fn catch_unwind<F: Fn() + UnwindSafe>(ctx: *mut VMContext, mut f: F) -> Resu
     if res != 0 {
         let err = ERROR.take();
         let err = map_err(err.unwrap_or_else(|| Box::new(Error::Unknown)));
-        if matches!(
-            err.as_ref(),
-            Error::Trap {
-                reason: TrapEnum::MemoryOutOfBounds,
-            }
-        ) {
-            use nix::sys::signal;
-            let mut sigset = signal::SigSet::empty();
-            sigset.add(signal::SIGSEGV);
-            sigset.add(signal::SIGBUS);
-            signal::pthread_sigmask(signal::SigmaskHow::SIG_UNBLOCK, Some(&sigset), None).unwrap();
-        }
         Err(err)
     } else {
         Ok(())
@@ -154,7 +174,11 @@ pub fn catch_unwind<F: Fn() + UnwindSafe>(ctx: *mut VMContext, mut f: F) -> Resu
 }
 
 pub fn init() {
-    #[cfg(all(unix, feature = "mmap", target_pointer_width = "64"))]
+    #[cfg(all(
+        unix,
+        feature = "std",
+        any(target_pointer_width = "64", feature = "softmmu")
+    ))]
     {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| init_signal_handler())
@@ -166,7 +190,7 @@ pub fn init() {
 // https://man7.org/linux/man-pages/man2/sigaction.2.html
 // signal handler and unwind:
 // https://maskray.me/blog/2022-04-10-unwinding-through-signal-handler
-// ## works on:
+// ## unwind in signal handler works on:
 // * x86_64 linux glibc (gcc libgcc_s) (llvm libunwind)
 // * x86_64 linux musl (gcc libgcc_s) (llvm libunwind)
 // note that upstream musl don't support this, you need apply a patch and rebuild musl
@@ -185,7 +209,11 @@ pub fn init() {
 // ## not tested
 // * x86_64 linux android (maybe works, musl patch use same assembly code)
 // * riscv64 linux android (unstable target)
-#[cfg(all(unix, feature = "mmap", target_pointer_width = "64"))]
+#[cfg(all(
+    unix,
+    feature = "std",
+    any(target_pointer_width = "64", feature = "softmmu")
+))]
 fn init_signal_handler() {
     use crate::{builtin::TrapCode, InstanceInner};
     use core::{
@@ -194,14 +222,20 @@ fn init_signal_handler() {
         ptr::null_mut,
     };
     use nix::libc::{
-        raise, sigaction, sigemptyset, siginfo_t, signal, sigset_t, SA_SIGINFO, SIGBUS, SIGSEGV,
-        SIG_DFL,
+        raise, sigaction, sigemptyset, siginfo_t, signal, sigset_t, SA_SIGINFO, SIGBUS, SIGFPE,
+        SIGSEGV, SIG_DFL,
     };
 
     static mut OLD_SIGSEGV_HANDLER: Option<sigaction> = None;
     static mut OLD_SIGBUS_HANDLER: Option<sigaction> = None;
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    static mut OLD_SIGFPE_HANDLER: Option<sigaction> = None;
 
-    unsafe extern "C-unwind" fn handler(sig: i32, siginfo: *mut siginfo_t, ucontext: *mut c_void) {
+    unsafe extern "C-unwind" fn memory_outofbound_handler(
+        sig: i32,
+        siginfo: *mut siginfo_t,
+        ucontext: *mut c_void,
+    ) {
         let siginfo = unsafe { siginfo.as_ref().unwrap() };
         let fault_address = unsafe { siginfo.si_addr() as usize };
 
@@ -212,13 +246,10 @@ fn init_signal_handler() {
             });
             if let Some((base, size)) = mem {
                 if (base..base + crate::engine::MAX_MEM.get()).contains(&fault_address) {
-                    eprintln!("fault address: {fault_address:0x?}, memory base: {base:0x?}, memory size: {size:0x?} pages, memory offset: {:0x?}", fault_address - base);
                     panic_any(TrapCode(TrapEnum::MemoryOutOfBounds as i32));
-                    core::intrinsics::abort();
                 }
             }
         }
-        eprintln!("restore signal handler");
         if sig == SIGSEGV {
             sigaction(sig, OLD_SIGSEGV_HANDLER.as_mut().unwrap(), null_mut());
         } else if sig == SIGBUS {
@@ -228,8 +259,22 @@ fn init_signal_handler() {
         }
     }
 
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    unsafe extern "C-unwind" fn sigfpe_handler(
+        sig: i32,
+        siginfo: *mut siginfo_t,
+        ucontext: *mut c_void,
+    ) {
+        // TODO: lookup the fault instruction address and type
+        if let Some(inst) = CUR_INST.get() {
+            panic_any(TrapCode(TrapEnum::IntegerDivisionByZero as i32));
+        }
+
+        sigaction(sig, OLD_SIGFPE_HANDLER.as_mut().unwrap(), null_mut());
+    }
+
     let mut action: sigaction = unsafe { zeroed() };
-    action.sa_sigaction = handler as _;
+    action.sa_sigaction = memory_outofbound_handler as _;
     action.sa_flags = SA_SIGINFO;
 
     unsafe {
@@ -237,5 +282,12 @@ fn init_signal_handler() {
         OLD_SIGBUS_HANDLER = Some(zeroed());
         sigaction(SIGSEGV, &action, OLD_SIGSEGV_HANDLER.as_mut().unwrap());
         sigaction(SIGBUS, &action, OLD_SIGBUS_HANDLER.as_mut().unwrap());
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    unsafe {
+        action.sa_sigaction = sigfpe_handler as _;
+        OLD_SIGFPE_HANDLER = Some(zeroed());
+        sigaction(SIGFPE, &action, OLD_SIGFPE_HANDLER.as_mut().unwrap());
     }
 }

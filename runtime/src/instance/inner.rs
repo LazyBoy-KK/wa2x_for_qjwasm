@@ -295,7 +295,7 @@ impl InstanceInner {
         })
     }
 
-    pub unsafe fn get_global(&self, global: &VMStoredGlobal, import: bool) -> VMGlobalInstance {
+    pub unsafe fn get_global(&self, global: &VMStoredGlobal) -> VMGlobalInstance {
         let ptr = if global.indirect {
             let ptr: *const *mut u8 = self.vmctx_plus_offset(global.offset);
             ptr.read()
@@ -305,10 +305,7 @@ impl InstanceInner {
         };
         VMGlobalInstance {
             ptr,
-            ty: GlobalType::new(
-                global.ty,
-                module::Mutability::from(!import || global.indirect),
-            ),
+            ty: GlobalType::new(global.ty, module::Mutability::from(global.mutable)),
         }
     }
 
@@ -521,10 +518,15 @@ impl InstanceInner {
                             let global_ty = &module.offsets().globals[*idx as usize];
                             match global_ty {
                                 VMGlobal::Mut(global_ty) => {
-                                    debug_assert!(global_ty.indirect);
-                                    let ptr: *const *const u32 =
-                                        self.vmctx_plus_offset(global_ty.offset);
-                                    ptr.read().read()
+                                    if global_ty.indirect {
+                                        let ptr = self
+                                            .vmctx_plus_offset::<*const u32>(global_ty.offset)
+                                            .read();
+                                        ptr.read()
+                                    } else {
+                                        let ptr = self.vmctx_plus_offset::<u32>(global_ty.offset);
+                                        ptr.read()
+                                    }
                                 }
                                 _ => return Error::invalid_const_expr(),
                             }
@@ -551,10 +553,15 @@ impl InstanceInner {
                             let global_ty = &module.offsets().globals[*idx as usize];
                             match global_ty {
                                 VMGlobal::Mut(global_ty) => {
-                                    debug_assert!(global_ty.indirect);
-                                    let ptr: *const *const u32 =
-                                        self.vmctx_plus_offset(global_ty.offset);
-                                    ptr.read().read()
+                                    if global_ty.indirect {
+                                        let ptr = self
+                                            .vmctx_plus_offset::<*const u32>(global_ty.offset)
+                                            .read();
+                                        ptr.read()
+                                    } else {
+                                        let ptr = self.vmctx_plus_offset::<u32>(global_ty.offset);
+                                        ptr.read()
+                                    }
                                 }
                                 _ => return Error::invalid_const_expr(),
                             }
@@ -687,33 +694,20 @@ impl InstanceInner {
         let len = len as usize;
         let src_offset = src_offset as usize;
         let dst_offset = dst_offset as usize;
-        let src = &elem.items[src_offset..src_offset + len];
         let mut table_inst = self.get_table(table);
+        if src_offset + len > elem.items.len() || dst_offset + len > table_inst.size() as usize {
+            return Err(Box::new(Error::Trap { reason: TrapEnum::TableOutOfBounds }));
+        }
+        let src = &elem.items[src_offset..src_offset + len];
         let dst = &mut table_inst.raw.get_mut()[dst_offset..dst_offset + len];
         let import_func_len = module.offsets().import_funcs.len();
+        let defined_func_len = module.metadata().funcs.len();
         for idx in 0..len {
-            let funcidx = src[idx] as usize;
-            if funcidx < import_func_len {
-                let func = &module.offsets().import_funcs[funcidx];
-                match func.linkage {
-                    ImportFuncLinkage::Address => {
-                        dst[idx].type_index = func.type_index;
-                        dst[idx].vmctx = self.vmctx();
-                        dst[idx].native_call = self
-                            .vmctx_plus_offset::<NonNull<c_void>>(func.offset)
-                            .read();
-                        dst[idx].caller = self.vmctx();
-                    }
-                    ImportFuncLinkage::FuncRef => {
-                        dst[idx] = self.vmctx_plus_offset::<VMFuncRef>(func.offset).read()
-                    }
-                }
+            let funcidx = src[idx];
+            if (funcidx as usize) < import_func_len + defined_func_len {
+                dst[idx] = self.get_func(funcidx);
             } else {
-                let func = &module.metadata().funcs[funcidx - import_func_len];
-                dst[idx].type_index = func.type_index;
-                dst[idx].vmctx = self.vmctx();
-                dst[idx].native_call = func.addr;
-                dst[idx].caller = self.vmctx();
+                return Err(Box::new(Error::Trap { reason: TrapEnum::TableOutOfBounds }));
             }
         }
         Ok(())
@@ -881,7 +875,12 @@ impl VMMemoryInstance {
             .checked_add(offset)
             .map(|offset| offset <= self.data_size())
             .unwrap_or(false);
-        ensure!(ok, MemoryOutofBoundSnafu);
+        ensure!(
+            ok,
+            TrapSnafu {
+                reason: TrapEnum::MemoryOutOfBounds
+            }
+        );
         let src = unsafe { core::slice::from_raw_parts(self.data_ptr().add(offset), buffer.len()) };
         buffer.copy_from_slice(src);
         Ok(())
@@ -893,7 +892,12 @@ impl VMMemoryInstance {
             .checked_add(offset)
             .map(|offset| offset <= self.data_size())
             .unwrap_or(false);
-        ensure!(ok, MemoryOutofBoundSnafu);
+        ensure!(
+            ok,
+            TrapSnafu {
+                reason: TrapEnum::MemoryOutOfBounds
+            }
+        );
         let dst =
             unsafe { core::slice::from_raw_parts_mut(self.data_ptr().add(offset), buffer.len()) };
         dst.copy_from_slice(buffer);
@@ -1315,7 +1319,9 @@ impl VMTableInstance {
             *item = val;
             Ok(())
         } else {
-            Err(Box::new(Error::TableOverflow))
+            Err(Box::new(Error::Trap {
+                reason: TrapEnum::TableOutOfBounds,
+            }))
         }
     }
 
@@ -1344,7 +1350,9 @@ impl VMTableInstance {
         if dst.len() < dst_index as usize + len as usize
             || src.len() < src_index as usize + len as usize
         {
-            return Error::table_overflow();
+            return Err(Box::new(Error::Trap {
+                reason: TrapEnum::TableOutOfBounds,
+            }));
         }
         let dst = &mut dst[dst_index as usize..dst_index as usize + len as usize];
         let src = &src[src_index as usize..src_index as usize + len as usize];
@@ -1355,7 +1363,9 @@ impl VMTableInstance {
     pub fn fill(&mut self, dst: u32, val: VMFuncRef, len: u32) -> Result<()> {
         let raw = self.raw.get_mut();
         if raw.len() < dst as usize + len as usize {
-            return Error::table_overflow();
+            return Err(Box::new(Error::Trap {
+                reason: TrapEnum::TableOutOfBounds,
+            }));
         }
         let dst = &mut raw[dst as usize..dst as usize + len as usize];
         dst.fill(val);

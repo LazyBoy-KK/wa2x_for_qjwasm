@@ -322,16 +322,19 @@ impl<'wasm> CoreWasmContext<'wasm> {
 
     fn finish_vmctx(&mut self) -> Result<()> {
         if self.vmctx_finished {
-            return Ok(())
+            return Ok(());
         }
         self.llvm.finish_vmctx_setup()?;
         // currently array call trampline will be generated only if vmctx mode is first param
         if self.llvm.vmctx.vmctx_mode == VMContextMode::FirstParam {
             let mut have_wtoa = vec![false; self.llvm.types.len()];
             for (i, fty) in self.llvm.types.iter().enumerate() {
-                // wasm to array trampoline will be generated for all type
-                // host can get export function and non export function from table
-                self.llvm.create_array_to_wasm_trampoline(i, fty)?;
+                // TODO: multi-value is WIP
+                if fty.results().len() <= 1 {
+                    // wasm to array trampoline will be generated for all type
+                    // host can get export function and non export function from table
+                    self.llvm.create_array_to_wasm_trampoline(i, fty)?;
+                }
             }
             for impfunc in self.llvm.vmctx.import_funcs.iter() {
                 if impfunc.linkage == Linkage::FuncRef {
@@ -350,7 +353,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
         }
         self.vmctx_finished = true;
         Ok(())
-    } 
+    }
 
     pub fn finish(self) -> (inkwell::module::Module<'wasm>, Vec<u8>) {
         let module = self.llvm.module;

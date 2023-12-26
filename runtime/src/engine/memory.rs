@@ -39,10 +39,13 @@ impl Engine {
             Some(new) => new,
             None => return Error::memory_overflow(),
         };
-        if let Some(max) = memory.maximum {
-            if new > max.get() {
-                return Error::memory_overflow();
-            }
+        let max = if let Some(max) = memory.maximum {
+            max.get().min(u16::MAX as u32)
+        } else {
+            u16::MAX as u32
+        };
+        if new > max {
+            return Error::memory_overflow();
         }
         let size = NonZeroUsize::new(new as usize * PAGE_SIZE).unwrap();
         let wasm_memory_end = &__wa2x_memory_end as *const u8;
@@ -99,16 +102,20 @@ impl Engine {
             Some(new) => new,
             None => return Error::memory_overflow(),
         };
-        if let Some(max) = memory.maximum {
-            if new > max.get() {
-                return Error::memory_overflow();
-            }
+        let max = if let Some(max) = memory.maximum {
+            max.get().min(u16::MAX as u32)
+        } else {
+            u16::MAX as u32
+        };
+        if new > max {
+            return Error::memory_overflow();
         }
-        let size = NonZeroUsize::new(new as usize * PAGE_SIZE).unwrap();
-        let rw_flags = mman::ProtFlags::PROT_READ | mman::ProtFlags::PROT_WRITE;
-        let addr = NonZeroUsize::new(memory.data_ptr() as usize).unwrap();
-        mman::mprotect(addr.get() as *mut c_void, size.get(), rw_flags).context(ErrnoSnafu)?;
-        memory.set_page_num(new);
+        if let Some(size) = NonZeroUsize::new(new as usize * PAGE_SIZE) {
+            let rw_flags = mman::ProtFlags::PROT_READ | mman::ProtFlags::PROT_WRITE;
+            let addr = NonZeroUsize::new(memory.data_ptr() as usize).unwrap();
+            mman::mprotect(addr.get() as *mut c_void, size.get(), rw_flags).context(ErrnoSnafu)?;
+            memory.set_page_num(new);
+        }
         Ok(current)
     }
 
@@ -147,22 +154,35 @@ impl Engine {
         use color_eyre::eyre::bail;
         use windows_sys::Win32::{Foundation::GetLastError, System::Memory};
         let current = memory.size();
-        let new = current + size;
-        let size = new as usize * PAGE_SIZE;
-        let addr = unsafe {
-            Memory::VirtualAlloc(
-                self.memory_base as _,
-                size,
-                Memory::MEM_COMMIT,
-                Memory::PAGE_READWRITE,
-            )
+        let new = match current.checked_add(size) {
+            Some(new) => new,
+            None => return Error::memory_overflow(),
         };
-        if addr.is_null() {
-            bail!("Error to grow memory: {:?}", unsafe { GetLastError() })
+        let max = if let Some(max) = memory.maximum {
+            max.get().min(u16::MAX as u32)
         } else {
-            unsafe { memory.set_page_num(new) };
-            Ok(current)
+            u16::MAX as u32
+        };
+        if new > max {
+            return Error::memory_overflow();
         }
+        if let Some(size) = NonZeroUsize::new(new as usize * PAGE_SIZE) {
+            let addr = unsafe {
+                Memory::VirtualAlloc(
+                    self.memory_base as _,
+                    size,
+                    Memory::MEM_COMMIT,
+                    Memory::PAGE_READWRITE,
+                )
+            };
+            if addr.is_null() {
+                bail!("Error to grow memory: {:?}", unsafe { GetLastError() })
+            } else {
+                unsafe { memory.set_page_num(new) };
+                Ok(current)
+            }
+        }
+        Ok(current)
     }
 
     #[cfg(all(windows, feature = "mmap"))]

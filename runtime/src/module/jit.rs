@@ -97,8 +97,10 @@ impl Module {
             opt.pointer_width = wasm_llvm::PointerWidth::Bit32;
             opt.pointer_width = wasm_llvm::MemoryMode::SoftMMU;
         }
-        let code_gen_ctx =
-            wasm_llvm::CodeGenContext::new(wasm_llvm::CompileOptions::default(), opt.clone().into())?;
+        let code_gen_ctx = wasm_llvm::CodeGenContext::new(
+            wasm_llvm::CompileOptions::default(),
+            opt.clone().into(),
+        )?;
         let opt = opt.into();
         let (module, metadata) = wasm_llvm::CodeGenContext::parse_raw(
             unsafe { std::mem::transmute(&llvm_ctx) },

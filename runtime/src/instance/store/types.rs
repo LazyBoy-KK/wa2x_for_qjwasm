@@ -804,7 +804,7 @@ impl Instance {
                 } else {
                     let ty = &inner.offsets().globals[item.index as usize];
                     let inst = match ty {
-                        VMGlobal::Mut(g) => unsafe { inner.get_global(g, false) },
+                        VMGlobal::Mut(g) => unsafe { inner.get_global(g) },
                         VMGlobal::Const(g) => {
                             VMGlobalInstance::new(GlobalType::new(g.val.ty(), false.into()), g.val)
                                 .unwrap()

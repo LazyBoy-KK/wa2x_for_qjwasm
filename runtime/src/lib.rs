@@ -82,7 +82,6 @@ pub enum Error {
         msg: &'static str,
     },
     MemoryOverflow,
-    MemoryOutofBound,
     TableOverflow,
     TypeMismatch,
     InvalidValue,

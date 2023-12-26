@@ -37,6 +37,13 @@ pub enum TrapEnum {
     BadSignature = 4,
     /// `unreachable` instruction
     UnreachableCodeReached = 5,
+    StackOverflow = 6,
+    HeapMisaligned = 7,
+    /// `div_s` instruction
+    IntegerOverflow = 8,
+    /// `div_s`, `div_u`, `rem_s`, `rem_u` instruction
+    IntegerDivisionByZero = 9,
+    BadConversionToInteger = 10,
 }
 
 impl Display for TrapEnum {
@@ -44,10 +51,13 @@ impl Display for TrapEnum {
         match self {
             TrapEnum::Unknown => f.write_str("unknown error"),
             TrapEnum::MemoryOutOfBounds => f.write_str("out of bounds memory access"),
-            TrapEnum::TableOutOfBounds => f.write_str("out of bounds table access"),
+            TrapEnum::TableOutOfBounds => f.write_str("undefined element: out of bounds table access"),
             TrapEnum::IndirectCallToNull => f.write_str("call to null func ref"),
-            TrapEnum::BadSignature => f.write_str("signature mismatch"),
-            TrapEnum::UnreachableCodeReached => f.write_str("unreachable")
+            TrapEnum::BadSignature => f.write_str("indirect call type mismatch"),
+            TrapEnum::UnreachableCodeReached => f.write_str("unreachable"),
+            TrapEnum::IntegerOverflow => f.write_str("integer overflow"),
+            TrapEnum::IntegerDivisionByZero => f.write_str("integer divide by zero"),
+            _ => panic!("unknown trap: {self:?}"),
         }
     }
 }
@@ -60,6 +70,8 @@ impl From<TrapCode> for TrapEnum {
             3 => TrapEnum::IndirectCallToNull,
             4 => TrapEnum::BadSignature,
             5 => TrapEnum::UnreachableCodeReached,
+            8 => TrapEnum::IntegerOverflow,
+            9 => TrapEnum::IntegerDivisionByZero,
             _ => TrapEnum::Unknown,
         }
     }
@@ -74,7 +86,7 @@ pub unsafe extern "C-unwind" fn wa2x_type_check(
     func: *const VMFuncRef,
 ) {
     let ref_type = func.as_ref().unwrap();
-    println!("{:?}", ref_type);
+    println!("{func:0x?}: {:?}", ref_type);
     let mut mismatch = false;
     if !ref_type.is_null() {
         mismatch = InstanceInner::from_vmctx(vmctx, |inst| {
