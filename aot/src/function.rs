@@ -11,7 +11,7 @@ use inkwell::{
         BasicValueEnum, FloatValue, FunctionValue, IntValue, PhiValue, PointerValue, VectorValue,
     },
 };
-use wasmparser::{FuncType, ValType};
+use wasmparser::{FuncType, Operator, ValType, VisitOperator};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum FrameValue<'ctx> {
@@ -33,11 +33,11 @@ impl<'ctx> std::fmt::Debug for FrameValue<'ctx> {
             FrameValue::F64(_) => write!(f, "f64"),
             FrameValue::V128(_) => write!(f, "v128"),
             FrameValue::Block(b) => {
-                if b.unreachable.is_some() {
+                if b.unreachable {
                     write!(f, "'")?;
                 }
                 write!(f, "{}", b.inst)
-            },
+            }
         }
     }
 }
@@ -124,28 +124,31 @@ impl<'ctx> FrameValue<'ctx> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum BlockInstType<'ctx> {
-    Func,
+    Func {
+        results: Vec<PhiValue<'ctx>>,
+        return_block: BasicBlock<'ctx>,
+    },
     Block {
-        result: Vec<PhiValue<'ctx>>,
+        results: Vec<PhiValue<'ctx>>,
     },
     If {
         params: Vec<FrameValue<'ctx>>,
-        result: Vec<PhiValue<'ctx>>,
+        results: Vec<PhiValue<'ctx>>,
         else_block: BasicBlock<'ctx>,
     },
     Else {
-        result: Vec<PhiValue<'ctx>>,
+        results: Vec<PhiValue<'ctx>>,
     },
     Loop {
         params: Vec<PhiValue<'ctx>>,
-        label: BasicBlock<'ctx>,
+        entry_label: BasicBlock<'ctx>,
     },
 }
 
 impl<'ctx> Display for BlockInstType<'ctx> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            BlockInstType::Func => write!(f, "func"),
+            BlockInstType::Func { .. } => write!(f, "func"),
             BlockInstType::Block { .. } => write!(f, "block"),
             BlockInstType::If { .. } => write!(f, "if"),
             BlockInstType::Else { .. } => write!(f, "else"),
@@ -161,8 +164,8 @@ pub struct BlockFrameItem<'ctx> {
     ty: FuncType,
     /// llvm basic block for this wasm block
     blocks: Vec<BasicBlock<'ctx>>,
-    /// basic blocks after this index is unreachable block
-    unreachable: Option<usize>,
+    /// last basic block is unreachable block
+    unreachable: bool,
 }
 
 pub struct FunctionContext<'ctx> {
@@ -175,12 +178,21 @@ pub struct FunctionContext<'ctx> {
 }
 
 impl<'ctx> FunctionContext<'ctx> {
-    pub fn new(entry_block: BasicBlock<'ctx>, ty: FuncType, ptr: FunctionValue<'ctx>) -> Self {
+    pub fn new(
+        entry_block: BasicBlock<'ctx>,
+        return_block: BasicBlock<'ctx>,
+        results: Vec<PhiValue<'ctx>>,
+        ty: FuncType,
+        ptr: FunctionValue<'ctx>,
+    ) -> Self {
         let frame_item = BlockFrameItem {
-            inst: BlockInstType::Func,
+            inst: BlockInstType::Func {
+                results,
+                return_block,
+            },
             ty: ty.clone(),
             blocks: vec![entry_block],
-            unreachable: None,
+            unreachable: false,
         };
         FunctionContext {
             locals: vec![],
@@ -222,7 +234,7 @@ impl<'ctx> FunctionContext<'ctx> {
     }
 
     pub fn block_is_unreachable(&self, depth: u32) -> Result<bool> {
-        Ok(self.get_block_frame(0)?.unreachable.is_some())
+        Ok(self.get_block_frame(0)?.unreachable)
     }
 
     pub fn get_block(&self, depth: u32) -> Result<BasicBlock<'ctx>> {
@@ -235,7 +247,7 @@ impl<'ctx> FunctionContext<'ctx> {
 
     pub fn last_frame_name(&self) -> &'static str {
         match &self.get_block_frame(0).unwrap().inst {
-            BlockInstType::Func => "func",
+            BlockInstType::Func { .. } => "func",
             BlockInstType::Block { .. } => "block",
             BlockInstType::If { .. } => "if",
             BlockInstType::Else { .. } => "else",
@@ -247,7 +259,7 @@ impl<'ctx> FunctionContext<'ctx> {
         self.block_is_unreachable(0).unwrap()
     }
 
-    /// This function create a new wasm block frame
+    /// This function create a new wasm block frame (block/loop/if)
     /// this_block: entry basic block of this new wasm block
     /// then_block: new basic block of last wasm block
     pub fn enter_block(
@@ -256,22 +268,25 @@ impl<'ctx> FunctionContext<'ctx> {
         ty: FuncType,
         this_block: BasicBlock<'ctx>,
         then_block: BasicBlock<'ctx>,
-    ) {
-        let is_unreachable = self.last_block_is_unreachable();
+    ) -> Result<()> {
+        ensure!(
+            !self.last_block_is_unreachable(),
+            "try to create real block in unreachable state"
+        );
         let current = self.frames.len();
         let frame_index = current - ty.params().len();
-        let unreachable = if is_unreachable { Some(0) } else { None };
         self.frames.insert(
             frame_index,
             FrameValue::Block(Box::new(BlockFrameItem {
                 inst,
                 ty,
                 blocks: vec![this_block],
-                unreachable,
+                unreachable: false,
             })),
         );
         self.get_block_frame_mut(0).unwrap().blocks.push(then_block);
         self.block_stack.push(frame_index);
+        Ok(())
     }
 
     /// This function append new llvm basic block to depth wasm block frame
@@ -279,132 +294,231 @@ impl<'ctx> FunctionContext<'ctx> {
         self.get_block_frame_mut(0).unwrap().blocks.push(block);
     }
 
-    pub fn append_unreachable_block(&mut self, block: BasicBlock<'ctx>) {
-        let frame = self.get_block_frame_mut(0).unwrap();
-        if frame.unreachable.is_none() {
-            frame.unreachable = Some(frame.blocks.len());
+    pub fn enter_unreachable_state(&mut self) {
+        self.get_block_frame_mut(0).unwrap().unreachable = true;
+    }
+
+    pub fn add_phi_incoming(
+        &self,
+        phi: &[PhiValue<'ctx>],
+        ty: &[ValType],
+        incoming_block: BasicBlock<'ctx>,
+    ) -> Result<()> {
+        let frame_base = self.frames.len() - ty.len();
+        Self::add_frames_to_phi_incoming(phi, &self.frames[frame_base..], ty, incoming_block)
+    }
+
+    pub fn add_frames_to_phi_incoming(
+        phi: &[PhiValue<'ctx>],
+        frames: &[FrameValue<'ctx>],
+        ty: &[ValType],
+        incoming_block: BasicBlock<'ctx>,
+    ) -> Result<()> {
+        ensure!(phi.len() == ty.len(), "frame type mismatch");
+        ensure!(frames.len() == ty.len(), "frame type mismatch");
+        for i in 0..ty.len() {
+            ensure!(ty[i] == frames[i].ty(), "frame type mismatch");
+            let val: BasicValueEnum<'_> = frames[i].clone().into_val();
+            phi[i].add_incoming(&[(&val, incoming_block)])
         }
-        frame.blocks.push(block)
+        Ok(())
     }
 
     /// only used by visit_else
-    pub fn enter_else(&mut self) -> Result<(BasicBlock<'ctx>, bool)> {
+    pub fn enter_else(&mut self) -> Result<BasicBlock<'ctx>> {
         let frame = self.get_block_frame_mut(0)?;
-        let if_inst = std::mem::replace(&mut frame.inst, BlockInstType::Else { result: vec![] });
+        let if_inst = std::mem::replace(&mut frame.inst, BlockInstType::Else { results: vec![] });
         let if_blocks = std::mem::replace(&mut frame.blocks, vec![]);
         let if_block = if_blocks.last().unwrap().to_owned();
-        let if_unreachable = std::mem::replace(&mut frame.unreachable, None);
+        let if_unreachable = std::mem::replace(&mut frame.unreachable, false);
         let BlockInstType::If {
             params,
-            result,
+            results,
             else_block,
         } = if_inst
         else {
             unreachable!()
         };
-        if let Some(idx) = if_unreachable {
-            for b in if_blocks[idx..].into_iter() {
-                b.remove_from_function().unwrap()
-            }
-        }
         frame.blocks.push(else_block);
         let ty = frame.ty.clone();
-        // unreachable if block in unreachable block
-        if if_unreachable == Some(0) {
-            frame.unreachable = Some(0);
-            return Ok((else_block, true));
-        }
         if !ty.results().is_empty() {
-            let frame_base = self.frames.len() - result.len();
-            if if_unreachable.is_none() {
-                for i in 0..result.len() {
-                    let val = self.frames[frame_base + i].clone().into_val();
-                    result[i].add_incoming(&[(&val, if_block)]);
-                }
+            let frame_base = self.frames.len() - results.len();
+            if !if_unreachable {
+                self.add_phi_incoming(&results, ty.results(), if_block)?;
             }
             let frame = *self.block_stack.last().unwrap();
             self.frames.truncate(frame + 1);
             match &mut self.get_block_frame_mut(0)?.inst {
                 BlockInstType::Else {
-                    result: else_result,
-                } => *else_result = result,
+                    results: else_result,
+                } => *else_result = results,
                 _ => unreachable!(),
             }
         }
         if !ty.params().is_empty() {
             self.frames.extend_from_slice(&params);
         }
-        Ok((else_block, if_unreachable.is_some()))
+        Ok(else_block)
     }
 
     /// only used by visit_end
-    pub fn exit_block(&mut self) -> Result<(BlockInstType<'ctx>, bool)> {
+    pub fn exit_block(&mut self) -> Result<BlockInstType<'ctx>> {
         let frame_index = self.block_stack.pop().unwrap();
-        let results = self.frames[frame_index + 1..].to_owned();
+        let frame_results = self.frames[frame_index + 1..].to_owned();
         self.frames.truncate(frame_index + 1);
         let frame = self.frames.pop().unwrap().get_block()?;
         let block = frame.blocks.last().unwrap().to_owned();
-        let is_unreachable = frame.unreachable.is_some();
-        if let Some(idx) = frame.unreachable {
-            for b in frame.blocks[idx..].into_iter() {
-                b.remove_from_function().unwrap();
-            }
-        }
+        let is_unreachable = frame.unreachable;
         match &frame.inst {
-            BlockInstType::Func => {
+            BlockInstType::Func {
+                results,
+                return_block,
+            } => {
                 if !is_unreachable {
-                    self.frames.extend_from_slice(&results);
+                    ensure!(self.frames.is_empty(), "frame is not balanced");
+                    Self::add_frames_to_phi_incoming(
+                        &results,
+                        &frame_results,
+                        frame.ty.results(),
+                        block,
+                    )?;
                 }
             }
-            BlockInstType::Loop { params, label } => {
+            BlockInstType::Loop {
+                params,
+                entry_label: label,
+            } => {
                 if is_unreachable {
-                    let then = self.get_block_frame_mut(0)?;
-                    let unreachable = Some(then.blocks.len() - 1);
-                    then.unreachable = unreachable;
+                    self.get_block_frame_mut(0)?.unreachable = true;
+                    // delete then_block created in ModuleContext::enter_block
+                    let blocks = self.get_block_frame_mut(0)?.blocks.pop().unwrap();
+                    unsafe { blocks.delete().unwrap() }
                 } else {
                     ensure!(
-                        results.len() == frame.ty.results().len(),
+                        frame_results.len() == frame.ty.results().len(),
                         "frame is not balanced"
                     );
-                    self.frames.extend_from_slice(&results);
+                    self.frames.extend_from_slice(&frame_results);
                 }
             }
-            BlockInstType::Block { result } | BlockInstType::Else { result } => {
+            BlockInstType::Block { results } | BlockInstType::Else { results } => {
                 if !is_unreachable {
-                    ensure!(results.len() == result.len(), "frame is not balanced");
-                    for i in 0..result.len() {
-                        let val = results[i].clone().into_val();
-                        result[i].add_incoming(&[(&val, block)]);
-                    }
+                    Self::add_frames_to_phi_incoming(
+                        &results,
+                        &frame_results,
+                        frame.ty.results(),
+                        block,
+                    )?;
                 }
-                if !(frame.unreachable == Some(0)) {
-                    let result_ty = frame.ty.results();
-                    ensure!(result_ty.len() == result.len(), "frame is not balanced");
-                    for i in 0..result.len() {
-                        let val = result[i].as_basic_value();
-                        self.frames
-                            .push(ModuleContext::basic_value_to_frame(val, result_ty[i])?);
-                    }
+                let result_ty = frame.ty.results();
+                ensure!(result_ty.len() == results.len(), "frame is not balanced");
+                for i in 0..results.len() {
+                    let val = results[i].as_basic_value();
+                    self.frames
+                        .push(ModuleContext::basic_value_to_frame(val, result_ty[i])?);
                 }
             }
             BlockInstType::If {
                 params,
-                result,
+                results,
                 else_block,
             } => {
-                ensure!(
-                    params.is_empty(),
-                    "missing else branch for if block with params"
-                );
-                ensure!(
-                    result.is_empty(),
-                    "missing else branch for if block with result"
-                );
-                if (!is_unreachable) && (!results.is_empty()) {
-                    bail!("frame is not balanced");
+                ensure!(params.len() == results.len(), "frame is not balanced");
+                if !is_unreachable {
+                    Self::add_frames_to_phi_incoming(
+                        &results,
+                        &frame_results,
+                        frame.ty.results(),
+                        block,
+                    )?;
+                }
+                Self::add_frames_to_phi_incoming(
+                    &results,
+                    &params,
+                    frame.ty.results(),
+                    *else_block,
+                )?;
+                let result_ty = frame.ty.results();
+                ensure!(result_ty.len() == results.len(), "frame is not balanced");
+                for i in 0..results.len() {
+                    let val = results[i].as_basic_value();
+                    self.frames
+                        .push(ModuleContext::basic_value_to_frame(val, result_ty[i])?);
                 }
             }
         }
-        Ok((frame.inst, is_unreachable))
+        Ok(frame.inst)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnreachableBlock {
+    Block,
+    Loop,
+    If,
+    Else,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnreachableBlockTerminator {
+    Else,
+    End,
+}
+
+/// handle control instruction in unreachable block
+pub struct UnreachableCodeVisitor {
+    frame_stack: Vec<UnreachableBlock>,
+}
+
+impl UnreachableCodeVisitor {
+    pub fn new() -> Self {
+        Self {
+            frame_stack: vec![],
+        }
+    }
+
+    fn handle_operator<'ctx>(
+        &mut self,
+        op: Operator<'ctx>,
+    ) -> Result<Option<UnreachableBlockTerminator>> {
+        match op {
+            Operator::Block { blockty } => self.frame_stack.push(UnreachableBlock::Block),
+            Operator::Loop { blockty } => self.frame_stack.push(UnreachableBlock::Loop),
+            Operator::If { blockty } => self.frame_stack.push(UnreachableBlock::If),
+            Operator::Else => {
+                let ifb = self.frame_stack.pop();
+                if ifb == None {
+                    return Ok(Some(UnreachableBlockTerminator::Else));
+                } else if ifb == Some(UnreachableBlock::If) {
+                    self.frame_stack.push(UnreachableBlock::Else)
+                } else {
+                    bail!("mismatch frame type")
+                }
+            }
+            Operator::End => {
+                let block = self.frame_stack.pop();
+                if block == None {
+                    return Ok(Some(UnreachableBlockTerminator::End));
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+}
+
+macro_rules! define_visit_operator {
+    ($(@$proposal:ident $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident)*) => {
+        $(
+            fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
+                self.handle_operator(Operator::$op $({ $($arg),* })?)
+            }
+        )*
+    }
+}
+
+impl<'a> VisitOperator<'a> for UnreachableCodeVisitor {
+    type Output = Result<Option<UnreachableBlockTerminator>>;
+
+    wasmparser::for_each_operator!(define_visit_operator);
 }

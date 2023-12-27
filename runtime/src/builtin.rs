@@ -13,10 +13,13 @@ pub unsafe extern "C" fn wa2x_memory_grow(vmctx: *mut VMContext, size: u32) -> u
     InstanceInner::from_vmctx(vmctx, |inst| {
         let engine = inst.engine();
         let memory = inst.get_memory().unwrap();
-        match memory.grow(&engine, size) {
+        let val = match memory.grow(&engine, size) {
             Ok(old) => old,
             Err(_) => u32::MAX,
-        }
+        };
+        #[cfg(feature = "softmmu")]
+        inst.grow_softmmu(val, val + size);
+        val
     })
 }
 
@@ -51,7 +54,9 @@ impl Display for TrapEnum {
         match self {
             TrapEnum::Unknown => f.write_str("unknown error"),
             TrapEnum::MemoryOutOfBounds => f.write_str("out of bounds memory access"),
-            TrapEnum::TableOutOfBounds => f.write_str("undefined element: out of bounds table access"),
+            TrapEnum::TableOutOfBounds => {
+                f.write_str("undefined element: out of bounds table access")
+            }
             TrapEnum::IndirectCallToNull => f.write_str("call to null func ref"),
             TrapEnum::BadSignature => f.write_str("indirect call type mismatch"),
             TrapEnum::UnreachableCodeReached => f.write_str("unreachable"),

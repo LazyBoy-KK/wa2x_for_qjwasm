@@ -572,6 +572,37 @@ impl InstanceInner {
                 _ => {}
             }
         }
+        #[cfg(feature = "softmmu")]
+        {
+            #[cfg(feature = "softmmu_64bit_pte")]
+            if let Some(softmmu_offset) = self.offsets().memory.as_ref().map(|m| m.softmmu) {
+                let memory = self.get_memory().unwrap();
+                let softmmu = self.vmctx_plus_offset_mut::<u64>(softmmu_offset);
+                let softmmu = core::slice::from_raw_parts_mut(softmmu, memory.size() as usize);
+                let memory_base = memory.data_ptr() as u64;
+                // FIXME: remove this if align is fixed
+                if memory_base % 0x10000 != 0 {
+                    panic!("memory is not aligned to 64K")
+                }
+                softmmu.fill(memory_base >> 16)
+            }
+            #[cfg(feature = "softmmu_32bit_pte")]
+            if let Some(softmmu_offset) = self.offsets().memory.as_ref().map(|m| m.softmmu) {
+                let memory = self.get_memory().unwrap();
+                let softmmu = self.vmctx_plus_offset_mut::<u16>(softmmu_offset);
+                let softmmu = core::slice::from_raw_parts_mut(softmmu, memory.size() as usize);
+                let memory_base = memory.data_ptr() as usize;
+                // FIXME: remove this if align is fixed
+                if memory_base % 0x10000 != 0 {
+                    panic!("memory is not aligned to 64K")
+                }
+                let memory_hi16 = memory_base >> 16;
+                if memory_hi16 > 0x10000 {
+                    panic!("memory can't fit to low 4G: {:0x?}", memory_base)
+                }
+                softmmu.fill(memory_hi16 as u16)
+            }
+        }
         Ok(())
     }
 
@@ -696,7 +727,9 @@ impl InstanceInner {
         let dst_offset = dst_offset as usize;
         let mut table_inst = self.get_table(table);
         if src_offset + len > elem.items.len() || dst_offset + len > table_inst.size() as usize {
-            return Err(Box::new(Error::Trap { reason: TrapEnum::TableOutOfBounds }));
+            return Err(Box::new(Error::Trap {
+                reason: TrapEnum::TableOutOfBounds,
+            }));
         }
         let src = &elem.items[src_offset..src_offset + len];
         let dst = &mut table_inst.raw.get_mut()[dst_offset..dst_offset + len];
@@ -707,10 +740,32 @@ impl InstanceInner {
             if (funcidx as usize) < import_func_len + defined_func_len {
                 dst[idx] = self.get_func(funcidx);
             } else {
-                return Err(Box::new(Error::Trap { reason: TrapEnum::TableOutOfBounds }));
+                return Err(Box::new(Error::Trap {
+                    reason: TrapEnum::TableOutOfBounds,
+                }));
             }
         }
         Ok(())
+    }
+
+    #[cfg(feature = "softmmu")]
+    pub unsafe fn grow_softmmu(&mut self, old: u32, new: u32) {
+        let softmmu_offset = self.offsets().memory.as_ref().unwrap().softmmu;
+        #[cfg(feature = "softmmu_64bit_pte")]
+        {
+            let softmmu = self.vmctx_plus_offset_mut::<u64>(softmmu_offset);
+            let softmmu = core::slice::from_raw_parts_mut(softmmu, new as usize);
+            let base = softmmu[0];
+            softmmu[old as usize..].fill(base)
+        }
+
+        #[cfg(feature = "softmmu_32bit_pte")]
+        {
+            let softmmu = self.vmctx_plus_offset_mut::<u16>(softmmu_offset);
+            let softmmu = core::slice::from_raw_parts_mut(softmmu, new as usize);
+            let base = softmmu[0];
+            softmmu[old as usize..].fill(base)
+        }
     }
 }
 
@@ -742,7 +797,7 @@ impl VMGlobalInstance {
 
     pub fn type_check(&self, ty: &VMGlobal) -> Result<()> {
         if ty.ty() != self.ty.content() {
-            Error::type_mismatch()
+            Err(Box::new(Error::IncompatibleImport))
         } else {
             Ok(())
         }
@@ -844,18 +899,18 @@ impl VMMemoryInstance {
         let ty_shared = ty.vis == VMMemoryVisibility::Shared;
         let self_shared = self.vis() == VMMemoryVisibility::Shared;
         if ty_shared != self_shared {
-            return Error::type_mismatch();
+            return Err(Box::new(Error::IncompatibleImport));
         }
         if self.initial < ty.initial {
-            return Error::type_mismatch();
+            return Err(Box::new(Error::IncompatibleImport));
         }
         if let Some(ty_max) = ty.maximum {
             if let Some(self_max) = self.maximum {
                 if self_max > ty_max {
-                    return Error::type_mismatch();
+                    return Err(Box::new(Error::IncompatibleImport));
                 }
             } else {
-                return Error::type_mismatch();
+                return Err(Box::new(Error::IncompatibleImport));
             }
         }
         Ok(())
@@ -1095,7 +1150,7 @@ impl VMFuncRef {
 
     pub fn type_check(&self, index: u32) -> Result<()> {
         if self.type_index != index {
-            Error::type_mismatch()
+            Err(Box::new(Error::IncompatibleImport))
         } else {
             Ok(())
         }
@@ -1293,18 +1348,18 @@ impl VMTableInstance {
 
     pub fn type_check(&self, ty: &VMTable) -> Result<()> {
         if matches!(self.raw, VMRawTableInstance::FuncRefIndirect(_)) != ty.indirect {
-            return Error::type_mismatch();
+            return Err(Box::new(Error::IncompatibleImport));
         }
         if self.initial < ty.initial {
-            return Error::type_mismatch();
+            return Err(Box::new(Error::IncompatibleImport));
         }
         if let Some(ty_max) = ty.maximum {
             if let Some(self_max) = self.maximum {
                 if self_max > ty_max {
-                    return Error::type_mismatch();
+                    return Err(Box::new(Error::IncompatibleImport));
                 }
             } else {
-                return Error::type_mismatch();
+                return Err(Box::new(Error::IncompatibleImport));
             }
         }
         Ok(())

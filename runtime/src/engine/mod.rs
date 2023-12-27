@@ -7,8 +7,8 @@ use core::num::NonZeroU32;
 use std::path::PathBuf;
 
 use crate::{module::ImportFuncLinkage, Result};
-
 mod memory;
+pub use memory::*;
 
 #[cfg(target_pointer_width = "64")]
 pub(crate) use memory::MAX_MEM;

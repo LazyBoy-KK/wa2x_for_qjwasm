@@ -119,7 +119,7 @@ impl Module {
             .get(index as usize)
             .map(|t| t == ty);
         if res != Some(true) {
-            Error::type_mismatch()
+            Err(Box::new(Error::IncompatibleImport))
         } else {
             Ok(())
         }
@@ -131,7 +131,7 @@ pub(crate) type AOTLibrary = libloading::os::unix::Library;
 #[cfg(all(windows, feature = "libloading"))]
 pub(crate) type AOTLibrary = libloading::os::windows::Library;
 
-pub(crate) enum Library {
+pub enum Library {
     #[cfg(feature = "libloading")]
     AOTLibrary(AOTLibrary),
     #[cfg(feature = "jit")]
@@ -215,7 +215,6 @@ impl VMOffsets {
     pub(crate) fn fill_offset(&mut self) {
         let mut size = VMOffset::new();
         if let Some(mem) = &mut self.memory {
-            // FIXME: SoftMMU have different layout
             mem.memory_base = size.add_size::<usize>();
             mem.page_num = if mem.vis == VMMemoryVisibility::Private {
                 size.add_size::<u32>()
@@ -248,6 +247,18 @@ impl VMOffsets {
             } else {
                 table.index = size.add_array::<VMFuncRef>(table.initial);
                 table.len_ptr = 0;
+            }
+        }
+        #[cfg(feature = "softmmu")]
+        if let Some(mem) = &mut self.memory {
+            use crate::engine::SOFTMMU_SIZE;
+            #[cfg(feature = "softmmu_32bit_pte")]
+            {
+                mem.softmmu = size.add_array::<u16>(SOFTMMU_SIZE as u32);
+            }
+            #[cfg(feature = "softmmu_64bit_pte")]
+            {
+                mem.softmmu = size.add_array::<u64>(SOFTMMU_SIZE as u32);
             }
         }
         self.size = size;
@@ -475,6 +486,10 @@ pub struct VMMemory {
     /// offset of page_num in vmctx.
     /// type: u32 for wasm32.
     pub page_num: u32,
+    /// offset of softmmu in vmctx.
+    /// type: array of u16 or u64.
+    #[cfg(feature = "softmmu")]
+    pub softmmu: u32,
     /// how to access page_num
     /// Private: page_num is u32
     /// Import: page_num is &mut u32

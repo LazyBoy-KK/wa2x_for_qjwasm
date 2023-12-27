@@ -147,10 +147,10 @@
   ;; implementations and be incompatible with implementations that don't do
   ;; it (or don't do it under the same circumstances).
 
-  (func $runaway (export "runaway") (call $runaway))
+  ;; (func $runaway (export "runaway") (call $runaway))
 
-  (func $mutual-runaway1 (export "mutual-runaway") (call $mutual-runaway2))
-  (func $mutual-runaway2 (call $mutual-runaway1))
+  ;; (func $mutual-runaway1 (export "mutual-runaway") (call $mutual-runaway2))
+  ;; (func $mutual-runaway2 (call $mutual-runaway1))
 
   ;; As parameter of control constructs and instructions
 

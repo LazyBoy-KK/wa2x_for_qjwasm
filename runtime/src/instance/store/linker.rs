@@ -222,7 +222,7 @@ impl<T> Linker<T> {
         for import in module.imports() {
             let import = self
                 .get_by_import(&import)
-                .ok_or_else(|| Box::new(Error::LinkerError))?;
+                .ok_or_else(|| Box::new(Error::UnResolvedImport))?;
             imports.push(import)
         }
         Instance::new(store, module, &imports)

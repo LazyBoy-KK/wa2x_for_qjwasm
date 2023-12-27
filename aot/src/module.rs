@@ -43,6 +43,9 @@ pub struct AOTMemory {
     /// index of page_num in vmctx struct.
     /// type: u32 for wasm32.
     pub(crate) page_num: u32,
+    /// index of softmmu in vmctx struct.
+    /// type: array of u32 or u64
+    pub(crate) softmmu: u32,
     /// how to access page_num
     /// Private: page_num is u32
     /// Export: page_num is &mut u32

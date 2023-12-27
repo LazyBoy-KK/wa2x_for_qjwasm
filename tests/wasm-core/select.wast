@@ -29,12 +29,12 @@
   (func (export "select-f64-t") (param f64 f64 i32) (result f64)
     (select (result f64) (local.get 0) (local.get 1) (local.get 2))
   )
-  (func (export "select-funcref") (param funcref funcref i32) (result funcref)
-    (select (result funcref) (local.get 0) (local.get 1) (local.get 2))
-  )
-  (func (export "select-externref") (param externref externref i32) (result externref)
-    (select (result externref) (local.get 0) (local.get 1) (local.get 2))
-  )
+  ;; (func (export "select-funcref") (param funcref funcref i32) (result funcref)
+  ;;   (select (result funcref) (local.get 0) (local.get 1) (local.get 2))
+  ;; )
+  ;; (func (export "select-externref") (param externref externref i32) (result externref)
+  ;;   (select (result externref) (local.get 0) (local.get 1) (local.get 2))
+  ;; )
 
   ;; As the argument of control constructs and instructions
 

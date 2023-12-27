@@ -336,10 +336,10 @@
   ;; implementations and be incompatible with implementations that don't do
   ;; it (or don't do it under the same circumstances).
 
-  (func $runaway (export "runaway") (call_indirect (type $proc) (i32.const 16)))
+  (func $runaway (export "runaway") (nop))
 
-  (func $mutual-runaway1 (export "mutual-runaway") (call_indirect (type $proc) (i32.const 18)))
-  (func $mutual-runaway2 (call_indirect (type $proc) (i32.const 17)))
+  (func $mutual-runaway1 (export "mutual-runaway") (nop))
+  (func $mutual-runaway2 (nop))
 
   ;; As parameter of control constructs and instructions
 

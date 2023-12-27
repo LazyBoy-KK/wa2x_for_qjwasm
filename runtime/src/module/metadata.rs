@@ -62,6 +62,8 @@ impl Metadata {
                             self.offsets.memory = Some(VMMemory {
                                 memory_base: 0,
                                 page_num: 0,
+                                #[cfg(feature = "softmmu")]
+                                softmmu: 0,
                                 vis,
                                 initial: memory.initial as u32,
                                 maximum: if let Some(max) = memory.maximum {
@@ -179,6 +181,8 @@ impl Metadata {
                     self.offsets.memory = Some(VMMemory {
                         memory_base: 0,
                         page_num: 0,
+                        #[cfg(feature = "softmmu")]
+                        softmmu: 0,
                         vis,
                         initial: memory.initial as u32,
                         maximum: if let Some(max) = memory.maximum {

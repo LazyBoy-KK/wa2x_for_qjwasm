@@ -329,12 +329,9 @@ impl<'wasm> CoreWasmContext<'wasm> {
         if self.llvm.vmctx.vmctx_mode == VMContextMode::FirstParam {
             let mut have_wtoa = vec![false; self.llvm.types.len()];
             for (i, fty) in self.llvm.types.iter().enumerate() {
-                // TODO: multi-value is WIP
-                if fty.results().len() <= 1 {
-                    // wasm to array trampoline will be generated for all type
-                    // host can get export function and non export function from table
-                    self.llvm.create_array_to_wasm_trampoline(i, fty)?;
-                }
+                // wasm to array trampoline will be generated for all type
+                // host can get export function and non export function from table
+                self.llvm.create_array_to_wasm_trampoline(i, fty)?;
             }
             for impfunc in self.llvm.vmctx.import_funcs.iter() {
                 if impfunc.linkage == Linkage::FuncRef {

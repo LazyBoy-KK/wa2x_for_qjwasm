@@ -84,7 +84,10 @@ pub enum Error {
     MemoryOverflow,
     TableOverflow,
     TypeMismatch,
+    #[snafu(display("incompatible import type"))]
+    IncompatibleImport,
     InvalidValue,
+    #[snafu(display("incompatible import type"))]
     UnResolvedImport,
     LinkerError,
     #[snafu(display("trap with reason: {reason}"))]

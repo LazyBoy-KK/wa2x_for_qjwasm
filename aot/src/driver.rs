@@ -63,6 +63,9 @@ pub struct CodeGenOptions {
     pub bound_check: MemoryMode,
     #[arg(long)]
     pub check_divided_by_zero: Option<bool>,
+    /// use 32bit softmmu PTE on 64bit cpu
+    #[arg(long)]
+    pub softmmu_use_32bit_pte: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -72,6 +75,7 @@ pub struct ParsedCodeGenOptions {
     pub memory_mode: MemoryMode,
     pub pointer_width: PointerWidth,
     pub check_divided_by_zero: bool,
+    pub softmmu_pte_size: PointerWidth,
 }
 
 impl From<ParsedCodeGenOptions> for CodeGenOptions {
@@ -81,6 +85,7 @@ impl From<ParsedCodeGenOptions> for CodeGenOptions {
             vmctx: value.vmctx_mode,
             bound_check: value.memory_mode,
             check_divided_by_zero: Some(value.check_divided_by_zero),
+            softmmu_use_32bit_pte: Some(value.softmmu_pte_size == PointerWidth::Bit32),
         }
     }
 }
@@ -273,14 +278,20 @@ impl CodeGenContext {
         } else {
             Vec::new()
         };
+        let pointer_width = PointerWidth::from(&triple);
         let opt = ParsedCodeGenOptions {
             force_linkage: codegen_opt.force_linkage,
             vmctx_mode: codegen_opt.vmctx,
             memory_mode: codegen_opt.bound_check,
-            pointer_width: PointerWidth::from(&triple),
+            pointer_width,
             check_divided_by_zero: codegen_opt
                 .check_divided_by_zero
                 .unwrap_or_else(|| !triple_string.contains("x86")),
+            softmmu_pte_size: if codegen_opt.softmmu_use_32bit_pte == Some(true) {
+                PointerWidth::Bit32
+            } else {
+                pointer_width
+            },
         };
         if opt.pointer_width == PointerWidth::Bit32 {
             if opt.memory_mode == MemoryMode::Hardware {

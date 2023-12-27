@@ -118,6 +118,8 @@ unwind_is_broken_in_signal_handler = []
 disable_unwind = []
 # enable softmmu based memory bound check
 softmmu = []
+softmmu_32bit_pte = []
+softmmu_64bit_pte = []
 
 prefer-dynamic = ["wasm-llvm?/prefer-dynamic"]
 force-dynamic = ["wasm-llvm?/force-dynamic"]

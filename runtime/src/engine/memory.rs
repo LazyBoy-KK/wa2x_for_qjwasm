@@ -6,6 +6,8 @@ use alloc::boxed::Box;
 use core::{num::NonZeroUsize, sync::atomic::AtomicBool};
 
 pub const PAGE_SIZE: usize = 2usize.pow(16u32);
+#[cfg(feature = "softmmu")]
+pub const SOFTMMU_SIZE: usize = 0x10000;
 
 use crate::{engine::Engine, instance::VMMemoryInstance, Error, Result};
 
@@ -74,9 +76,15 @@ impl Engine {
         let rw_flags = mman::ProtFlags::PROT_READ | mman::ProtFlags::PROT_WRITE;
         let map_flags = mman::MapFlags::MAP_ANON | mman::MapFlags::MAP_PRIVATE;
         let size = (initial as usize * PAGE_SIZE).try_into().unwrap();
-        let addr = unsafe {
+        let mut addr = unsafe {
             mman::mmap(None, MAX_MEM, no_flags, map_flags, None::<File>, 0).context(ErrnoSnafu)
         }?;
+        // FIXME: TMP hack to allow test softmmu on linux
+        #[cfg(feature = "softmmu")]
+        {
+            let offset = 0x10000 - ((addr as usize) & 0xFFFF );
+            addr = unsafe { addr.byte_add(offset) };
+        }
         unsafe { mman::mprotect(addr as _, size, rw_flags).context(ErrnoSnafu) }?;
         Ok(addr as _)
     }

@@ -63,7 +63,6 @@ fn map_err(e: Box<dyn Any + Send>) -> Box<Error> {
 
 #[cfg(all(
     feature = "std",
-    feature = "aaaa",
     not(feature = "unwinding"),
     not(feature = "disable_unwind")
 ))]
@@ -76,7 +75,6 @@ pub fn panic_any<M: 'static + Any + Send>(msg: M) -> ! {
 
 #[cfg(all(
     feature = "std",
-    feature = "aaaa",
     not(feature = "unwinding"),
     not(feature = "disable_unwind")
 ))]
@@ -114,20 +112,20 @@ pub fn catch_unwind<F: Fn() + UnwindSafe>(ctx: *mut VMContext, f: F) -> Result<(
     }
 }
 
-// #[cfg(any(
-//     feature = "disable_unwind",
-//     all(not(feature = "unwinding"), not(feature = "std")),
-//     feature = "unwind_is_broken_in_signal_handler"
-// ))]
+#[cfg(any(
+    feature = "disable_unwind",
+    all(not(feature = "unwinding"), not(feature = "std")),
+    feature = "unwind_is_broken_in_signal_handler"
+))]
 thread_local! {
     static JMPBUF_PTR: Cell<*mut usize> = Cell::new(null_mut());
     static ERROR: Cell<Option<Box<dyn Any + Send>>> = Cell::new(None);
 }
 
-// #[cfg(any(
-//     feature = "disable_unwind",
-//     all(not(feature = "unwinding"), not(feature = "std"))
-// ))]
+#[cfg(any(
+    feature = "disable_unwind",
+    all(not(feature = "unwinding"), not(feature = "std"))
+))]
 #[inline]
 pub fn panic_any<M: 'static + Any + Send>(msg: M) -> ! {
     extern "C" {
@@ -139,10 +137,10 @@ pub fn panic_any<M: 'static + Any + Send>(msg: M) -> ! {
     core::intrinsics::abort();
 }
 
-// #[cfg(any(
-//     feature = "disable_unwind",
-//     all(not(feature = "unwinding"), not(feature = "std"))
-// ))]
+#[cfg(any(
+    feature = "disable_unwind",
+    all(not(feature = "unwinding"), not(feature = "std"))
+))]
 #[inline]
 pub fn catch_unwind<F: Fn() + UnwindSafe>(ctx: *mut VMContext, mut f: F) -> Result<()> {
     extern "C" {
@@ -245,8 +243,15 @@ fn init_signal_handler() {
                 Some((mem.data_ptr() as usize, mem.size()))
             });
             if let Some((base, size)) = mem {
+                #[cfg(not(feature = "softmmu"))]
                 if (base..base + crate::engine::MAX_MEM.get()).contains(&fault_address) {
                     panic_any(TrapCode(TrapEnum::MemoryOutOfBounds as i32));
+                }
+                #[cfg(feature = "softmmu")]
+                {
+                    if (0..0x10000).contains(&fault_address) {
+                        panic_any(TrapCode(TrapEnum::MemoryOutOfBounds as i32));
+                    }
                 }
             }
         }

@@ -656,7 +656,7 @@ impl Instance {
                             if type_check {
                                 module.type_check(ty, import_ty.type_index)?;
                                 if import_ty.linkage != ImportFuncLinkage::FuncRef {
-                                    return Error::type_mismatch();
+                                    return Err(Box::new(Error::IncompatibleImport));
                                 }
                             }
                             func.type_index = import_ty.type_index;
@@ -682,7 +682,7 @@ impl Instance {
                             if type_check {
                                 module.type_check(ty, import_ty.type_index)?;
                                 if import_ty.linkage != ImportFuncLinkage::FuncRef {
-                                    return Error::type_mismatch();
+                                    return Err(Box::new(Error::IncompatibleImport));
                                 }
                             }
                             let ctx = VMArrayCallContext {
