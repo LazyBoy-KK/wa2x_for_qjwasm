@@ -1,3 +1,5 @@
 _wa2x_memory_grow
 _wa2x_type_check
 _wa2x_trap
+_wa2x_setjmp
+_wa2x_longjmp

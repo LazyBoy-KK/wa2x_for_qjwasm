@@ -191,7 +191,7 @@ impl Func {
                 //         Caller::with(caller, |caller| func(caller, params, results))?;
                 //     }
                 // }
-                Ok(())
+                // Ok(())
             }
             _ => todo!("typed func"),
         }

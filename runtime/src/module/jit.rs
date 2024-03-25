@@ -12,7 +12,7 @@ use wasm_llvm::{
 
 use super::{parse::LibraryLoader, *};
 use crate::{module::Module, Engine, Error, ExternalKind, Result};
-pub(crate) struct JITLibrary {
+pub struct JITLibrary {
     _llvm_ctx: inkwell::context::Context,
     module: *mut llvm_sys::LLVMModule,
     execution_engine: ManuallyDrop<inkwell::execution_engine::ExecutionEngine<'static>>,
@@ -86,6 +86,7 @@ impl Module {
         engine: &Engine,
         binary: impl AsRef<[u8]>,
     ) -> std::result::Result<JITLibrary, wasm_llvm::Error> {
+        inkwell::execution_engine::ExecutionEngine::link_in_mc_jit();
         wasm_llvm::CodeGenContext::init();
         let llvm_ctx = inkwell::context::Context::create();
         let mut opt = wasm_llvm::ParsedCodeGenOptions::default();

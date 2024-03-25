@@ -30,10 +30,10 @@ pub use engine::{Config, Engine};
 pub use instance::*;
 pub use module::{
     ExportType, ExternType, GlobalType, ImportFuncLinkage, ImportType, MemoryType, Module,
-    Mutability, TableType, Val,
+    Mutability, TableType, VMGlobal, Val, ValRaw
 };
 use snafu::prelude::*;
-pub(crate) use unwind::{catch_unwind, panic_any};
+pub use unwind::{catch_unwind, panic_any};
 use wasmparser::BinaryReaderError;
 pub(crate) use wasmparser::ExternalKind;
 pub use wasmparser::{FuncType, HeapType, RefType, ValType};
@@ -109,6 +109,9 @@ pub enum Error {
     #[snafu(display("WIN32 Error {code:x?}"))]
     Win32Error {
         code: u32,
+    },
+    Custom {
+        error: Box<dyn std::error::Error + Send + Sync>,
     },
 }
 

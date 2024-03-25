@@ -14,7 +14,7 @@ use hashbrown::HashMap;
 #[cfg(feature = "jit")]
 mod jit;
 #[cfg(feature = "elf_loader")]
-mod loader;
+pub(crate) mod loader;
 mod metadata;
 mod parse;
 
@@ -93,22 +93,25 @@ impl Module {
         self.inner.engine.clone()
     }
 
-    pub fn custom_section<'module>(&'module self, name: &str) -> Option<&'module [u8]> {
-        for sec in &self.inner.metadata.customs {
-            if sec.name == name {
-                return Some(sec.data);
-            }
-        }
-        None
+    pub fn custom_section<'module>(
+        &'module self,
+        name: &'module str,
+    ) -> impl Iterator<Item = &'module [u8]> + 'module {
+        self.inner
+            .metadata
+            .customs
+            .iter()
+            .filter(move |sec| sec.name == name)
+            .map(|sec| sec.data)
     }
 
     #[inline]
-    pub(crate) fn metadata(&self) -> &Metadata {
+    pub fn metadata(&self) -> &Metadata {
         &self.inner.metadata
     }
 
     #[inline]
-    pub(crate) fn offsets(&self) -> &VMOffsets {
+    pub fn offsets(&self) -> &VMOffsets {
         &self.metadata().offsets
     }
 
@@ -147,7 +150,7 @@ pub(crate) struct ModuleInner {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Metadata {
+pub struct Metadata {
     pub offsets: VMOffsets,
     pub func_types: Vec<FuncType>,
     pub trampoline: Trampoline,
@@ -266,7 +269,7 @@ impl VMOffsets {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Trampoline {
+pub struct Trampoline {
     /// unsafe extern "C-unwind" fn(*const VMFuncRef, *mut ValRaw)
     pub a2w: Vec<Option<NonNull<c_void>>>,
     /// unsafe extern "C-unwind" fn(*const VMArrayCallContext, ... )
@@ -710,7 +713,7 @@ impl ImportFuncLinkage {
 }
 
 #[derive(Debug)]
-pub(crate) struct InternalFunc {
+pub struct InternalFunc {
     pub type_index: u32,
     pub addr: NonNull<c_void>,
 }
@@ -732,7 +735,7 @@ pub struct VMTable {
 }
 
 #[derive(Debug)]
-pub(crate) struct ElementItem {
+pub struct ElementItem {
     pub kind: ElementKind,
     /// index of function.
     /// u32::MAX is null
@@ -740,7 +743,7 @@ pub(crate) struct ElementItem {
 }
 
 #[derive(Debug)]
-pub(crate) enum ElementKind {
+pub enum ElementKind {
     Active {
         index: u32,
         offset: Offset,
@@ -755,7 +758,7 @@ pub(crate) enum ElementKind {
 
 #[derive(Debug)]
 /// A instance time const i32 value
-pub(crate) enum Offset {
+pub enum Offset {
     /// A i32.const value
     Const(u32),
     /// A global.get value
@@ -764,13 +767,13 @@ pub(crate) enum Offset {
 }
 
 #[derive(Debug)]
-pub(crate) struct DataItem {
+pub struct DataItem {
     pub kind: DataKind,
     pub data: &'static [u8],
 }
 
 #[derive(Debug)]
-pub(crate) enum DataKind {
+pub enum DataKind {
     Active {
         offset: Offset,
     },
@@ -780,7 +783,7 @@ pub(crate) enum DataKind {
 }
 
 #[derive(Debug)]
-pub(crate) struct CustomSection {
+pub struct CustomSection {
     pub name: &'static str,
     pub data: &'static [u8],
 }

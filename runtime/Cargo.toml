@@ -59,6 +59,12 @@ default-features = false
 features = ["read-core"]
 optional=true
 
+[dependencies.spin]
+version = "0.9.8"
+default-features = false
+features=["rwlock"]
+optional=true
+
 [target."cfg(unix)".dependencies.nix]
 version = '0.27'
 default-features = false
@@ -79,7 +85,7 @@ optional = true
 cc = "1.0"
 
 [features]
-default = ["std", "jit", "force-dynamic", "target-all", "wat", "mmap", "wasi", "libloading"]
+default = ["std", "external_aot", "wat", "mmap", "wasi", "libloading"]
 
 # parse wat
 wat = ["dep:wat", "wasm-llvm?/wat"]
@@ -96,7 +102,7 @@ external_aot = ["std", "libloading", "dep:tempfile"]
 # enable wasi
 wasi = ["dep:getrandom", "dep:phf"]
 # provide panic support using unwinding, which is needed for no_std
-unwinding = ["dep:unwinding"]
+unwinding = ["dep:unwinding", "dep:spin"]
 # enable personality support using unwinding if you don't have one (usually no_std)
 personality = ["unwinding?/personality"]
 # see https://github.com/nbdd0121/unwinding/#unwinder

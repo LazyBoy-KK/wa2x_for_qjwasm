@@ -9,6 +9,7 @@ fn main() {
     for arg in llvm_config() {
         cmd.flag(&arg);
     }
+    cmd.flag("-Wno-unused-parameter");
     cmd.file("cpp/util.cpp").compile("llvm_wrapper");
 }
 

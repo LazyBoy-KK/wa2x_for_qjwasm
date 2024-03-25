@@ -2,19 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 use std::{
+    fmt::Display,
     path::{Path, PathBuf},
     process::Command,
     sync::OnceLock,
 };
 
-use clap::{Parser, ValueEnum};
+use clap::{builder::PossibleValue, Parser, ValueEnum};
 use color_eyre::{
     eyre::{bail, eyre, ContextCompat},
     Result,
 };
 use inkwell::{
     module::Module,
-    passes::{PassManager, PassManagerBuilder},
+    passes::PassBuilderOptions,
     targets::{FileType, Target, TargetMachine, TargetTriple},
     OptimizationLevel,
 };
@@ -33,8 +34,8 @@ pub struct CompileOptions {
     pub cpu: Option<String>,
     #[arg(long = "mattr")]
     pub features: Option<String>,
-    #[arg(short = 'O')]
-    pub level: Option<u8>,
+    #[arg(short = 'O', long = "opt", value_enum, default_value_t)]
+    pub level: OptimizationOption,
     #[arg(long, value_enum, default_value_t)]
     pub format: Format,
     /// temp directory for linker input (when output format is dylib)
@@ -87,6 +88,52 @@ impl From<ParsedCodeGenOptions> for CodeGenOptions {
             check_divided_by_zero: Some(value.check_divided_by_zero),
             softmmu_use_32bit_pte: Some(value.softmmu_pte_size == PointerWidth::Bit32),
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
+pub enum OptimizationOption {
+    O0,
+    O1,
+    O2,
+    O3,
+    #[default]
+    Os,
+    Oz,
+}
+
+impl ValueEnum for OptimizationOption {
+    fn value_variants<'a>() -> &'a [Self] {
+        use OptimizationOption::*;
+        &[O0, O1, O2, O3, Os, Oz]
+    }
+    fn to_possible_value(&self) -> Option<PossibleValue> {
+        use OptimizationOption::*;
+        let val = match self {
+            O0 => PossibleValue::new("0").help("no optimizations"),
+            O1 => PossibleValue::new("1").help("basic optimizations"),
+            O2 => PossibleValue::new("2").help("more optimizations"),
+            O3 => PossibleValue::new("3").help("all optimizations"),
+            Os => PossibleValue::new("s").help("optimize for binary size"),
+            Oz => PossibleValue::new("z")
+                .help("optimize for binary size, but also turn off loop vectorization"),
+        };
+        Some(val)
+    }
+}
+
+impl Display for OptimizationOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
+        use OptimizationOption::*;
+        let val = match self {
+            O0 => "O0",
+            O1 => "O1",
+            O2 => "O2",
+            O3 => "O3",
+            Os => "Os",
+            Oz => "Oz",
+        };
+        f.write_str(val)
     }
 }
 
@@ -219,7 +266,7 @@ impl Format {
 }
 
 pub struct CodeGenContext {
-    pub pm: PassManagerBuilder,
+    pub opt_level: OptimizationOption,
     pub tm: TargetMachine,
     pub opt: ParsedCodeGenOptions,
     pub triple: TargetTriple,
@@ -261,9 +308,9 @@ impl CodeGenContext {
         log::debug!("Target features: {}", features);
         let target = Target::from_triple(&triple).map_err(|e| eyre!("{}", e.to_string()))?;
         let level = match compile_opt.level {
-            Some(0) => OptimizationLevel::None,
-            Some(1) => OptimizationLevel::Less,
-            Some(3) => OptimizationLevel::Aggressive,
+            OptimizationOption::O0 => OptimizationLevel::None,
+            OptimizationOption::O1 => OptimizationLevel::Less,
+            OptimizationOption::O3 => OptimizationLevel::Aggressive,
             _ => OptimizationLevel::Default,
         };
         let reloc_mode = inkwell::targets::RelocMode::PIC;
@@ -271,8 +318,6 @@ impl CodeGenContext {
         let tm = target
             .create_target_machine(&triple, &cpu, &features, level, reloc_mode, code_model)
             .context("can't create target machine")?;
-        let pm = PassManagerBuilder::create();
-        pm.set_optimization_level(level);
         let ldflags = if let Some(flags) = compile_opt.ldflags {
             flags.split_whitespace().map(ToOwned::to_owned).collect()
         } else {
@@ -299,7 +344,7 @@ impl CodeGenContext {
             }
         }
         Ok(Self {
-            pm,
+            opt_level: compile_opt.level,
             tm,
             opt,
             triple,
@@ -446,19 +491,12 @@ impl CodeGenContext {
 
     pub fn run_on(&self, module: &Module<'_>) -> Result<()> {
         log::debug!("Run LLVM Pass on module");
-        let pm = PassManager::create(());
-        self.pm.populate_module_pass_manager(&pm);
-        if let Err(e) = module.verify() {
+        let options = PassBuilderOptions::create();
+        options.set_verify_each(true);
+        let passes = format!("default<{}>", self.opt_level);
+        if let Err(e) = module.run_passes(&passes, &self.tm, options) {
             bail!(
-                "LLVM Module verfiy error: {}\nmodule:{}\n",
-                e.to_string(),
-                module.to_string()
-            )
-        }
-        pm.run_on(&module);
-        if let Err(e) = module.verify() {
-            bail!(
-                "LLVM Module verfiy error: {}\nmodule:{}\n",
+                "LLVM opt error: {}\nmodule:{}\n",
                 e.to_string(),
                 module.to_string()
             )

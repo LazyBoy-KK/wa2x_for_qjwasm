@@ -6,11 +6,11 @@ mod send_sync_ptr;
 mod simple;
 mod store;
 
-pub use inner::InstanceInner;
 pub use inner::{
-    MemPtr, VMContext, VMFuncRef, VMGlobalInstance, VMMemoryInstance, VMRawMemoryInstance,
-    VMTableInstance,
+    InstanceInner, MemPtr, VMArrayCall, VMArrayCallContext, VMContext, VMFuncRef, VMGlobalInstance,
+    VMMemoryInstance, VMRawMemoryInstance, VMRawTableInstance, VMTableInstance,
 };
+pub use send_sync_ptr::SendSyncPtr;
 pub use store::{
     AsContext, AsContextMut, Caller, Export, Extern, Func, Global, Instance, InstanceHandle,
     Linker, Memory, SharedMemory, Store, StoreContext, StoreContextMut, Table, WaitResult,

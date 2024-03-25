@@ -11,19 +11,21 @@ color-eyre = "0.6"
 clap = { version = "4.3.9", features = ["derive"] }
 tempfile = "3.6.0"
 wat = { version = "1.0", optional = true }
-wasm-encoder = "0.38"
-object = { version = "0.32", features = ["write"] }
+wasm-encoder = "0.201"
+object = { version = "0.34", features = ["write"] }
 log = "0.4"
 
 [dependencies.llvm-sys]
-version = "160.0"
+path = "../third_party/llvm-sys.rs"
+version = "180.0"
 features = ["disable-alltargets-init"]
 
 [dependencies.inkwell]
 git = 'https://github.com/12101111/inkwell.git'
-branch = "new_module"
+branch = "new_module2"
+# path = "../third_party/inkwell"
 default-features = false
-features = ["llvm16-0", "disable-alltargets-init"]
+features = ["llvm18-0", "disable-alltargets-init"]
 
 [dependencies.wasmparser]
 git = 'https://github.com/12101111/wasm-tools.git'
@@ -35,12 +37,16 @@ cc = "1.0"
 [features]
 default = ["wat", "prefer-dynamic", "target-all"]
 wat = ["dep:wat"]
+
+# how to link to libllvm
 prefer-dynamic = ["llvm-sys/prefer-dynamic"]
 force-dynamic = ["llvm-sys/force-dynamic"]
 prefer-static = ["llvm-sys/prefer-static"]
 force-static = ["llvm-sys/force-static"]
 no-llvm-linking = ["llvm-sys/no-llvm-linking"]
 no-libffi-linking = ["inkwell/no-libffi-linking"]
+
+# enable which llvm backend
 target-x86 = ["inkwell/target-x86"]
 target-arm = ["inkwell/target-arm"]
 target-aarch64 = ["inkwell/target-aarch64"]

@@ -39,7 +39,7 @@ const MAGIC_ARRAY_CALL: usize = 0x1;
 #[repr(C)]
 pub struct InstanceInner {
     pub(crate) module: Module,
-    host_state: Box<dyn Any + Send + Sync + RefUnwindSafe>,
+    host_state: Box<dyn Any + Send + Sync>,
 
     // Don't delete this field even if rust support pointer provenance
     // We use this field to check whether a pointer is a `vmctx``
@@ -240,7 +240,7 @@ impl InstanceInner {
     }
 
     #[inline]
-    pub fn set_host_state(&mut self, host_state: Box<dyn Any + Send + Sync + RefUnwindSafe>) {
+    pub fn set_host_state(&mut self, host_state: Box<dyn Any + Send + Sync>) {
         self.host_state = host_state
     }
 

@@ -181,6 +181,15 @@ pub fn init() {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| init_signal_handler())
     }
+    #[cfg(all(feature = "unwinding", feature = "elf_loader"))]
+    {
+        static FINDED_INIT: AtomicBool = AtomicBool::new(false);
+        if !FINDED_INIT.fetch_or(true, core::sync::atomic::Ordering::SeqCst) {
+            use crate::module::loader::eh_finder::EH_FINDER;
+            use unwinding::custom_eh_frame_finder::set_custom_eh_frame_finder;
+            set_custom_eh_frame_finder(unsafe { &EH_FINDER }).unwrap();
+        }
+    }
 }
 
 // ## signal.h:

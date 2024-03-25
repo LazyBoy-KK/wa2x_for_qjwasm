@@ -36,7 +36,30 @@ impl<'wasm> CoreWasmContext<'wasm> {
     }
 
     pub fn parse_core_wasm_bytes(&mut self, bytes: &'wasm [u8]) -> Result<()> {
-        wasmparser::validate(bytes)?;
+        let features = wasmparser::WasmFeatures {
+            mutable_global: true,
+            saturating_float_to_int: true,
+            sign_extension: true,
+            reference_types: true,
+            multi_value: true,
+            bulk_memory: true,
+            simd: false,
+            relaxed_simd: false,
+            threads: true,
+            tail_call: true,
+            floats: true,
+            multi_memory: false,
+            exceptions: false,
+            memory64: false,
+            extended_const: false,
+            component_model: false,
+            function_references: false,
+            memory_control: false,
+            gc: false,
+            component_model_values: false,
+        };
+        let mut validator = wasmparser::Validator::new_with_features(features);
+        validator.validate_all(bytes)?;
         for payload in Parser::new(0).parse_all(bytes) {
             self.parse_core_wasm_section(payload?)?
         }

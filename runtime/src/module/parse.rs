@@ -50,6 +50,8 @@ impl LibraryLoader for Library {
             Library::AOTLibrary(l) => l.get_sym(symbol),
             #[cfg(feature = "jit")]
             Library::JITLibrary(l) => l.get_sym(symbol),
+            #[cfg(feature = "elf_loader")]
+            Library::ELFLibrary(l) => l.get_sym(symbol),
         }
     }
     fn get_metadata(&self) -> Result<&'static [u8]> {
@@ -58,6 +60,8 @@ impl LibraryLoader for Library {
             Library::AOTLibrary(l) => l.get_metadata(),
             #[cfg(feature = "jit")]
             Library::JITLibrary(l) => l.get_metadata(),
+            #[cfg(feature = "elf_loader")]
+            Library::ELFLibrary(l) => l.get_metadata(),
         }
     }
 }
@@ -159,7 +163,15 @@ impl Module {
     }
 
     // accept wasm(optional)/wat(optional)/aot
-    #[cfg(any(feature = "jit", feature = "external_aot", feature = "libloading"))]
+    #[cfg(all(
+        any(
+            feature = "jit",
+            feature = "external_aot",
+            feature = "libloading",
+            feature = "elf_loader"
+        ),
+        feature = "std"
+    ))]
     pub unsafe fn from_trusted_file(engine: &Engine, path: impl AsRef<Path>) -> Result<Module> {
         use std::{fs::File, io::Read};
 
@@ -167,7 +179,7 @@ impl Module {
         let mut header = [0u8; 4];
         file.read_exact(&mut header).context(IOSnafu)?;
 
-        #[cfg(feature = "libloading")]
+        #[cfg(any(feature = "libloading", feature = "elf_loader"))]
         let is_aot = if cfg!(windows) {
             u16::from_le_bytes([header[0], header[1]]) == PE_MAGIC
         } else if cfg!(target_vendor = "apple") {
@@ -179,6 +191,11 @@ impl Module {
         if is_aot {
             drop(file);
             return Self::from_aot_file(engine, path);
+        }
+        #[cfg(feature = "elf_loader")]
+        if is_aot {
+            drop(file);
+            return Self::from_elf_file(engine, path);
         }
         let is_wasm =
             u32::from_le_bytes([header[0], header[1], header[2], header[3]]) == WASM_MAGIC;

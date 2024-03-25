@@ -24,7 +24,7 @@ pub struct WastInterpreter {
 impl WastInterpreter {
     pub fn new() -> Result<Self> {
         let mut config = Config::default();
-        // config.aot_compiler = std::path::PathBuf::from("wasm-llvm");
+        config.aot_compiler = std::path::PathBuf::from("/var/tmp/rust/release/wasm-llvm");
         config.force_linkage = Some(runtime::ImportFuncLinkage::FuncRef);
         let engine = Engine::new(config)?;
         let store = Store::new(&engine, ());
@@ -40,7 +40,9 @@ impl WastInterpreter {
 
     fn module_handler(&mut self, id: Option<Id>, mut module: QuoteWat) -> Result<()> {
         let src = module.encode()?;
-        let core_module = Module::new(&self.engine, src)?;
+        std::fs::write("/tmp/test.wasm", &src)?;
+        let core_module = Module::new(&self.engine, &src)?;
+        // core_module.serialize("/tmp/testsuite.so");
         let instance = self.linker.instantiate(&mut self.store, &core_module)?;
         if let Some(id) = id {
             self.linker.instance(&mut self.store, id.name(), instance)?;
@@ -85,6 +87,7 @@ impl WastInterpreter {
                 .map(|_| {}),
             WastExecute::Wat(wat) => self.module_handler(None, QuoteWat::Wat(wat)),
         };
+        // println!("{res:?}");
         let err = res
             .err()
             .ok_or_else(|| anyhow!("expected trap but run successfully"))?;
@@ -153,7 +156,9 @@ impl WastInterpreter {
                 ValType::V128 => todo!(),
             }
         }
+        println!("call {name}: {params:?}");
         func.call(&mut self.store, &params, &mut results)?;
+        println!("call {name}: {params:?} finished: {results:?}");
         Ok(results)
     }
 

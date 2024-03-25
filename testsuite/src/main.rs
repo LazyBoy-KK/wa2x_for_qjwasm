@@ -1,5 +1,8 @@
 use color_eyre::Result;
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
 mod interpreter;
 
@@ -23,10 +26,17 @@ fn main() -> Result<()> {
         run_test(&mut interpreter, &path)?;
     } else if path.is_dir() {
         println!("# WebAssembly core spec test report\n");
+        let mut tests = vec![];
         for entry in path.read_dir()? {
             let entry = entry?;
             let file_path = entry.path();
-            run_test(&mut interpreter, &file_path)?;
+            if file_path.is_file() && file_path.extension() == Some(OsStr::new("wast")) {
+                tests.push(file_path)
+            }
+        }
+        tests.sort();
+        for test in tests {
+            run_test(&mut interpreter, &test)?;
         }
     }
     Ok(())

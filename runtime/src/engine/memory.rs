@@ -31,6 +31,8 @@ impl Engine {
             return Err(Box::new(Error::MemoryOverflow));
         }
         let addr = unsafe { &mut __wa2x_memory_start as *mut u8 };
+        let slice = unsafe { core::slice::from_raw_parts_mut(addr, initial as usize * PAGE_SIZE) };
+        slice.fill(0);
         Ok(addr)
     }
 
@@ -55,6 +57,10 @@ impl Engine {
             return Error::memory_overflow();
         }
         memory.set_page_num(new);
+        let old_size = current as usize * PAGE_SIZE;
+        let slice =
+            core::slice::from_raw_parts_mut(memory.data_ptr().add(old_size), size.get() - old_size);
+        slice.fill(0);
         Ok(current)
     }
 
@@ -82,7 +88,7 @@ impl Engine {
         // FIXME: TMP hack to allow test softmmu on linux
         #[cfg(feature = "softmmu")]
         {
-            let offset = 0x10000 - ((addr as usize) & 0xFFFF );
+            let offset = 0x10000 - ((addr as usize) & 0xFFFF);
             addr = unsafe { addr.byte_add(offset) };
         }
         unsafe { mman::mprotect(addr as _, size, rw_flags).context(ErrnoSnafu) }?;

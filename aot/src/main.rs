@@ -37,6 +37,7 @@ fn main() {
         CliOptions::command().print_help().unwrap();
     }
     for input in opt.intput {
+        #[cfg(not(target_family = "wasm"))]
         let input = input.canonicalize().unwrap();
         let mut output = opt
             .output

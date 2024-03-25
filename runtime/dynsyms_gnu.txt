@@ -2,4 +2,6 @@
     wa2x_memory_grow;
     wa2x_type_check;
     wa2x_trap;
+    wa2x_setjmp;
+    wa2x_longjmp;
 };

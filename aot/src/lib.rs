@@ -1551,44 +1551,44 @@ macro_rules! define_unimplemented {
     (@sign_extension $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
     (@saturating_float_to_int $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
     (@bulk_memory $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
-    (@exceptions $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
-        fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
-            bail!("unimplemented phase 3 proposal: exception-handling")
-        }
-    };
     (@tail_call $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
         fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
-            bail!("unimplemented phase 4 proposal: tail-call")
-        }
-    };
-    (@threads $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
-        fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
-            bail!("unimplemented phase 4 proposal: threads")
-        }
-    };
-    (@simd $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
-        fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
-            bail!("unimplemented wasm 2.0 features: simd")
-        }
-    };
-    (@relaxed_simd $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
-        fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
-            bail!("unimplemented phase 4 proposal: relaxed-simd")
-        }
-    };
-    (@gc $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
-        fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
-            bail!("unimplemented phase 4 proposal: gc")
-        }
-    };
-    (@memory_control $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
-        fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
-            bail!("unimplemented phase 1 proposal: memory control")
+            bail!("unimplemented phase 4 proposal: Tail call, op: {}", stringify!($op))
         }
     };
     (@function_references $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
         fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
-            bail!("unimplemented phase 1 proposal: Typed Function references")
+            bail!("unimplemented phase 4 proposal: Typed Function references, op: {}", stringify!($op))
+        }
+    };
+    (@gc $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
+        fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
+            bail!("unimplemented phase 4 proposal: Garbage collection, op: {}", stringify!($op))
+        }
+    };
+    (@threads $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
+        fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
+            bail!("unimplemented phase 4 proposal: Threads, op: {}", stringify!($op))
+        }
+    };
+    (@simd $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
+        fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
+            bail!("unimplemented wasm 2.0 features: simd, op: {}", stringify!($op))
+        }
+    };
+    (@relaxed_simd $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
+        fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
+            bail!("unimplemented phase 4 proposal: Relaxed SIMD, op: {}", stringify!($op))
+        }
+    };
+    (@exceptions $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
+        fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
+            bail!("unimplemented phase 3 proposal: exception-handling, op: {}", stringify!($op))
+        }
+    };
+    (@memory_control $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
+        fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
+            bail!("unimplemented phase 1 proposal: memory control, op: {}", stringify!($op))
         }
     };
 }
