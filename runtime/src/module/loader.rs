@@ -436,6 +436,23 @@ impl ELFMemory {
 #[cfg(feature = "mmap")]
 impl ELFMemory {
     #[inline]
+    fn map_prot(prot: u32) -> nix::sys::mman::ProtFlags {
+        use core::intrinsics::likely;
+        use nix::sys::mman::ProtFlags;
+        let mut prot_flag = ProtFlags::empty();
+        if prot & PF_X != 0 {
+            prot_flag |= ProtFlags::PROT_EXEC;
+        }
+        if prot & PF_W != 0 {
+            prot_flag |= ProtFlags::PROT_WRITE;
+        }
+        if likely(prot & PF_R != 0) {
+            prot_flag |= ProtFlags::PROT_READ;
+        }
+        prot_flag
+    }
+
+    #[inline]
     fn new(
         prot: u32,
         len: usize,
@@ -453,7 +470,7 @@ impl ELFMemory {
                 mman::mmap(
                     None,
                     len,
-                    mman::ProtFlags::from_bits(prot as _).unwrap(),
+                    ELFMemory::map_prot(prot),
                     mman::MapFlags::MAP_PRIVATE,
                     Some(file),
                     off as _,
@@ -493,7 +510,7 @@ impl ELFMemory {
         let this_max =
             (phdr.p_vaddr as usize + phdr.p_memsz as usize + PAGE_SIZE - 1) & MASK - addr_min;
         let this_len = NonZeroUsize::new(this_max - this_min).unwrap();
-        let this_port = mman::ProtFlags::from_bits(phdr.p_flags as _).unwrap();
+        let this_port = ELFMemory::map_prot(phdr.p_flags);
         let this_addr = NonZeroUsize::new(this_min + base).unwrap();
 
         match &file.context {
