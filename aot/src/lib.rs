@@ -3391,13 +3391,13 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_f32_min(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("f32.min.rhs")?.get_f32()?;
         let val1 = self.frame_pop().context("f32.min.lhs")?.get_f32()?;
-        let min = Intrinsic::find("llvm.minnum").context("llvm.minnum")?;
+        let min = Intrinsic::find("llvm.minimum").context("llvm.minimum")?;
         let min = min
             .get_declaration(
                 &self.module,
                 &[BasicTypeEnum::FloatType(self.ctx.f32_type())],
             )
-            .context("llvm.minnum.f32")?;
+            .context("llvm.minimum.f32")?;
         let val = self
             .builder
             .build_call(min, &[val1.into(), val2.into()], "f32.min")?;
@@ -3409,13 +3409,13 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_f32_max(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("f32.max.rhs")?.get_f32()?;
         let val1 = self.frame_pop().context("f32.max.lhs")?.get_f32()?;
-        let max = Intrinsic::find("llvm.maxnum").context("llvm.maxnum")?;
+        let max = Intrinsic::find("llvm.maximum").context("llvm.maximum")?;
         let max = max
             .get_declaration(
                 &self.module,
                 &[BasicTypeEnum::FloatType(self.ctx.f32_type())],
             )
-            .context("llvm.maxnum.f32")?;
+            .context("llvm.maximum.f32")?;
         let val = self
             .builder
             .build_call(max, &[val1.into(), val2.into()], "f32.max")?;
@@ -3576,13 +3576,13 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_f64_min(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("f64.min.rhs")?.get_f64()?;
         let val1 = self.frame_pop().context("f64.min.lhs")?.get_f64()?;
-        let min = Intrinsic::find("llvm.minnum").context("llvm.minnum")?;
+        let min = Intrinsic::find("llvm.minimum").context("llvm.minimum")?;
         let min = min
             .get_declaration(
                 &self.module,
                 &[BasicTypeEnum::FloatType(self.ctx.f64_type())],
             )
-            .context("llvm.minnum.f64")?;
+            .context("llvm.minimum.f64")?;
         let val = self
             .builder
             .build_call(min, &[val1.into(), val2.into()], "f64.min")?;
@@ -3594,13 +3594,13 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_f64_max(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("f64.max.rhs")?.get_f64()?;
         let val1 = self.frame_pop().context("f64.max.lhs")?.get_f64()?;
-        let max = Intrinsic::find("llvm.maxnum").context("llvm.maxnum")?;
+        let max = Intrinsic::find("llvm.maximum").context("llvm.maximum")?;
         let max = max
             .get_declaration(
                 &self.module,
                 &[BasicTypeEnum::FloatType(self.ctx.f64_type())],
             )
-            .context("llvm.maxnum.f64")?;
+            .context("llvm.maximum.f64")?;
         let val = self
             .builder
             .build_call(max, &[val1.into(), val2.into()], "f64.max")?;
