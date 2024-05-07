@@ -737,7 +737,9 @@ impl InstanceInner {
         let defined_func_len = module.metadata().funcs.len();
         for idx in 0..len {
             let funcidx = src[idx];
-            if (funcidx as usize) < import_func_len + defined_func_len {
+            if funcidx == u32::MAX {
+                dst[idx] = VMFuncRef::null();
+            } else if (funcidx as usize) < import_func_len + defined_func_len {
                 dst[idx] = self.get_func(funcidx);
             } else {
                 return Err(Box::new(Error::Trap {
