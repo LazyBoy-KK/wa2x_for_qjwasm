@@ -2981,10 +2981,10 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let left = self
             .builder
             .build_int_sub(const32, right, "i32.rotr.right")?; // 32 - right
-        let hi = self.builder.build_left_shift(val, right, "i32.rotr.hi")?; // val << right
+        let hi = self.builder.build_left_shift(val, left, "i32.rotr.hi")?; // val << right
         let lo = self
             .builder
-            .build_right_shift(val, left, false, "i32.rotr.lo")?; // val >> (32 - right)
+            .build_right_shift(val, right, false, "i32.rotr.lo")?; // val >> (32 - right)
         let val = self.builder.build_or(hi, lo, "i32.rotr")?;
         self.frame_push(FrameValue::I32(val));
         Ok(())
@@ -3248,10 +3248,10 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let left = self
             .builder
             .build_int_sub(const32, right, "i64.rotr.right")?; // 64 - right
-        let hi = self.builder.build_left_shift(val, right, "i64.rotr.hi")?; // val << right
+        let hi = self.builder.build_left_shift(val, left, "i64.rotr.hi")?; // val << right
         let lo = self
             .builder
-            .build_right_shift(val, left, false, "i64.rotr.lo")?; // val >> (64 - right)
+            .build_right_shift(val, right, false, "i64.rotr.lo")?; // val >> (64 - right)
         let val = self.builder.build_or(hi, lo, "i64.rotr")?;
         self.frame_push(FrameValue::I64(val));
         Ok(())
