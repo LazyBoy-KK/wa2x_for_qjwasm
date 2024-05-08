@@ -87,7 +87,7 @@ pub enum Error {
     #[snafu(display("incompatible import type"))]
     IncompatibleImport,
     InvalidValue,
-    #[snafu(display("incompatible import type"))]
+    #[snafu(display("unknown import"))]
     UnResolvedImport,
     LinkerError,
     #[snafu(display("trap with reason: {reason}"))]

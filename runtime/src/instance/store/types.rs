@@ -618,7 +618,7 @@ impl Instance {
                     let global = import
                         .clone()
                         .into_global()
-                        .ok_or_else(|| Box::new(Error::UnResolvedImport))?;
+                        .ok_or_else(|| Box::new(Error::IncompatibleImport))?;
                     let ty = &module.offsets().globals[item.index as usize];
                     let global = &store[global.0];
                     if type_check {
@@ -634,7 +634,7 @@ impl Instance {
                     let memory = import
                         .clone()
                         .into_memory()
-                        .ok_or_else(|| Box::new(Error::UnResolvedImport))?;
+                        .ok_or_else(|| Box::new(Error::IncompatibleImport))?;
                     let ty = module.offsets().memory.as_ref().unwrap(); // unwrap because item.ty is Memory
                     let mem = &store[memory.0];
                     if type_check {
@@ -646,7 +646,7 @@ impl Instance {
                     let func = import
                         .clone()
                         .into_func()
-                        .ok_or_else(|| Box::new(Error::UnResolvedImport))?;
+                        .ok_or_else(|| Box::new(Error::IncompatibleImport))?;
                     let import_ty = &module.offsets().import_funcs[item.index as usize];
                     let func = &store[func.0];
                     let func = match func {
@@ -716,7 +716,7 @@ impl Instance {
                     let table = import
                         .clone()
                         .into_table()
-                        .ok_or_else(|| Box::new(Error::UnResolvedImport))?;
+                        .ok_or_else(|| Box::new(Error::IncompatibleImport))?;
                     let ty = &module.offsets().tables[item.index as usize];
                     let table = &store[table.0];
                     if type_check {
