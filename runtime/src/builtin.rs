@@ -62,6 +62,7 @@ impl Display for TrapEnum {
             TrapEnum::UnreachableCodeReached => f.write_str("unreachable"),
             TrapEnum::IntegerOverflow => f.write_str("integer overflow"),
             TrapEnum::IntegerDivisionByZero => f.write_str("integer divide by zero"),
+            TrapEnum::BadConversionToInteger => f.write_str("invalid conversion to integer"),
             _ => panic!("unknown trap: {self:?}"),
         }
     }
@@ -77,6 +78,7 @@ impl From<TrapCode> for TrapEnum {
             5 => TrapEnum::UnreachableCodeReached,
             8 => TrapEnum::IntegerOverflow,
             9 => TrapEnum::IntegerDivisionByZero,
+            10 => TrapEnum::BadConversionToInteger,
             _ => TrapEnum::Unknown,
         }
     }

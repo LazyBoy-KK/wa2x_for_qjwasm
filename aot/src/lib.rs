@@ -34,7 +34,9 @@ use inkwell::{
     intrinsics::Intrinsic,
     module::Module,
     types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, PointerType, StructType},
-    values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, IntValue, PointerValue},
+    values::{
+        BasicMetadataValueEnum, BasicValueEnum, FloatValue, FunctionValue, IntValue, PointerValue,
+    },
     AddressSpace, FloatPredicate, IntPredicate,
 };
 pub use llvm_sys;
@@ -1541,6 +1543,34 @@ impl<'ctx> ModuleContext<'ctx> {
         self.build_trap(reason)?;
         self.builder.position_at_end(then_block);
         self.append_basic_block_to_frame(then_block);
+        Ok(())
+    }
+
+    fn check_float_to_int(
+        &mut self,
+        val: FloatValue<'ctx>,
+        min_val: FloatValue<'ctx>,
+        max_val: FloatValue<'ctx>,
+    ) -> Result<()> {
+        let is_nan = self
+            .builder
+            .build_float_compare(FloatPredicate::UNO, val, val, "is_nan")?;
+        self.trap_if(is_nan, TrapEnum::BadConversionToInteger)?;
+
+        let ge_max = self.builder.build_float_compare(
+            FloatPredicate::OGE,
+            val,
+            max_val,
+            "greater_than_maximum",
+        )?;
+        let le_min = self.builder.build_float_compare(
+            FloatPredicate::OLE,
+            val,
+            min_val,
+            "less_than_minimum",
+        )?;
+        let is_overflow = self.builder.build_or(ge_max, le_min, "overflow")?;
+        self.trap_if(is_overflow, TrapEnum::IntegerOverflow)?;
         Ok(())
     }
 }
@@ -3666,9 +3696,17 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // or values for which the result is out of range. In that cases, the result is
     // undefined llvm: If the value cannot fit in ty2, the result is a poison
     // value. https://github.com/WebAssembly/nontrapping-float-to-int-conversions/blob/main/proposals/nontrapping-float-to-int-conversion/Overview.md
-    // FIXME: trap on overflow or NaN?
+    // behavior: trap on overflow or NaN
     fn visit_i32_trunc_f32_s(&mut self) -> Self::Output {
         let val = self.frame_pop().context("i32.trunc_f32_s")?.get_f32()?;
+        let pow_2_31 = ((i32::BITS - 1) as f64).exp2(); // 2^31
+        assert_eq!(pow_2_31, 2147483648.0);
+        let max_val = self.ctx.f32_type().const_float(pow_2_31);
+        // f32(hex(f32(-2^31)) | 0x1) = -2^31-2^8
+        let min_val: f64 = -pow_2_31 - ((i32::BITS - f32::MANTISSA_DIGITS) as f64).exp2();
+        assert_eq!(min_val, -2147483904.0);
+        let min_val = self.ctx.f32_type().const_float(min_val);
+        self.check_float_to_int(val, min_val, max_val)?;
         let val =
             self.builder
                 .build_float_to_signed_int(val, self.ctx.i32_type(), "i32.trunc_f32_s")?;
@@ -3676,9 +3714,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         Ok(())
     }
 
-    // FIXME: trap on overflow or NaN?
+    // behavior: trap on overflow or NaN
     fn visit_i32_trunc_f32_u(&mut self) -> Self::Output {
         let val = self.frame_pop().context("i32.trunc_f32_u")?.get_f32()?;
+        let max_val = self.ctx.f32_type().const_float((u32::BITS as f64).exp2()); // 2^32
+        let min_val = self.ctx.f32_type().const_float(-1.0f64); // -1
+        self.check_float_to_int(val, min_val, max_val)?;
         let val = self.builder.build_float_to_unsigned_int(
             val,
             self.ctx.i32_type(),
@@ -3688,9 +3729,13 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         Ok(())
     }
 
-    // FIXME: trap on overflow or NaN?
+    // behavior: trap on overflow or NaN
     fn visit_i32_trunc_f64_s(&mut self) -> Self::Output {
         let val = self.frame_pop().context("i32.trunc_f64_s")?.get_f64()?;
+        let pow_2_31 = ((i32::BITS - 1) as f64).exp2(); // 2^31
+        let max_val = self.ctx.f64_type().const_float(pow_2_31); // 2^31
+        let min_val = self.ctx.f64_type().const_float(-pow_2_31 - 1f64); // - (2^31 - 1)
+        self.check_float_to_int(val, min_val, max_val)?;
         let val =
             self.builder
                 .build_float_to_signed_int(val, self.ctx.i32_type(), "i32.trunc_f64_s")?;
@@ -3698,9 +3743,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         Ok(())
     }
 
-    // FIXME: trap on overflow or NaN?
+    // behavior: trap on overflow or NaN
     fn visit_i32_trunc_f64_u(&mut self) -> Self::Output {
         let val = self.frame_pop().context("i32.trunc_f64_u")?.get_f64()?;
+        let max_val = self.ctx.f64_type().const_float((u32::BITS as f64).exp2()); // 2^32
+        let min_val = self.ctx.f64_type().const_float(-1.0f64); // -1
+        self.check_float_to_int(val, min_val, max_val)?;
         let val = self.builder.build_float_to_unsigned_int(
             val,
             self.ctx.i32_type(),
@@ -3728,9 +3776,16 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         Ok(())
     }
 
-    // FIXME: trap on overflow or NaN?
+    // behavior: trap on overflow or NaN
     fn visit_i64_trunc_f32_s(&mut self) -> Self::Output {
         let val = self.frame_pop().context("i64.trunc_f32_s")?.get_f32()?;
+        let pow_2_63 = ((i64::BITS - 1) as f64).exp2(); // 2^63
+        assert_eq!(pow_2_63, 9223372036854775808.0);
+        let max_val = self.ctx.f32_type().const_float(pow_2_63);
+        let min_val: f64 = -pow_2_63 - ((i64::BITS - f32::MANTISSA_DIGITS) as f64).exp2(); // -2^63 - 2^40
+        assert_eq!(min_val, -9223373136366403584.0);
+        let min_val = self.ctx.f32_type().const_float(min_val);
+        self.check_float_to_int(val, min_val, max_val)?;
         let val =
             self.builder
                 .build_float_to_signed_int(val, self.ctx.i64_type(), "i64.trunc_f32_s")?;
@@ -3738,9 +3793,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         Ok(())
     }
 
-    // FIXME: trap on overflow or NaN?
+    // behavior: trap on overflow or NaN
     fn visit_i64_trunc_f32_u(&mut self) -> Self::Output {
         let val = self.frame_pop().context("i64.trunc_f32_u")?.get_f32()?;
+        let max_val = self.ctx.f32_type().const_float((u64::BITS as f64).exp2()); // 2^64
+        let min_val = self.ctx.f32_type().const_float(-1.0f64);
+        self.check_float_to_int(val, min_val, max_val)?;
         let val = self.builder.build_float_to_unsigned_int(
             val,
             self.ctx.i64_type(),
@@ -3750,9 +3808,19 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         Ok(())
     }
 
-    // FIXME: trap on overflow or NaN?
+    // behavior: trap on overflow or NaN
     fn visit_i64_trunc_f64_s(&mut self) -> Self::Output {
         let val = self.frame_pop().context("i64.trunc_f64_s")?.get_f64()?;
+        let pow_2_63 = ((i64::BITS - 1) as f64).exp2(); // 2^63
+        assert_eq!(pow_2_63, 9223372036854775808.0);
+        let max_val = self
+            .ctx
+            .f64_type()
+            .const_float(((i64::BITS - 1) as f64).exp2());
+        let min_val: f64 = -pow_2_63 - ((i64::BITS - f64::MANTISSA_DIGITS) as f64).exp2(); // -2^63 - 2^11
+        assert_eq!(min_val, -9223372036854777856.0);
+        let min_val = self.ctx.f64_type().const_float(min_val);
+        self.check_float_to_int(val, min_val, max_val)?;
         let val =
             self.builder
                 .build_float_to_signed_int(val, self.ctx.i64_type(), "i64.trunc_f64_s")?;
@@ -3760,9 +3828,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         Ok(())
     }
 
-    // FIXME: trap on overflow or NaN?
+    // behavior: trap on overflow or NaN
     fn visit_i64_trunc_f64_u(&mut self) -> Self::Output {
         let val = self.frame_pop().context("i64.trunc_f64_u")?.get_f64()?;
+        let max_val = self.ctx.f64_type().const_float((u64::BITS as f64).exp2()); // 2^64
+        let min_val = self.ctx.f64_type().const_float(-1.0f64); // -1
+        self.check_float_to_int(val, min_val, max_val)?;
         let val = self.builder.build_float_to_unsigned_int(
             val,
             self.ctx.i64_type(),
