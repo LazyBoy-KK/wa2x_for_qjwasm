@@ -1,8 +1,8 @@
-// Copyright (C) 2023 韩朴宇.
-// Copyright (C) 2023 胡昀霏.
+// Copyright (C) 2023-2024 韩朴宇.
+// Copyright (C) 2023-2024 胡昀霏.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-#![allow(unused_variables)]
+// #![allow(unused_variables)]
 #![feature(once_cell_try)]
 #![feature(iterator_try_collect)]
 
@@ -42,7 +42,7 @@ use module::*;
 use wasmparser::{
     BlockType, BrTable, Export, ExternalKind, FuncType, Global, GlobalType, HeapType, Ieee32,
     Ieee64, LocalsReader, MemArg, MemoryType, Operator, OperatorsReader, RefType, Table, TableType,
-    ValType, VisitOperator, V128,
+    ValType, VisitOperator,
 };
 
 #[derive(Debug, Default)]
@@ -95,7 +95,7 @@ struct VMContext<'ctx> {
 
 impl<'ctx> VMContext<'ctx> {
     fn new(ctx: &'ctx LLVMContext, opt: ParsedCodeGenOptions) -> Self {
-        let ptr_ty = ctx.i8_type().ptr_type(AddressSpace::default());
+        let ptr_ty = ctx.ptr_type(AddressSpace::default());
         // TODO: set unwind flag?
         // TODO: set align flag?
         let array_call_trampoline_ty = ctx
@@ -180,8 +180,8 @@ impl<'a, 'ctx> ModuleContext<'ctx> {
         self.current().last_frame_name()
     }
 
-    pub fn append_basic_block(&mut self, depth: u32, block: BasicBlock<'ctx>) {
-        self.current_mut().append_basic_block(depth, block)
+    pub fn append_basic_block_to_frame(&mut self, block: BasicBlock<'ctx>) {
+        self.current_mut().append_basic_block_to_frame(block)
     }
 }
 
@@ -397,7 +397,7 @@ impl<'ctx> ModuleContext<'ctx> {
             .into_pointer_value();
 
         let args = [vmctx.into(), value_array.into()];
-        let call = self.builder.build_indirect_call(
+        self.builder.build_indirect_call(
             self.vmctx.array_call_trampoline_ty,
             runtime_trampoline,
             &args,
@@ -558,9 +558,9 @@ impl<'ctx> ModuleContext<'ctx> {
                 Operator::F64Const { value } if ty == ValType::F64 => {
                     Val::F64(f64::from_bits(value.bits()))
                 }
-                Operator::V128Const { value } if ty == ValType::V128 => todo!("v128"),
-                Operator::RefNull { hty } => todo!("ref"),
-                Operator::RefFunc { function_index } => todo!("ref"),
+                Operator::V128Const { .. } if ty == ValType::V128 => todo!("v128"),
+                Operator::RefNull { .. } => todo!("ref"),
+                Operator::RefFunc { .. } => todo!("ref"),
                 _ => bail!("Invalid const expression"),
             };
             self.vmctx.globals.push(AOTGlobal::Const(val))
@@ -587,7 +587,7 @@ impl<'ctx> ModuleContext<'ctx> {
             index: 0,
             len_ptr: 0,
             indirect: true,
-            initial: table.initial,
+            initial: table.initial.try_into().unwrap(),
         });
         Ok(())
     }
@@ -606,7 +606,7 @@ impl<'ctx> ModuleContext<'ctx> {
             index: 0,
             len_ptr: 0,
             indirect: resizable,
-            initial: table.ty.initial,
+            initial: table.ty.initial.try_into().unwrap(),
         });
         Ok(())
     }
@@ -642,7 +642,7 @@ impl<'ctx> ModuleContext<'ctx> {
     }
 
     fn ptr_ty(&self) -> PointerType<'ctx> {
-        self.ctx.i8_type().ptr_type(AddressSpace::default())
+        self.ctx.ptr_type(AddressSpace::default())
     }
 
     pub fn finish_vmctx_setup(&mut self) -> Result<()> {
@@ -692,7 +692,7 @@ impl<'ctx> ModuleContext<'ctx> {
                         builder.add(self.map_wasm_type(global.ty))
                     };
                 }
-                AOTGlobal::Const(val) => {}
+                AOTGlobal::Const(_) => {}
                 AOTGlobal::ConstImport(global) => {
                     global.index = builder.add(self.map_wasm_type(global.ty));
                 }
@@ -1301,8 +1301,8 @@ impl<'ctx> ModuleContext<'ctx> {
     pub(crate) fn get_memory_ptr_softmmu(
         &mut self,
         memarg: &MemArg,
-        size: u32,
-        name: &str,
+        _size: u32,
+        _name: &str,
     ) -> Result<PointerValue<'ctx>> {
         ensure!(memarg.memory == 0, "don't support multi-memory");
         let mut offset = self.frame_pop().context("get memory offset")?.get_i32()?;
@@ -1372,8 +1372,8 @@ impl<'ctx> ModuleContext<'ctx> {
     pub(crate) fn get_memory_ptr_softmmu64(
         &mut self,
         memarg: &MemArg,
-        size: u32,
-        name: &str,
+        _size: u32,
+        _name: &str,
     ) -> Result<PointerValue<'ctx>> {
         ensure!(memarg.memory == 0, "don't support multi-memory");
         let mut offset = self.frame_pop().context("get memory offset")?.get_i32()?;
@@ -1540,7 +1540,7 @@ impl<'ctx> ModuleContext<'ctx> {
         self.builder.position_at_end(fail_block);
         self.build_trap(reason)?;
         self.builder.position_at_end(then_block);
-        self.append_basic_block(0, then_block);
+        self.append_basic_block_to_frame(then_block);
         Ok(())
     }
 }
@@ -1569,6 +1569,11 @@ macro_rules! define_unimplemented {
     (@threads $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
         fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
             bail!("unimplemented phase 4 proposal: Threads, op: {}", stringify!($op))
+        }
+    };
+    (@shared_everything_threads $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
+        fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
+            bail!("unimplemented phase 1 proposal: shared everything threads, op: {}", stringify!($op))
         }
     };
     (@simd $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
@@ -1740,11 +1745,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                 self.builder.build_unconditional_branch(target)?;
                 self.builder.position_at_end(target);
             }
-            BlockInstType::If {
-                params,
-                results,
-                else_block,
-            } => {
+            BlockInstType::If { else_block, .. } => {
                 let target = self.last_block();
                 self.builder.build_unconditional_branch(target)?;
                 self.builder.position_at_end(else_block);
@@ -1770,7 +1771,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let else_block = self.ctx.insert_basic_block_after(current_block, &else_name);
         self.builder
             .build_conditional_branch(cond, target_block, else_block)?;
-        self.append_basic_block(0, else_block);
+        self.append_basic_block_to_frame(else_block);
         self.builder.position_at_end(else_block);
         Ok(())
     }
@@ -1786,7 +1787,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         }
         let default_depth = targets.default();
         let else_block = self.add_br_target(default_depth)?;
-        let switch = self.builder.build_switch(val, else_block, &cases)?;
+        self.builder.build_switch(val, else_block, &cases)?;
         self.current_mut().enter_unreachable_state();
         Ok(())
     }
@@ -1813,6 +1814,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let mut args = vec![];
         for param in ty.params() {
             let val = self.frame_pop().context("call")?;
+            // ensure!(*param == val.ty(), "call: param type mismatch");
             let val = match val {
                 FrameValue::I32(int) => BasicMetadataValueEnum::IntValue(int),
                 FrameValue::I64(int) => BasicMetadataValueEnum::IntValue(int),
@@ -1869,7 +1871,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         &mut self,
         type_index: u32,
         table_index: u32,
-        table_byte: u8,
+        _table_byte: u8,
     ) -> Self::Output {
         let val = self.frame_pop().context("call_indirect")?.get_i32()?;
         // FIXME: what's table_byte
@@ -1980,6 +1982,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let ty = self.types[type_index as usize].to_owned();
         for param in ty.params() {
             let val = self.frame_pop().context("call")?;
+            ensure!(*param == val.ty(), "call: param type mismatch");
             let val = match val {
                 FrameValue::I32(int) => BasicMetadataValueEnum::IntValue(int),
                 FrameValue::I64(int) => BasicMetadataValueEnum::IntValue(int),
@@ -2495,7 +2498,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         Ok(())
     }
 
-    fn visit_memory_size(&mut self, mem: u32, mem_byte: u8) -> Self::Output {
+    fn visit_memory_size(&mut self, _mem: u32, _mem_byte: u8) -> Self::Output {
         let val = self.get_memory_page_num()?;
         self.frame_push(FrameValue::I32(val));
         Ok(())
@@ -2551,7 +2554,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // 4.4.2. Reference Instructions
 
     // wasm 2.0 reference_types
-    fn visit_ref_null(&mut self, hty: HeapType) -> Self::Output {
+    fn visit_ref_null(&mut self, _hty: HeapType) -> Self::Output {
         todo!("ref")
     }
 
@@ -2561,7 +2564,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     // wasm 2.0 reference_types
-    fn visit_ref_func(&mut self, function_index: u32) -> Self::Output {
+    fn visit_ref_func(&mut self, _function_index: u32) -> Self::Output {
         todo!("ref")
     }
 
@@ -2874,7 +2877,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         self.builder.position_at_end(normal_block);
         let val = self.builder.build_int_signed_rem(val1, val2, "i32.rem_s")?;
         self.builder.build_unconditional_branch(then_block)?;
-        self.append_basic_block(0, then_block);
+        self.append_basic_block_to_frame(then_block);
         self.builder.position_at_end(then_block);
         let phi = self
             .builder
@@ -3141,7 +3144,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         self.builder.position_at_end(normal_block);
         let val = self.builder.build_int_signed_rem(val1, val2, "i64.rem_s")?;
         self.builder.build_unconditional_branch(then_block)?;
-        self.append_basic_block(0, then_block);
+        self.append_basic_block_to_frame(then_block);
         self.builder.position_at_end(then_block);
         let phi = self
             .builder
@@ -3856,7 +3859,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self.frame_pop().context("i32.reinterpret_f32")?.get_f32()?;
         let val = self
             .builder
-            .build_bitcast(val, self.ctx.i32_type(), "i32.reinterpret_f32")?;
+            .build_bit_cast(val, self.ctx.i32_type(), "i32.reinterpret_f32")?;
         self.frame_push(Self::basic_value_to_frame(val, ValType::I32)?);
         Ok(())
     }
@@ -3865,7 +3868,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self.frame_pop().context("i64.reinterpret_f64")?.get_f64()?;
         let val = self
             .builder
-            .build_bitcast(val, self.ctx.i64_type(), "i64.reinterpret_f64")?;
+            .build_bit_cast(val, self.ctx.i64_type(), "i64.reinterpret_f64")?;
         self.frame_push(Self::basic_value_to_frame(val, ValType::I64)?);
         Ok(())
     }
@@ -3874,7 +3877,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self.frame_pop().context("f32.reinterpret_i32")?.get_i32()?;
         let val = self
             .builder
-            .build_bitcast(val, self.ctx.f32_type(), "f32.reinterpret_i32")?;
+            .build_bit_cast(val, self.ctx.f32_type(), "f32.reinterpret_i32")?;
         self.frame_push(Self::basic_value_to_frame(val, ValType::F32)?);
         Ok(())
     }
@@ -3883,7 +3886,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self.frame_pop().context("f64.reinterpret_i64")?.get_i64()?;
         let val = self
             .builder
-            .build_bitcast(val, self.ctx.f64_type(), "f64.reinterpret_i64")?;
+            .build_bit_cast(val, self.ctx.f64_type(), "f64.reinterpret_i64")?;
         self.frame_push(Self::basic_value_to_frame(val, ValType::F64)?);
         Ok(())
     }
@@ -4134,17 +4137,17 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // 2.4.7. Memory Instructions
 
     // wasm 2.0 bulk-memory-operations. required by LLVM !
-    fn visit_memory_init(&mut self, data_index: u32, mem: u32) -> Self::Output {
+    fn visit_memory_init(&mut self, _data_index: u32, _mem: u32) -> Self::Output {
         todo!()
     }
 
     // wasm 2.0 bulk-memory-operations. required by LLVM !
-    fn visit_data_drop(&mut self, data_index: u32) -> Self::Output {
+    fn visit_data_drop(&mut self, _data_index: u32) -> Self::Output {
         todo!()
     }
 
     // wasm 2.0 bulk-memory-operations. required by LLVM !
-    fn visit_memory_copy(&mut self, dst_mem: u32, src_mem: u32) -> Self::Output {
+    fn visit_memory_copy(&mut self, _dst_mem: u32, _src_mem: u32) -> Self::Output {
         let size = self.frame_pop().context("memory.copy.size")?.get_i32()?;
         let src = self.frame_pop().context("memory.src")?.get_i32()?;
         let dst = self.frame_pop().context("memory.copy.dst")?.get_i32()?;
@@ -4227,49 +4230,49 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             self.builder
                 .build_gep(self.ctx.i8_type(), base, &[dst64], "memory.fill.dst")?
         };
-        let func = self.builder.build_memset(dest, 1, val, size)?;
+        self.builder.build_memset(dest, 1, val, size)?;
         Ok(())
     }
 
     // 2.4.6. Table Instructions
 
     // wasm 2.0 bulk-memory-operations.
-    fn visit_table_init(&mut self, elem_index: u32, table: u32) -> Self::Output {
+    fn visit_table_init(&mut self, _elem_index: u32, _table: u32) -> Self::Output {
         todo!()
     }
 
     // wasm 2.0 bulk-memory-operations.
-    fn visit_elem_drop(&mut self, elem_index: u32) -> Self::Output {
+    fn visit_elem_drop(&mut self, _elem_index: u32) -> Self::Output {
         todo!()
     }
 
     // wasm 2.0 bulk-memory-operations.
-    fn visit_table_copy(&mut self, dst_table: u32, src_table: u32) -> Self::Output {
+    fn visit_table_copy(&mut self, _dst_table: u32, _src_table: u32) -> Self::Output {
         todo!()
     }
 
     // wasm 2.0 reference-types
-    fn visit_table_fill(&mut self, table: u32) -> Self::Output {
+    fn visit_table_fill(&mut self, _table: u32) -> Self::Output {
         todo!()
     }
 
     // wasm 2.0 reference-types
-    fn visit_table_get(&mut self, table: u32) -> Self::Output {
+    fn visit_table_get(&mut self, _table: u32) -> Self::Output {
         todo!()
     }
 
     // wasm 2.0 reference-types
-    fn visit_table_set(&mut self, table: u32) -> Self::Output {
+    fn visit_table_set(&mut self, _table: u32) -> Self::Output {
         todo!()
     }
 
     // wasm 2.0 reference-types
-    fn visit_table_grow(&mut self, table: u32) -> Self::Output {
+    fn visit_table_grow(&mut self, _table: u32) -> Self::Output {
         todo!()
     }
 
     // wasm 2.0 reference-types
-    fn visit_table_size(&mut self, table: u32) -> Self::Output {
+    fn visit_table_size(&mut self, _table: u32) -> Self::Output {
         todo!()
     }
 }

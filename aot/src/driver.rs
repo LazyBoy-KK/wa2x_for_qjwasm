@@ -1,4 +1,4 @@
-// Copyright (C) 2023 韩朴宇.  All rights reserved.
+// Copyright (C) 2023-2024 韩朴宇.  All rights reserved.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 use std::{
@@ -367,6 +367,8 @@ impl CodeGenContext {
             inkwell::targets::Target::initialize_arm(&config);
             #[cfg(feature = "target-aarch64")]
             inkwell::targets::Target::initialize_aarch64(&config);
+            #[cfg(feature = "target-loongarch")]
+            inkwell::targets::Target::initialize_loongarch(&config);
             #[cfg(feature = "target-riscv")]
             inkwell::targets::Target::initialize_riscv(&config);
         });
@@ -437,6 +439,8 @@ impl CodeGenContext {
             Architecture::Riscv32
         } else if triple.starts_with("riscv64") {
             Architecture::Riscv64
+        } else if triple.starts_with("loongarch64") {
+            Architecture::LoongArch64
         } else if triple.starts_with("aarch64") || triple.starts_with("arm64") {
             Architecture::Aarch64
         } else if triple.starts_with("arm") || triple.starts_with("thumb") {
@@ -444,7 +448,7 @@ impl CodeGenContext {
         } else if triple.starts_with("i386") {
             Architecture::I386
         } else {
-            todo!("Unknown triple: {}", triple) // mips, power, sparc, loongarch
+            todo!("Unknown triple: {}", triple) // mips, power, sparc
         };
         let mut obj = Object::new(format, arch, object::Endianness::Little);
         if triple.starts_with("riscv") {

@@ -1,4 +1,4 @@
-// Copyright (C) 2023 韩朴宇.  All rights reserved.
+// Copyright (C) 2023-2024 韩朴宇.  All rights reserved.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 use std::{cell::OnceCell, fmt::Display};
@@ -233,10 +233,6 @@ impl<'ctx> FunctionContext<'ctx> {
         self.block_stack.len()
     }
 
-    pub fn block_is_unreachable(&self, depth: u32) -> Result<bool> {
-        Ok(self.get_block_frame(0)?.unreachable)
-    }
-
     pub fn get_block(&self, depth: u32) -> Result<BasicBlock<'ctx>> {
         Ok(*self.get_block_frame(depth)?.blocks.last().unwrap())
     }
@@ -256,7 +252,7 @@ impl<'ctx> FunctionContext<'ctx> {
     }
 
     pub fn last_block_is_unreachable(&self) -> bool {
-        self.block_is_unreachable(0).unwrap()
+        self.get_block_frame(0).unwrap().unreachable
     }
 
     /// This function create a new wasm block frame (block/loop/if)
@@ -289,8 +285,8 @@ impl<'ctx> FunctionContext<'ctx> {
         Ok(())
     }
 
-    /// This function append new llvm basic block to depth wasm block frame
-    pub fn append_basic_block(&mut self, depth: u32, block: BasicBlock<'ctx>) {
+    /// This function append new llvm basic block to block of top wasm frame
+    pub fn append_basic_block_to_frame(&mut self, block: BasicBlock<'ctx>) {
         self.get_block_frame_mut(0).unwrap().blocks.push(block);
     }
 
@@ -341,19 +337,16 @@ impl<'ctx> FunctionContext<'ctx> {
         };
         frame.blocks.push(else_block);
         let ty = frame.ty.clone();
-        if !ty.results().is_empty() {
-            let frame_base = self.frames.len() - results.len();
-            if !if_unreachable {
-                self.add_phi_incoming(&results, ty.results(), if_block)?;
-            }
-            let frame = *self.block_stack.last().unwrap();
-            self.frames.truncate(frame + 1);
-            match &mut self.get_block_frame_mut(0)?.inst {
-                BlockInstType::Else {
-                    results: else_result,
-                } => *else_result = results,
-                _ => unreachable!(),
-            }
+        if !if_unreachable {
+            self.add_phi_incoming(&results, ty.results(), if_block)?;
+        }
+        let frame = *self.block_stack.last().unwrap();
+        self.frames.truncate(frame + 1);
+        match &mut self.get_block_frame_mut(0)?.inst {
+            BlockInstType::Else {
+                results: else_result,
+            } => *else_result = results,
+            _ => unreachable!(),
         }
         if !ty.params().is_empty() {
             self.frames.extend_from_slice(&params);
@@ -370,10 +363,7 @@ impl<'ctx> FunctionContext<'ctx> {
         let block = frame.blocks.last().unwrap().to_owned();
         let is_unreachable = frame.unreachable;
         match &frame.inst {
-            BlockInstType::Func {
-                results,
-                return_block,
-            } => {
+            BlockInstType::Func { results, .. } => {
                 if !is_unreachable {
                     ensure!(self.frames.is_empty(), "frame is not balanced");
                     Self::add_frames_to_phi_incoming(
@@ -384,10 +374,7 @@ impl<'ctx> FunctionContext<'ctx> {
                     )?;
                 }
             }
-            BlockInstType::Loop {
-                params,
-                entry_label: label,
-            } => {
+            BlockInstType::Loop { .. } => {
                 if is_unreachable {
                     self.get_block_frame_mut(0)?.unreachable = true;
                     // delete then_block created in ModuleContext::enter_block
@@ -482,9 +469,9 @@ impl UnreachableCodeVisitor {
         op: Operator<'ctx>,
     ) -> Result<Option<UnreachableBlockTerminator>> {
         match op {
-            Operator::Block { blockty } => self.frame_stack.push(UnreachableBlock::Block),
-            Operator::Loop { blockty } => self.frame_stack.push(UnreachableBlock::Loop),
-            Operator::If { blockty } => self.frame_stack.push(UnreachableBlock::If),
+            Operator::Block { .. } => self.frame_stack.push(UnreachableBlock::Block),
+            Operator::Loop { .. } => self.frame_stack.push(UnreachableBlock::Loop),
+            Operator::If { .. } => self.frame_stack.push(UnreachableBlock::If),
             Operator::Else => {
                 let ifb = self.frame_stack.pop();
                 if ifb == None {

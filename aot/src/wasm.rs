@@ -1,9 +1,12 @@
-// Copyright (C) 2023 韩朴宇.  All rights reserved.
+// Copyright (C) 2023-2024 韩朴宇.  All rights reserved.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-use color_eyre::{eyre::bail, Result};
+use color_eyre::{
+    eyre::{bail, ensure},
+    Result,
+};
 use inkwell::context::Context as LLVMContext;
-use wasmparser::{Encoding, Parser, Payload, RecGroup, TableInit, TypeRef};
+use wasmparser::{Encoding, Parser, Payload, TableInit, TypeRef};
 
 use crate::{
     driver::{Linkage, ParsedCodeGenOptions},
@@ -36,27 +39,19 @@ impl<'wasm> CoreWasmContext<'wasm> {
     }
 
     pub fn parse_core_wasm_bytes(&mut self, bytes: &'wasm [u8]) -> Result<()> {
-        let features = wasmparser::WasmFeatures {
-            mutable_global: true,
-            saturating_float_to_int: true,
-            sign_extension: true,
-            reference_types: true,
-            multi_value: true,
-            bulk_memory: true,
-            simd: false,
-            relaxed_simd: false,
-            threads: true,
-            tail_call: true,
-            floats: true,
-            multi_memory: false,
-            exceptions: false,
-            memory64: false,
-            extended_const: false,
-            component_model: false,
-            function_references: false,
-            memory_control: false,
-            gc: false,
-            component_model_values: false,
+        let features = {
+            use wasmparser::WasmFeatures as F;
+            F::MUTABLE_GLOBAL
+                | F::SATURATING_FLOAT_TO_INT
+                | F::SIGN_EXTENSION
+                | F::REFERENCE_TYPES
+                | F::MULTI_VALUE
+                | F::BULK_MEMORY
+                | F::THREADS
+                | F::TAIL_CALL
+                | F::FLOATS
+            // TODO: SIMD | RELAXED_SIMD | SHARED_EVERYTHING_THREADS | MULTI_MEMORY | EXCEPTIONS
+            // TODO: MEMORY64 | EXTENDED_CONST | FUNCTION_REFERENCES | MEMORY_CONTROL | GC | CUSTOM_PAGE_SIZES
         };
         let mut validator = wasmparser::Validator::new_with_features(features);
         validator.validate_all(bytes)?;
@@ -77,25 +72,24 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 let mut encoding_types = wasm_encoder::TypeSection::new();
                 for ty in tys {
                     let ty = ty?;
-                    match ty {
-                        RecGroup::Single(subty) => {
-                            let fty = match subty.structural_type {
-                                wasmparser::StructuralType::Func(functy) => functy,
-                                _ => todo!("unimplemented phase 3 proposal: GC"),
-                            };
-                            let mut params = vec![];
-                            for p in fty.params() {
-                                params.push(map_val_type(*p))
-                            }
-                            let mut results = vec![];
-                            for r in fty.results() {
-                                results.push(map_val_type(*r))
-                            }
-                            self.llvm.types.push(fty);
-                            encoding_types.function(params, results);
-                        }
+                    ensure!(
+                        !ty.is_explicit_rec_group(),
+                        "unimplemented phase 3 proposal: GC"
+                    );
+                    let functy = match &ty.types().next().unwrap().composite_type {
+                        wasmparser::CompositeType::Func(ty) => ty,
                         _ => todo!("unimplemented phase 3 proposal: GC"),
+                    };
+                    let mut params = vec![];
+                    for &p in functy.params() {
+                        params.push(p.try_into().unwrap())
                     }
+                    let mut results = vec![];
+                    for &r in functy.results() {
+                        results.push(r.try_into().unwrap())
+                    }
+                    self.llvm.types.push(functy.clone());
+                    encoding_types.function(params, results);
                 }
                 self.encoding.section(&encoding_types);
                 log::debug!("Type section parsed");
@@ -116,29 +110,17 @@ impl<'wasm> CoreWasmContext<'wasm> {
                         }
                         TypeRef::Memory(memory) => {
                             self.llvm.create_memory(memory, true)?;
-                            wasm_encoder::EntityType::Memory(wasm_encoder::MemoryType {
-                                minimum: memory.initial,
-                                maximum: memory.maximum,
-                                memory64: memory.memory64,
-                                shared: memory.shared,
-                            })
+                            wasm_encoder::EntityType::Memory(memory.into())
                         }
                         TypeRef::Global(global) => {
                             self.llvm.create_import_global(&global)?;
                             self.global_count += 1;
-                            wasm_encoder::EntityType::Global(wasm_encoder::GlobalType {
-                                val_type: map_val_type(global.content_type),
-                                mutable: global.mutable,
-                            })
+                            wasm_encoder::EntityType::Global(global.try_into().unwrap())
                         }
                         TypeRef::Table(table) => {
                             self.llvm.create_import_table(&table)?;
                             self.table_count += 1;
-                            wasm_encoder::EntityType::Table(wasm_encoder::TableType {
-                                element_type: map_ref_type(table.element_type),
-                                minimum: table.initial,
-                                maximum: table.maximum,
-                            })
+                            wasm_encoder::EntityType::Table(table.try_into().unwrap())
                         }
                         _ => todo!("unimplemented import type: Tag"), // TODO: tag
                     };
@@ -164,20 +146,10 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     self.llvm.create_table(&table)?;
                     self.table_count += 1;
                     if let TableInit::Expr(constexpr) = table.init {
-                        encoding_tables.table_with_init(
-                            wasm_encoder::TableType {
-                                element_type: map_ref_type(table.ty.element_type),
-                                minimum: table.ty.initial,
-                                maximum: table.ty.maximum,
-                            },
-                            &map_const_expr(constexpr),
-                        );
+                        encoding_tables
+                            .table_with_init(table.ty.try_into().unwrap(), &constexpr.try_into()?);
                     } else {
-                        encoding_tables.table(wasm_encoder::TableType {
-                            element_type: map_ref_type(table.ty.element_type),
-                            minimum: table.ty.initial,
-                            maximum: table.ty.maximum,
-                        });
+                        encoding_tables.table(table.ty.try_into().unwrap());
                     }
                 }
                 self.encoding.section(&encoding_tables);
@@ -193,6 +165,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                         maximum: mem.maximum,
                         memory64: mem.memory64,
                         shared: mem.shared,
+                        page_size_log2: mem.page_size_log2,
                     });
                 }
                 self.encoding.section(&encoding_memory);
@@ -207,13 +180,8 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     let global = global?;
                     self.llvm.create_global(&global)?;
                     self.global_count += 1;
-                    encoding_global.global(
-                        wasm_encoder::GlobalType {
-                            val_type: map_val_type(global.ty.content_type),
-                            mutable: global.ty.mutable,
-                        },
-                        &map_const_expr(global.init_expr),
-                    );
+                    encoding_global
+                        .global(global.ty.try_into().unwrap(), &global.init_expr.try_into()?);
                 }
                 self.encoding.section(&encoding_global);
                 log::debug!("Global section parsed");
@@ -223,7 +191,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 for export in exports {
                     let export = export?;
                     self.llvm.setup_export(&export)?;
-                    encoding_export.export(export.name, map_export_type(export.kind), export.index);
+                    encoding_export.export(export.name, export.kind.into(), export.index);
                 }
                 self.encoding.section(&encoding_export);
                 log::debug!("Export section parsed");
@@ -247,7 +215,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                                 table_index,
                                 offset_expr,
                             } => {
-                                encoding_const_expr = map_const_expr(offset_expr);
+                                encoding_const_expr = offset_expr.try_into()?;
                                 wasm_encoder::ElementMode::Active {
                                     table: table_index,
                                     offset: &encoding_const_expr,
@@ -266,10 +234,10 @@ impl<'wasm> CoreWasmContext<'wasm> {
                             wasmparser::ElementItems::Expressions(ty, exprs) => {
                                 encoding_exprs = vec![];
                                 for e in exprs {
-                                    encoding_exprs.push(map_const_expr(e?))
+                                    encoding_exprs.push(e?.try_into()?)
                                 }
                                 wasm_encoder::Elements::Expressions(
-                                    map_ref_type(ty),
+                                    ty.try_into().unwrap(),
                                     &encoding_exprs,
                                 )
                             }
@@ -304,7 +272,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                                 memory_index,
                                 offset_expr,
                             } => {
-                                constexpr = map_const_expr(offset_expr);
+                                constexpr = offset_expr.try_into()?;
                                 wasm_encoder::DataSegmentMode::Active {
                                     memory_index,
                                     offset: &constexpr,
@@ -380,54 +348,4 @@ impl<'wasm> CoreWasmContext<'wasm> {
         let encoded = self.encoding.finish();
         (module, encoded)
     }
-}
-
-fn map_val_type(parser: wasmparser::ValType) -> wasm_encoder::ValType {
-    match parser {
-        wasmparser::ValType::I32 => wasm_encoder::ValType::I32,
-        wasmparser::ValType::I64 => wasm_encoder::ValType::I64,
-        wasmparser::ValType::F32 => wasm_encoder::ValType::F32,
-        wasmparser::ValType::F64 => wasm_encoder::ValType::F64,
-        wasmparser::ValType::V128 => wasm_encoder::ValType::V128,
-        wasmparser::ValType::Ref(r) => todo!("ref"),
-    }
-}
-
-fn map_ref_type(parser: wasmparser::RefType) -> wasm_encoder::RefType {
-    wasm_encoder::RefType {
-        nullable: parser.is_nullable(),
-        heap_type: match parser.heap_type() {
-            wasmparser::HeapType::Indexed(i) => wasm_encoder::HeapType::Concrete(i),
-            wasmparser::HeapType::Func => wasm_encoder::HeapType::Func,
-            wasmparser::HeapType::Extern => wasm_encoder::HeapType::Extern,
-            wasmparser::HeapType::Any => wasm_encoder::HeapType::Any,
-            wasmparser::HeapType::None => wasm_encoder::HeapType::None,
-            wasmparser::HeapType::NoExtern => wasm_encoder::HeapType::NoExtern,
-            wasmparser::HeapType::NoFunc => wasm_encoder::HeapType::NoFunc,
-            wasmparser::HeapType::Eq => wasm_encoder::HeapType::Eq,
-            wasmparser::HeapType::Struct => wasm_encoder::HeapType::Struct,
-            wasmparser::HeapType::Array => wasm_encoder::HeapType::Array,
-            wasmparser::HeapType::I31 => wasm_encoder::HeapType::I31,
-        },
-    }
-}
-
-fn map_export_type(parser: wasmparser::ExternalKind) -> wasm_encoder::ExportKind {
-    match parser {
-        wasmparser::ExternalKind::Func => wasm_encoder::ExportKind::Func,
-        wasmparser::ExternalKind::Global => wasm_encoder::ExportKind::Global,
-        wasmparser::ExternalKind::Memory => wasm_encoder::ExportKind::Memory,
-        wasmparser::ExternalKind::Table => wasm_encoder::ExportKind::Table,
-        wasmparser::ExternalKind::Tag => wasm_encoder::ExportKind::Tag,
-    }
-}
-
-fn map_const_expr<'a>(parser: wasmparser::ConstExpr<'a>) -> wasm_encoder::ConstExpr {
-    let mut inst = parser.get_binary_reader();
-    let inst = inst.read_bytes(inst.bytes_remaining()).unwrap();
-    let mut inst = inst.to_owned();
-    // Remove the tail end instruction
-    // See impl Encode for ConstExpr
-    inst.pop();
-    wasm_encoder::ConstExpr::raw(inst)
 }
