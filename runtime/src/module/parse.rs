@@ -269,6 +269,7 @@ impl Module {
     }
 
     // accept wasm only
+    #[cfg(feature = "validate")]
     pub fn validate(_engine: &Engine, binary: &[u8]) -> Result<()> {
         wasmparser::validate(binary).context(BinarySnafu)?;
         Ok(())

@@ -26,6 +26,7 @@ struct CliOptions {
 
 fn main() {
     color_eyre::install().unwrap();
+    pretty_env_logger::init();
     let opt = CliOptions::parse();
     if opt.intput.len() > 1 && opt.output.as_deref().is_some_and(|p| !p.is_dir()) {
         eprintln!("Can't write multiple output to single file");

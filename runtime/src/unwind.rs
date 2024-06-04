@@ -134,7 +134,7 @@ pub fn panic_any<M: 'static + Any + Send>(msg: M) -> ! {
     ERROR.set(Some(Box::new(msg)));
     let ptr = JMPBUF_PTR.get();
     unsafe { wa2x_longjmp(ptr) };
-    core::intrinsics::abort();
+    unreachable!()
 }
 
 #[cfg(any(

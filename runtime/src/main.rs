@@ -54,53 +54,53 @@ fn link_wasi(
         ),
     );
     linker.define("wasi_snapshot_preview1", "fd_seek", fd_seek)?;
-    // let fd_write = Func::from_native_call(
-    //     &mut store,
-    //     NonNull::new(wasi::fd_write as *mut c_void).unwrap(),
-    //     FuncType::new(
-    //         [ValType::I32, ValType::I32, ValType::I32, ValType::I32],
-    //         [ValType::I32],
-    //     ),
-    // );
-    let fd_write = Func::new(
+    let fd_write = Func::from_native_call(
         &mut store,
+        NonNull::new(wasi::fd_write as *mut c_void).unwrap(),
         FuncType::new(
             [ValType::I32, ValType::I32, ValType::I32, ValType::I32],
             [ValType::I32],
         ),
-        |mut caller, params, result| {
-            let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
-            let fd = params[0].i32().unwrap();
-            let iovs_ptr = params[1].i32().unwrap() as usize;
-            let iovs_len = params[2].i32().unwrap();
-            let rp = params[3].i32().unwrap();
-
-            if fd > 2 {
-                todo!("Unsupported fd: {}", fd);
-            }
-            let mut size = 0u32;
-            unsafe {
-                let iov = std::slice::from_raw_parts(
-                    mem.data_ptr(&mut caller).add(iovs_ptr) as *mut [u32; 2],
-                    iovs_len as usize,
-                );
-                for [ptr, len] in iov {
-                    let bytes = std::slice::from_raw_parts_mut(
-                        mem.data_ptr(&mut caller).add(*ptr as _),
-                        *len as _,
-                    );
-                    size += *len;
-                    print!("{}", String::from_utf8_lossy(bytes))
-                }
-                mem.data_ptr(&mut caller)
-                    .add(rp as usize)
-                    .cast::<u32>()
-                    .write(size);
-            }
-            result[0] = runtime::Val::I32(0);
-            Ok(())
-        },
     );
+    // let fd_write = Func::new(
+    //     &mut store,
+    //     FuncType::new(
+    //         [ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+    //         [ValType::I32],
+    //     ),
+    //     |mut caller, params, result| {
+    //         let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+    //         let fd = params[0].i32().unwrap();
+    //         let iovs_ptr = params[1].i32().unwrap() as usize;
+    //         let iovs_len = params[2].i32().unwrap();
+    //         let rp = params[3].i32().unwrap();
+
+    //         if fd > 2 {
+    //             todo!("Unsupported fd: {}", fd);
+    //         }
+    //         let mut size = 0u32;
+    //         unsafe {
+    //             let iov = std::slice::from_raw_parts(
+    //                 mem.data_ptr(&mut caller).add(iovs_ptr) as *mut [u32; 2],
+    //                 iovs_len as usize,
+    //             );
+    //             for [ptr, len] in iov {
+    //                 let bytes = std::slice::from_raw_parts_mut(
+    //                     mem.data_ptr(&mut caller).add(*ptr as _),
+    //                     *len as _,
+    //                 );
+    //                 size += *len;
+    //                 print!("{}", String::from_utf8_lossy(bytes))
+    //             }
+    //             mem.data_ptr(&mut caller)
+    //                 .add(rp as usize)
+    //                 .cast::<u32>()
+    //                 .write(size);
+    //         }
+    //         result[0] = runtime::Val::I32(0);
+    //         Ok(())
+    //     },
+    // );
     linker.define("wasi_snapshot_preview1", "fd_write", fd_write)?;
     let random_get = Func::from_native_call(
         &mut store,
@@ -142,7 +142,7 @@ fn main() {
     {
         config.aot_compiler = std::path::PathBuf::from("wasm-llvm");
     }
-    config.force_linkage = Some(runtime::ImportFuncLinkage::FuncRef);
+    // config.force_linkage = Some(runtime::ImportFuncLinkage::FuncRef);
     let engine = Engine::new(config).unwrap();
     let wasi = runtime::wasi::WasiState::new();
     let mut store = Store::new(&engine, wasi);

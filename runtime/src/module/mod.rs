@@ -359,6 +359,7 @@ impl GlobalType {
         Self(wasmparser::GlobalType {
             content_type: content,
             mutable: mutability.into(),
+            shared: false,
         })
     }
 

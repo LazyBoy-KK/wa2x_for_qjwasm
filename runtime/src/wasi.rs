@@ -4,6 +4,7 @@
 use std::{
     env,
     time::{Instant, SystemTime},
+    prelude::rust_2021::*,
 };
 
 use crate::{

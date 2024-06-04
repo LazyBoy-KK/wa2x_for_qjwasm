@@ -22,22 +22,20 @@ impl Metadata {
             },
             Payload::TypeSection(tys) => {
                 for ty in tys {
-                    match ty.context(BinarySnafu)? {
-                        RecGroup::Single(subty) => {
-                            let functy = match subty.structural_type {
-                                wasmparser::StructuralType::Func(functy) => functy,
-                                _ => return Err(Box::new(Error::WIP { proposal: "GC" })),
-                            };
-                            self.func_types.push(functy)
-                        }
-                        _ => {
-                            return Err(Box::new(Error::WIP { proposal: "GC" }));
-                        }
-                    }
+                    let ty = ty.context(BinarySnafu)?;
+                    ensure!(!ty.is_explicit_rec_group(), WIPSnafu { proposal: "GC" });
+                    let functy = match ty.into_types().next().unwrap().composite_type {
+                        wasmparser::CompositeType::Func(ty) => ty,
+                        _ => return Err(Box::new(Error::WIP { proposal: "GC" })),
+                    };
+                    self.func_types.push(functy)
                 }
             }
             Payload::ImportSection(imports) => {
+                #[cfg(any(feature = "jit", feature = "external_aot"))]
                 let force_linkage = engine.config().force_linkage;
+                #[cfg(not(any(feature = "jit", feature = "external_aot")))]
+                let force_linkage = None;
                 for import in imports {
                     let import = import.context(BinarySnafu)?;
                     match import.ty {
@@ -118,9 +116,9 @@ impl Metadata {
                                 index: 0,
                                 len_ptr: 0,
                                 indirect: true,
-                                initial: table.initial,
+                                initial: table.initial as u32,
                                 maximum: if let Some(max) = table.maximum {
-                                    NonZeroU32::new(max)
+                                    NonZeroU32::new(max as u32)
                                 } else {
                                     None
                                 },
@@ -149,9 +147,9 @@ impl Metadata {
                         index: 0,
                         len_ptr: 0,
                         indirect, // reset if export
-                        initial: table.ty.initial,
+                        initial: table.ty.initial as u32,
                         maximum: if let Some(max) = table.ty.maximum {
-                            NonZeroU32::new(max)
+                            NonZeroU32::new(max as u32)
                         } else {
                             None
                         },

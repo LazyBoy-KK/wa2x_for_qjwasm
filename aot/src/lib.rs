@@ -1812,9 +1812,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             bail!("call: function index out of bound")
         };
         let mut args = vec![];
-        for param in ty.params() {
+        for param in ty.params().iter().rev() {
             let val = self.frame_pop().context("call")?;
-            // ensure!(*param == val.ty(), "call: param type mismatch");
+            ensure!(*param == val.ty(), "call: param type mismatch: {param:?} != {:?}", val.ty());
             let val = match val {
                 FrameValue::I32(int) => BasicMetadataValueEnum::IntValue(int),
                 FrameValue::I64(int) => BasicMetadataValueEnum::IntValue(int),
@@ -1980,15 +1980,15 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             .into_pointer_value();
         let mut args = vec![];
         let ty = self.types[type_index as usize].to_owned();
-        for param in ty.params() {
-            let val = self.frame_pop().context("call")?;
-            ensure!(*param == val.ty(), "call: param type mismatch");
+        for param in ty.params().iter().rev() {
+            let val = self.frame_pop().context("call_indirect")?;
+            ensure!(*param == val.ty(), "call: param type mismatch: {param:?} != {:?}", val.ty());
             let val = match val {
                 FrameValue::I32(int) => BasicMetadataValueEnum::IntValue(int),
                 FrameValue::I64(int) => BasicMetadataValueEnum::IntValue(int),
                 FrameValue::F32(float) => BasicMetadataValueEnum::FloatValue(float),
                 FrameValue::F64(float) => BasicMetadataValueEnum::FloatValue(float),
-                _ => todo!("unimplement: ref"),
+                _ => todo!("unimplement: v128 or ref"),
             };
             args.push(val)
         }

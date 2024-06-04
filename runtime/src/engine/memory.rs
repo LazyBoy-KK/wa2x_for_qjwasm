@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 use alloc::boxed::Box;
-use core::{num::NonZeroUsize, sync::atomic::AtomicBool};
+use core::{num::NonZeroUsize, sync::atomic::AtomicBool, ptr::NonNull};
 
 pub const PAGE_SIZE: usize = 2usize.pow(16u32);
 #[cfg(feature = "softmmu")]
@@ -83,7 +83,7 @@ impl Engine {
         let map_flags = mman::MapFlags::MAP_ANON | mman::MapFlags::MAP_PRIVATE;
         let size = (initial as usize * PAGE_SIZE).try_into().unwrap();
         let mut addr = unsafe {
-            mman::mmap(None, MAX_MEM, no_flags, map_flags, None::<File>, 0).context(ErrnoSnafu)
+            mman::mmap_anonymous(None, MAX_MEM, no_flags, map_flags).context(ErrnoSnafu)
         }?;
         // FIXME: TMP hack to allow test softmmu on linux
         #[cfg(feature = "softmmu")]
@@ -92,13 +92,13 @@ impl Engine {
             addr = unsafe { addr.byte_add(offset) };
         }
         unsafe { mman::mprotect(addr as _, size, rw_flags).context(ErrnoSnafu) }?;
-        Ok(addr as _)
+        Ok(addr.as_ptr() as _)
     }
 
     #[cfg(all(unix, feature = "mmap"))]
     pub(crate) unsafe fn drop_memory(&self, base: *mut u8, _page_num: u32) {
         use nix::sys::mman;
-        mman::munmap(base.cast(), MAX_MEM.get()).unwrap()
+        mman::munmap(NonNull::new(base.cast()).unwrap(), MAX_MEM.get()).unwrap()
     }
 
     #[cfg(all(unix, feature = "mmap"))]
@@ -126,8 +126,8 @@ impl Engine {
         }
         if let Some(size) = NonZeroUsize::new(new as usize * PAGE_SIZE) {
             let rw_flags = mman::ProtFlags::PROT_READ | mman::ProtFlags::PROT_WRITE;
-            let addr = NonZeroUsize::new(memory.data_ptr() as usize).unwrap();
-            mman::mprotect(addr.get() as *mut c_void, size.get(), rw_flags).context(ErrnoSnafu)?;
+            let addr = NonNull::new(memory.data_ptr()).unwrap();
+            mman::mprotect(addr.cast(), size.get(), rw_flags).context(ErrnoSnafu)?;
             memory.set_page_num(new);
         }
         Ok(current)

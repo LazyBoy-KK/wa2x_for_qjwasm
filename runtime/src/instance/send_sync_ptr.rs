@@ -75,7 +75,7 @@ impl<T: ?Sized> Copy for SendSyncPtr<T> {}
 
 impl<T: ?Sized> PartialEq for SendSyncPtr<T> {
     fn eq(&self, other: &SendSyncPtr<T>) -> bool {
-        self.0 == other.0
+        std::ptr::addr_eq(self.0.as_ptr(), self.0.as_ptr())
     }
 }
 

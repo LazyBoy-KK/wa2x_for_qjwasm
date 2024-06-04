@@ -14,6 +14,7 @@ use color_eyre::{
     Result,
 };
 use inkwell::{
+    attributes::{Attribute, AttributeLoc},
     module::Module,
     passes::PassBuilderOptions,
     targets::{FileType, Target, TargetMachine, TargetTriple},
@@ -504,6 +505,15 @@ impl CodeGenContext {
                 e.to_string(),
                 module.to_string()
             )
+        }
+        self.sanitize(module)?;
+        Ok(())
+    }
+
+    fn sanitize(&self, module: &Module<'_>) -> Result<()> {
+        let noreturn = Attribute::get_named_enum_kind_id("nounwind");
+        for func in module.get_functions() {
+            func.remove_enum_attribute(AttributeLoc::Function, noreturn)
         }
         Ok(())
     }
