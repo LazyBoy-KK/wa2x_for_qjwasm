@@ -20,13 +20,13 @@
 | conversions.wast            | 552  | 619   | todo: trap check          |
 | custom.wast                 | 11   | 11    | pass                      |
 | data.wast                   | 61   | 61    | pass                      |
-| elem.wast                   | 78   | 99    | various issue             |
+| elem.wast                   | 81   | 99    | various issue             |
 | endianness.wast             | 69   | 69    | pass                      |
 | exports.wast                | 96   | 96    | pass                      |
-| f32.wast                    | 2240 | 2514  | todo: nan canonical       |
+| f32.wast                    | 2370 | 2514  | todo: nan canonical       |
 | f32_bitwise.wast            | 364  | 364   | pass                      |
 | f32_cmp.wast                | 2407 | 2407  | pass                      |
-| f64.wast                    | 2240 | 2514  | todo: nan canonical       |
+| f64.wast                    | 2370 | 2514  | todo: nan canonical       |
 | f64_bitwise.wast            | 364  | 364   | pass                      |
 | f64_cmp.wast                | 2407 | 2407  | pass                      |
 | fac.wast                    | 7    | 8     | todo: stackoverflow check |
@@ -38,20 +38,20 @@
 | func.wast                   | 171  | 172   | type check issue          |
 | func_ptrs.wast              | 29   | 36    | type check issue          |
 | global.wast                 | 104  | 110   | todo:ref as value         |
-| i32.wast                    | 450  | 460   | aot issue                 |
-| i64.wast                    | 406  | 416   | aot issue                 |
+| i32.wast                    | 460  | 460   | pass                      |
+| i64.wast                    | 416  | 416   | pass                      |
 | if.wast                     | 241  | 241   | pass                      |
-| imports.wast                | 158  | 180   | runtime issue             |
+| imports.wast                | 170  | 180   | runtime issue             |
 | inline-module.wast          | 1    | 1     | pass                      |
 | int_exprs.wast              | 96   | 108   | aot issue                 |
 | int_literals.wast           | 51   | 51    | pass                      |
 | labels.wast                 | 28   | 29    | aot issue                 |
 | left-to-right.wast          | 96   | 96    | pass                      |
-| linking.wast                | 79   | 121   | import memory             |
+| linking.wast                | 79   | 121   | v128                      |
 | load.wast                   | 97   | 97    | pass                      |
 | local_get.wast              | 36   | 36    | pass                      |
 | local_set.wast              | 53   | 53    | pass                      |
-| local_tee.wast              | 96   | 97    | todo: nan canonical       |
+| local_tee.wast              | 97   | 97    | pass                      |
 | loop.wast                   | 120  | 120   | pass                      |
 | memory.wast                 | 79   | 79    | pass                      |
 | memory_copy.wast            | 4447 | 4450  | aot issue                 |

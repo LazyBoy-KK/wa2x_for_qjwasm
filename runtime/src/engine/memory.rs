@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 use alloc::boxed::Box;
-use core::{num::NonZeroUsize, sync::atomic::AtomicBool, ptr::NonNull};
+use core::{num::NonZeroUsize, ptr::NonNull, sync::atomic::AtomicBool};
 
 pub const PAGE_SIZE: usize = 2usize.pow(16u32);
 #[cfg(feature = "softmmu")]

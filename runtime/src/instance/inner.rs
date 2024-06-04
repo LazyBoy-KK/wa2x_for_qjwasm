@@ -798,7 +798,9 @@ impl VMGlobalInstance {
     }
 
     pub fn type_check(&self, ty: &VMGlobal) -> Result<()> {
-        if ty.ty() != self.ty.content() || ty.mutablity() != (self.ty.mutability() == Mutability::Var) {
+        if ty.ty() != self.ty.content()
+            || ty.mutablity() != (self.ty.mutability() == Mutability::Var)
+        {
             Err(Box::new(Error::IncompatibleImport))
         } else {
             Ok(())

@@ -3,8 +3,8 @@
 
 use std::{
     env,
-    time::{Instant, SystemTime},
     prelude::rust_2021::*,
+    time::{Instant, SystemTime},
 };
 
 use crate::{

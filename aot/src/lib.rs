@@ -1814,7 +1814,11 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let mut args = vec![];
         for param in ty.params().iter().rev() {
             let val = self.frame_pop().context("call")?;
-            ensure!(*param == val.ty(), "call: param type mismatch: {param:?} != {:?}", val.ty());
+            ensure!(
+                *param == val.ty(),
+                "call: param type mismatch: {param:?} != {:?}",
+                val.ty()
+            );
             let val = match val {
                 FrameValue::I32(int) => BasicMetadataValueEnum::IntValue(int),
                 FrameValue::I64(int) => BasicMetadataValueEnum::IntValue(int),
@@ -1982,7 +1986,11 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let ty = self.types[type_index as usize].to_owned();
         for param in ty.params().iter().rev() {
             let val = self.frame_pop().context("call_indirect")?;
-            ensure!(*param == val.ty(), "call: param type mismatch: {param:?} != {:?}", val.ty());
+            ensure!(
+                *param == val.ty(),
+                "call: param type mismatch: {param:?} != {:?}",
+                val.ty()
+            );
             let val = match val {
                 FrameValue::I32(int) => BasicMetadataValueEnum::IntValue(int),
                 FrameValue::I64(int) => BasicMetadataValueEnum::IntValue(int),
@@ -2533,21 +2541,36 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         Ok(())
     }
 
+    // llvm will set quiet bit of the NAN
     fn visit_f32_const(&mut self, value: Ieee32) -> Self::Output {
-        let val = self
-            .ctx
-            .f32_type()
-            .const_float(f32::from_bits(value.bits()) as f64);
-        self.frame_push(FrameValue::F32(val));
+        let value_f32 = f32::from_bits(value.bits());
+        if value_f32.is_nan() {
+            let val = self.ctx.i32_type().const_int(value.bits() as u64, false);
+            let val = self
+                .builder
+                .build_bit_cast(val, self.ctx.f32_type(), "f32_const_nan")?
+                .into_float_value();
+            self.frame_push(FrameValue::F32(val))
+        } else {
+            let val = self.ctx.f32_type().const_float(value_f32 as f64);
+            self.frame_push(FrameValue::F32(val));
+        }
         Ok(())
     }
 
     fn visit_f64_const(&mut self, value: Ieee64) -> Self::Output {
-        let val = self
-            .ctx
-            .f64_type()
-            .const_float(f64::from_bits(value.bits()));
-        self.frame_push(FrameValue::F64(val));
+        let value_f64 = f64::from_bits(value.bits());
+        if value_f64.is_nan() {
+            let val = self.ctx.i64_type().const_int(value.bits(), false);
+            let val = self
+                .builder
+                .build_bit_cast(val, self.ctx.f64_type(), "f64_const_nan")?
+                .into_float_value();
+            self.frame_push(FrameValue::F64(val))
+        } else {
+            let val = self.ctx.f64_type().const_float(value_f64);
+            self.frame_push(FrameValue::F64(val));
+        }
         Ok(())
     }
 
