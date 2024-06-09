@@ -8,11 +8,10 @@ mod interpreter;
 
 fn run_test(interpreter: &mut interpreter::WastInterpreter, file: &Path) -> Result<()> {
     let (err_info, filename, pass, total) = interpreter.run(file)?;
+    println!("{err_info}");
     println!(
         "## {filename}\n
-**test pass: {pass}/{total}**\n
-{err_info}",
-    );
+**test pass: {pass}/{total}**");
     Ok(())
 }
 

@@ -17,7 +17,7 @@
 | call_indirect.wast          | 154  | 170   | todo: stackoverflow check |
 | comments.wast               | 7    | 8     | parser error              |
 | const.wast                  | 778  | 778   | pass                      |
-| conversions.wast            | 552  | 619   | todo: trap check          |
+| conversions.wast            | 619  | 619   | pass                      |
 | custom.wast                 | 11   | 11    | pass                      |
 | data.wast                   | 61   | 61    | pass                      |
 | elem.wast                   | 81   | 99    | various issue             |
@@ -31,8 +31,8 @@
 | f64_cmp.wast                | 2407 | 2407  | pass                      |
 | fac.wast                    | 7    | 8     | todo: stackoverflow check |
 | float_exprs.wast            | 874  | 900   | aot issue                 |
-| float_literals.wast         | 159  | 163   | aot issue                 |
-| float_memory.wast           | 86   | 90    | aot issue                 |
+| float_literals.wast         | 163  | 163   | pass                      |
+| float_memory.wast           | 90   | 90    | pass                      |
 | float_misc.wast             | 441  | 441   | pass                      |
 | forward.wast                | 5    | 5     | pass                      |
 | func.wast                   | 171  | 172   | type check issue          |
@@ -76,7 +76,7 @@
 | switch.wast                 | 28   | 28    | pass                      |
 | table-sub.wast              | 2    | 2     | pass                      |
 | table.wast                  | 19   | 19    | pass                      |
-| table_copy.wast             | 0    | 0     | todo:ref                  |
+| table_copy.wast             | 0    | 0     | todo:ref    crash         |
 | table_fill.wast             | 9    | 45    | todo:ref                  |
 | table_get.wast              | 5    | 16    | todo:ref                  |
 | table_grow.wast             | 7    | 50    | todo:ref                  |
@@ -84,7 +84,7 @@
 | table_set.wast              | 7    | 26    | todo:ref                  |
 | table_size.wast             | 2    | 39    | todo:ref                  |
 | token.wast                  | 58   | 58    | pass                      |
-| traps.wast                  | 6    | 36    | aot issue                 |
+| traps.wast                  | 14   | 36    | aot issue                 |
 | type.wast                   | 3    | 3     | pass                      |
 | unreachable.wast            | 64   | 64    | pass                      |
 | unreached-invalid.wast      | 118  | 118   | pass                      |
@@ -122,14 +122,6 @@ Those functions will stack overflow
 ### comments.wast
 
 parser error: Newline recognition. need report to wasmparser? 
-
-### conversions.wast
-
-* `{i32, i64}.trunc_{f32, f64}_{s, u}`: missing nan/integer overflow check
-
-see FIXME in `aot/src/lib.rs:3914-3964`
-
-see also: wasm 2.0 nontrapping-float-to-int-conversions
 
 ### elem.wast
 

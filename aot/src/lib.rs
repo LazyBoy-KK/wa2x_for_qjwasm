@@ -1901,12 +1901,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         Ok(())
     }
 
-    fn visit_call_indirect(
-        &mut self,
-        type_index: u32,
-        table_index: u32,
-        _table_byte: u8,
-    ) -> Self::Output {
+    fn visit_call_indirect(&mut self, type_index: u32, table_index: u32) -> Self::Output {
         let val = self.frame_pop().context("call_indirect")?.get_i32()?;
         // FIXME: what's table_byte
         let vmctx = self.get_current_vmctx_ptr()?;
@@ -2536,15 +2531,14 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         Ok(())
     }
 
-    fn visit_memory_size(&mut self, _mem: u32, _mem_byte: u8) -> Self::Output {
+    fn visit_memory_size(&mut self, _mem: u32) -> Self::Output {
         let val = self.get_memory_page_num()?;
         self.frame_push(FrameValue::I32(val));
         Ok(())
     }
 
-    fn visit_memory_grow(&mut self, mem: u32, mem_byte: u8) -> Self::Output {
+    fn visit_memory_grow(&mut self, mem: u32) -> Self::Output {
         ensure!(mem == 0, "don't support multi-memory");
-        ensure!(mem_byte == 0, "TODO");
         let size = self.frame_pop().context("memory.grow")?.get_i32()?;
         let get_func = self.get_wasm_memory_grow();
         let func = self.builder.build_call(

@@ -24,7 +24,9 @@ tempfile = { version = "3.10.1", optional = true }
 elf = {version = "0.7.4", optional = true ,default-features = false}
 
 [dependencies.wasmparser]
-version = "0.209"
+# version = "0.209"
+git = 'https://github.com/12101111/wasm-tools.git'
+branch = "vendor"
 default-features = false
 
 [dependencies.macros]
