@@ -30,7 +30,7 @@
 | f64_bitwise.wast            | 364  | 364   | pass                      |
 | f64_cmp.wast                | 2407 | 2407  | pass                      |
 | fac.wast                    | 7    | 8     | todo: stackoverflow check |
-| float_exprs.wast            | 874  | 900   | aot issue                 |
+| float_exprs.wast            | 900  | 900   | pass                      |
 | float_literals.wast         | 163  | 163   | pass                      |
 | float_memory.wast           | 90   | 90    | pass                      |
 | float_misc.wast             | 441  | 441   | pass                      |

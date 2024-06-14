@@ -93,6 +93,7 @@ struct VMContext<'ctx> {
     check_divided_by_zero: bool,
     pointer_width: PointerWidth,
     softmmu_pte_size: PointerWidth,
+    fastfp: bool,
 }
 
 impl<'ctx> VMContext<'ctx> {
@@ -118,6 +119,7 @@ impl<'ctx> VMContext<'ctx> {
             check_divided_by_zero: opt.check_divided_by_zero,
             pointer_width: opt.pointer_width,
             softmmu_pte_size: opt.softmmu_pte_size,
+            fastfp: opt.fastfp
         }
     }
 }
@@ -191,6 +193,9 @@ impl<'ctx> ModuleContext<'ctx> {
     fn new(ctx: &'ctx LLVMContext, opt: ParsedCodeGenOptions, module_name: String) -> Self {
         let module = ctx.create_module(&module_name);
         let builder = ctx.create_builder();
+        if !opt.fastfp {
+            utils::builder_set_fp_constrained(&builder);
+        }
         let vmctx = VMContext::new(ctx, opt);
         Self {
             ctx,
@@ -956,6 +961,11 @@ impl<'ctx> ModuleContext<'ctx> {
             Some(inkwell::module::Linkage::External),
         );
         utils::set_dso_local(ptr, true);
+        if !self.vmctx.fastfp {
+            let strictfp = Attribute::get_named_enum_kind_id("strictfp");
+            let strictfp = self.ctx.create_enum_attribute(strictfp, 1);
+            ptr.add_attribute(AttributeLoc::Function, strictfp);
+        }
         let block = self.ctx.append_basic_block(ptr, "entry");
         let return_block = self.ctx.append_basic_block(ptr, "return");
         self.builder.position_at_end(return_block);

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 use inkwell::{
+    builder::Builder,
     targets::{TargetMachine, TargetTriple},
     values::{AsValueRef, FunctionValue},
 };
@@ -41,4 +42,11 @@ pub fn set_dso_local(global: FunctionValue, local: bool) {
         fn RustLLVMSetDSOLocal(global: llvm_sys::prelude::LLVMValueRef, local: bool);
     }
     unsafe { RustLLVMSetDSOLocal(global.as_global_value().as_value_ref(), local) }
+}
+
+pub fn builder_set_fp_constrained(builder: &Builder<'_>) {
+    extern "C" {
+        fn RustBuilderSetFPConstrained(builder: llvm_sys::prelude::LLVMBuilderRef);
+    }
+    unsafe { RustBuilderSetFPConstrained(builder.as_mut_ptr()) }
 }

@@ -68,6 +68,9 @@ pub struct CodeGenOptions {
     /// use 32bit softmmu PTE on 64bit cpu
     #[arg(long)]
     pub softmmu_use_32bit_pte: Option<bool>,
+    /// Don't follow IEEE float semantics to generate faster code
+    #[arg(long)]
+    pub fastfp: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -78,6 +81,7 @@ pub struct ParsedCodeGenOptions {
     pub pointer_width: PointerWidth,
     pub check_divided_by_zero: bool,
     pub softmmu_pte_size: PointerWidth,
+    pub fastfp: bool
 }
 
 impl From<ParsedCodeGenOptions> for CodeGenOptions {
@@ -88,6 +92,7 @@ impl From<ParsedCodeGenOptions> for CodeGenOptions {
             bound_check: value.memory_mode,
             check_divided_by_zero: Some(value.check_divided_by_zero),
             softmmu_use_32bit_pte: Some(value.softmmu_pte_size == PointerWidth::Bit32),
+            fastfp: Some(value.fastfp)
         }
     }
 }
@@ -338,6 +343,7 @@ impl CodeGenContext {
             } else {
                 pointer_width
             },
+            fastfp: codegen_opt.fastfp.unwrap_or(false)
         };
         if opt.pointer_width == PointerWidth::Bit32 {
             if opt.memory_mode == MemoryMode::Hardware {
