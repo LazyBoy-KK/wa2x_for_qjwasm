@@ -50,8 +50,12 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 | F::THREADS
                 | F::TAIL_CALL
                 | F::FLOATS
-            // TODO: SIMD | RELAXED_SIMD | SHARED_EVERYTHING_THREADS | MULTI_MEMORY | EXCEPTIONS
-            // TODO: MEMORY64 | EXTENDED_CONST | FUNCTION_REFERENCES | MEMORY_CONTROL | GC | CUSTOM_PAGE_SIZES
+                | F::SIMD
+                | F::RELAXED_SIMD
+                | F::SHARED_EVERYTHING_THREADS
+                | F::EXTENDED_CONST
+                | F::FUNCTION_REFERENCES
+            // TODO: MULTI_MEMORY | EXCEPTIONS | MEMORY64 | MEMORY_CONTROL | GC | CUSTOM_PAGE_SIZES
         };
         let mut validator = wasmparser::Validator::new_with_features(features);
         validator.validate_all(bytes)?;
@@ -204,6 +208,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
             }
             Payload::ElementSection(elems) => {
                 let mut encoding_elements = wasm_encoder::ElementSection::new();
+                self.llvm.vmctx.elems_count = elems.count();
                 for elem in elems {
                     let elem = elem?;
                     let encoding_const_expr: wasm_encoder::ConstExpr;
@@ -247,7 +252,8 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 self.encoding.section(&encoding_elements);
                 log::debug!("Element section parsed");
             }
-            Payload::DataCountSection { .. } => {
+            Payload::DataCountSection { count, .. } => {
+                self.llvm.vmctx.datas_count = count;
                 log::debug!("Data sections parsed");
             }
             Payload::CodeSectionStart { .. } => {

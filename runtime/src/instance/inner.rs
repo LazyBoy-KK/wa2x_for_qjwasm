@@ -696,8 +696,13 @@ impl InstanceInner {
         let len = len as usize;
         let src_offset = src_offset as usize;
         let dst_offset = dst_offset as usize;
+        if src_offset + len > data.data.len() || dst_offset + len > memory.data_size() {
+            return Err(Box::new(Error::Trap {
+                reason: TrapEnum::MemoryOutOfBounds,
+            }));
+        }
         let src = &data.data[src_offset..src_offset + len];
-        memory.write(dst_offset, src)?;
+        memory.write_unchecked(dst_offset, src);
         Ok(())
     }
 
@@ -940,9 +945,13 @@ impl VMMemoryInstance {
                 reason: TrapEnum::MemoryOutOfBounds
             }
         );
+        unsafe { self.read_unchecked(offset, buffer) }
+        Ok(())
+    }
+
+    pub unsafe fn read_unchecked(&self, offset: usize, buffer: &mut [u8]) {
         let src = unsafe { core::slice::from_raw_parts(self.data_ptr().add(offset), buffer.len()) };
         buffer.copy_from_slice(src);
-        Ok(())
     }
 
     pub fn write(&mut self, offset: usize, buffer: &[u8]) -> Result<()> {
@@ -957,10 +966,14 @@ impl VMMemoryInstance {
                 reason: TrapEnum::MemoryOutOfBounds
             }
         );
+        unsafe { self.write_unchecked(offset, buffer) }
+        Ok(())
+    }
+
+    pub unsafe fn write_unchecked(&mut self, offset: usize, buffer: &[u8]) {
         let dst =
             unsafe { core::slice::from_raw_parts_mut(self.data_ptr().add(offset), buffer.len()) };
         dst.copy_from_slice(buffer);
-        Ok(())
     }
 
     #[inline]

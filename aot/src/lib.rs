@@ -33,25 +33,30 @@ use inkwell::{
     context::Context as LLVMContext,
     intrinsics::Intrinsic,
     module::Module,
-    types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, PointerType, StructType},
+    types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, IntType, PointerType, StructType},
     values::{
         BasicMetadataValueEnum, BasicValueEnum, FloatValue, FunctionValue, IntValue, PointerValue,
     },
-    AddressSpace, FloatPredicate, IntPredicate,
+    AddressSpace, AtomicOrdering, AtomicRMWBinOp, FloatPredicate, IntPredicate,
 };
 pub use llvm_sys;
 use module::*;
 use wasmparser::{
     BlockType, BrTable, Export, ExternalKind, FuncType, Global, GlobalType, HeapType, Ieee32,
-    Ieee64, LocalsReader, MemArg, MemoryType, Operator, OperatorsReader, RefType, Table, TableType,
-    ValType, VisitOperator,
+    Ieee64, LocalsReader, MemArg, MemoryType, Operator, OperatorsReader, Ordering, RefType, Table,
+    TableType, ValType, VisitOperator,
 };
 
 #[derive(Debug, Default)]
 pub struct Builtin<'ctx> {
-    wasm_trap: OnceCell<FunctionValue<'ctx>>,
-    wasm_type_check: OnceCell<FunctionValue<'ctx>>,
-    wasm_memory_grow: OnceCell<FunctionValue<'ctx>>,
+    trap: OnceCell<FunctionValue<'ctx>>,
+    type_check: OnceCell<FunctionValue<'ctx>>,
+    memory_init: OnceCell<FunctionValue<'ctx>>,
+    memory_grow: OnceCell<FunctionValue<'ctx>>,
+    table_init: OnceCell<FunctionValue<'ctx>>,
+    atomic_notify: OnceCell<FunctionValue<'ctx>>,
+    atomic_wait32: OnceCell<FunctionValue<'ctx>>,
+    atomic_wait64: OnceCell<FunctionValue<'ctx>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -81,6 +86,9 @@ struct VMContext<'ctx> {
     globals: Vec<AOTGlobal>,
     import_funcs: Vec<ImportFunc<'ctx>>,
     tables: Vec<AOTTable>,
+    elems_count: u32,
+    datas_count: u32,
+    dropmaps_index: u32,
     ty: StructType<'ctx>,
     funcref: StructType<'ctx>,
     /// * export: `unsafe extern "C-unwind" fn(*mut VMFuncRef, *mut ValRaw)`
@@ -109,6 +117,9 @@ impl<'ctx> VMContext<'ctx> {
             globals: vec![],
             import_funcs: vec![],
             tables: vec![],
+            elems_count: 0,
+            datas_count: 0,
+            dropmaps_index: 0,
             ty: ctx.opaque_struct_type("Store"),
             funcref: ctx.opaque_struct_type("VMFuncRef"),
             array_call_trampoline_ty,
@@ -119,7 +130,7 @@ impl<'ctx> VMContext<'ctx> {
             check_divided_by_zero: opt.check_divided_by_zero,
             pointer_width: opt.pointer_width,
             softmmu_pte_size: opt.softmmu_pte_size,
-            fastfp: opt.fastfp
+            fastfp: opt.fastfp,
         }
     }
 }
@@ -722,6 +733,12 @@ impl<'ctx> ModuleContext<'ctx> {
                 table.len_ptr = u32::MAX;
             }
         }
+
+        let dropmaps_len = self.vmctx.elems_count + self.vmctx.datas_count;
+        let dropmaps_size = dropmaps_len / 8;
+        self.vmctx.dropmaps_index =
+            builder.add(self.ctx.i8_type().array_type(dropmaps_size).into());
+
         if self.vmctx.memory_mode == MemoryMode::SoftMMU {
             if let Some(mem) = &mut self.vmctx.memory {
                 let ty = match self.vmctx.softmmu_pte_size {
@@ -1089,7 +1106,7 @@ impl<'ctx> ModuleContext<'ctx> {
     }
 
     pub(crate) fn build_trap(&mut self, val: TrapEnum) -> Result<()> {
-        let trap = *self.builtins.wasm_trap.get_or_init(|| {
+        let trap = *self.builtins.trap.get_or_init(|| {
             let ty = self
                 .ctx
                 .void_type()
@@ -1234,8 +1251,7 @@ impl<'ctx> ModuleContext<'ctx> {
                     .get_last_instruction()
                     .context("last inst")?;
                 inst.set_alignment(4).unwrap();
-                inst.set_atomic_ordering(inkwell::AtomicOrdering::Acquire)
-                    .unwrap();
+                inst.set_atomic_ordering(AtomicOrdering::Acquire).unwrap();
             }
             Ok(val)
         } else {
@@ -1496,15 +1512,13 @@ impl<'ctx> ModuleContext<'ctx> {
 
     pub(crate) fn get_wasm_type_check(&mut self) -> FunctionValue<'ctx> {
         // fn wa2x_type_check(vmctx: *const VMContext, type_index: i32, func: *const FuncRef)
-        *self.builtins.wasm_type_check.get_or_init(|| {
-            let ty = self.ctx.void_type().fn_type(
-                &[
-                    self.ptr_ty().into(),
-                    self.ctx.i32_type().into(),
-                    self.ptr_ty().into(),
-                ],
-                false,
-            );
+        *self.builtins.type_check.get_or_init(|| {
+            let ty = [
+                self.ptr_ty().into(),
+                self.ctx.i32_type().into(),
+                self.ptr_ty().into(),
+            ];
+            let ty = self.ctx.void_type().fn_type(&ty, false);
             self.module.add_function(
                 "wa2x_type_check",
                 ty,
@@ -1513,10 +1527,23 @@ impl<'ctx> ModuleContext<'ctx> {
         })
     }
 
+    pub(crate) fn get_wasm_memory_init(&mut self) -> FunctionValue<'ctx> {
+        // fn wa2x_memory_init(vmctx: *const VMContext, data_index: u32)
+        *self.builtins.memory_init.get_or_init(|| {
+            let ty = [self.ptr_ty().into(), self.ctx.i32_type().into()];
+            let ty = self.ctx.void_type().fn_type(&ty, false);
+            self.module.add_function(
+                "wa2x_memory_init",
+                ty,
+                Some(inkwell::module::Linkage::External),
+            )
+        })
+    }
+
     pub(crate) fn get_wasm_memory_grow(&mut self) -> FunctionValue<'ctx> {
-        *self.builtins.wasm_memory_grow.get_or_init(|| {
-            let ret = self.ctx.i32_type();
-            let ty = ret.fn_type(&[self.ptr_ty().into(), self.ctx.i32_type().into()], false);
+        *self.builtins.memory_grow.get_or_init(|| {
+            let ty = [self.ptr_ty().into(), self.ctx.i32_type().into()];
+            let ty = self.ctx.i32_type().fn_type(&ty, false);
             self.module.add_function(
                 "wa2x_memory_grow",
                 ty,
@@ -1583,6 +1610,185 @@ impl<'ctx> ModuleContext<'ctx> {
         self.trap_if(is_overflow, TrapEnum::IntegerOverflow)?;
         Ok(())
     }
+
+    fn set_last_instruction_atomic(&mut self, ordering: AtomicOrdering) -> Result<()> {
+        self.last_block()
+            .get_last_instruction()
+            .context("last inst")?
+            .set_atomic_ordering(ordering)
+            .unwrap();
+        self.last_block()
+            .get_last_instruction()
+            .context("last inst")?
+            .set_volatile(true)
+            .unwrap();
+        Ok(())
+    }
+
+    fn build_atomic_rmw(
+        &mut self,
+        memarg: &MemArg,
+        op: AtomicRMWBinOp,
+        is64bit: bool,
+        size: u32,
+        ty: IntType<'ctx>,
+    ) -> Result<()> {
+        let need_resize = if is64bit { size != 8 } else { size != 4 };
+        let value = self.frame_pop().context("atomic.rmw.value")?;
+        let mut value = if is64bit {
+            value.get_i64()?
+        } else {
+            value.get_i32()?
+        };
+        if need_resize {
+            value = self
+                .builder
+                .build_int_truncate(value, ty, "atomic.rmw.value.truncate")?;
+        }
+        let ptr = self.get_memory_ptr(memarg, size, "atomic.rmw.ptr")?;
+        let mut res =
+            self.builder
+                .build_atomicrmw(op, ptr, value, AtomicOrdering::SequentiallyConsistent)?;
+        if need_resize {
+            let ty = if is64bit {
+                self.ctx.i64_type()
+            } else {
+                self.ctx.i32_type()
+            };
+            res = self
+                .builder
+                .build_int_z_extend(res, ty, "atomic.rmw.z_extend")?;
+        }
+        if is64bit {
+            self.frame_push(FrameValue::I64(res))
+        } else {
+            self.frame_push(FrameValue::I32(res))
+        }
+        self.last_block()
+            .get_last_instruction()
+            .context("last inst")?
+            .set_volatile(true)
+            .unwrap();
+        Ok(())
+    }
+
+    fn build_atomic_cmpxchg(
+        &mut self,
+        memarg: &MemArg,
+        is64bit: bool,
+        size: u32,
+        ty: IntType<'ctx>,
+    ) -> Result<()> {
+        let need_resize = if is64bit { size != 8 } else { size != 4 };
+        let replacement = self.frame_pop().context("atomic.cmpxchg.replacement")?;
+        let mut replacement = if is64bit {
+            replacement.get_i64()?
+        } else {
+            replacement.get_i32()?
+        };
+        let expected = self.frame_pop().context("atomic.cmpxchg.expected")?;
+        let mut expected = if is64bit {
+            expected.get_i64()?
+        } else {
+            expected.get_i32()?
+        };
+        if need_resize {
+            replacement = self.builder.build_int_truncate(
+                replacement,
+                ty,
+                "atomic.cmpxchg.replacement.truncate",
+            )?;
+            expected = self.builder.build_int_truncate(
+                expected,
+                ty,
+                "atomic.cmpxchg.expected.truncate",
+            )?;
+        }
+        let ptr = self.get_memory_ptr(memarg, size, "atomic.rmw.ptr")?;
+        let res = self.builder.build_cmpxchg(
+            ptr,
+            expected,
+            replacement,
+            AtomicOrdering::SequentiallyConsistent,
+            AtomicOrdering::SequentiallyConsistent,
+        )?;
+        // struct is { loaded: i32, equal: i1 }
+        let mut res = self
+            .builder
+            .build_extract_value(res, 0, "atomic.rmw.loaded")?
+            .into_int_value();
+        if need_resize {
+            let ty = if is64bit {
+                self.ctx.i64_type()
+            } else {
+                self.ctx.i32_type()
+            };
+            res = self
+                .builder
+                .build_int_z_extend(res, ty, "atomic.rmw.z_extend")?;
+        }
+        if is64bit {
+            self.frame_push(FrameValue::I64(res))
+        } else {
+            self.frame_push(FrameValue::I32(res))
+        }
+        self.last_block()
+            .get_last_instruction()
+            .context("last inst")?
+            .set_volatile(true)
+            .unwrap();
+        Ok(())
+    }
+
+    fn build_global_atomic_rmw(
+        &mut self,
+        op: AtomicRMWBinOp,
+        ordering: Ordering,
+        global_index: u32,
+    ) -> Result<()> {
+        let value = self.frame_pop().context("atomic.rmw.value")?;
+        match self
+            .vmctx
+            .globals
+            .get(global_index as usize)
+            .context("global.atomic.rmw")?
+        {
+            AOTGlobal::Const(_) => {
+                bail!("global.atomic.rmw on const global {}", global_index)
+            }
+            AOTGlobal::Mut(g) | AOTGlobal::ConstImport(g) => {
+                let mut ptr =
+                    self.build_get_current_vmctx(g.index, &format!("global{}_ptr", global_index))?;
+                let ty = g.ty;
+                let value = match ty {
+                    ValType::I32 => value.get_i32()?,
+                    ValType::I64 => value.get_i64()?,
+                    _ => bail!("unsupported type for global.atomic.rmw: {:?}", ty),
+                };
+                if g.indirect {
+                    ptr = self
+                        .builder
+                        .build_load(
+                            self.ptr_ty(),
+                            ptr,
+                            &format!("global{}_export_ptr", global_index),
+                        )?
+                        .into_pointer_value();
+                }
+                let ordering = match ordering {
+                    Ordering::AcqRel => AtomicOrdering::AcquireRelease,
+                    Ordering::SeqCst => AtomicOrdering::SequentiallyConsistent,
+                };
+                let val = self.builder.build_atomicrmw(op, ptr, value, ordering)?;
+                match ty {
+                    ValType::I32 => self.frame_push(FrameValue::I32(val)),
+                    ValType::I64 => self.frame_push(FrameValue::I64(val)),
+                    _ => unreachable!(),
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 macro_rules! define_unimplemented {
@@ -1591,39 +1797,15 @@ macro_rules! define_unimplemented {
     (@sign_extension $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
     (@saturating_float_to_int $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
     (@bulk_memory $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
-    (@tail_call $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
-        fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
-            bail!("unimplemented phase 4 proposal: Tail call, op: {}", stringify!($op))
-        }
-    };
-    (@function_references $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
-        fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
-            bail!("unimplemented phase 4 proposal: Typed Function references, op: {}", stringify!($op))
-        }
-    };
+    (@tail_call $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
+    (@function_references $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
+    (@threads $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
+    (@shared_everything_threads $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
+    (@simd $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
+    (@relaxed_simd $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
     (@gc $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
         fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
             bail!("unimplemented phase 4 proposal: Garbage collection, op: {}", stringify!($op))
-        }
-    };
-    (@threads $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
-        fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
-            bail!("unimplemented phase 4 proposal: Threads, op: {}", stringify!($op))
-        }
-    };
-    (@shared_everything_threads $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
-        fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
-            bail!("unimplemented phase 1 proposal: shared everything threads, op: {}", stringify!($op))
-        }
-    };
-    (@simd $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
-        fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
-            bail!("unimplemented wasm 2.0 features: simd, op: {}", stringify!($op))
-        }
-    };
-    (@relaxed_simd $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
-        fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
-            bail!("unimplemented phase 4 proposal: Relaxed SIMD, op: {}", stringify!($op))
         }
     };
     (@exceptions $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
@@ -1772,6 +1954,8 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         Ok(())
     }
 
+    // TODO: insert exceptions proposal here
+
     fn visit_end(&mut self) -> Self::Output {
         let inst = self.current_mut().exit_block()?;
         match inst {
@@ -1913,7 +2097,6 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_call_indirect(&mut self, type_index: u32, table_index: u32) -> Self::Output {
         let val = self.frame_pop().context("call_indirect")?.get_i32()?;
-        // FIXME: what's table_byte
         let vmctx = self.get_current_vmctx_ptr()?;
         let table_index = table_index as usize;
         ensure!(
@@ -2081,6 +2264,16 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             }
         }
         Ok(())
+    }
+
+    // TODO: return_call
+    fn visit_return_call(&mut self, function_index: u32) -> Self::Output {
+        todo!("tail call")
+    }
+
+    // TODO: return_call_indirect
+    fn visit_return_call_indirect(&mut self, type_index: u32, table_index: u32) -> Self::Output {
+        todo!("return_call_indirect")
     }
 
     // 2.4.4. Parametric Instructions
@@ -2611,16 +2804,20 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // 4.4.2. Reference Instructions
 
     // wasm 2.0 reference_types
-    fn visit_ref_null(&mut self, _hty: HeapType) -> Self::Output {
+    // TODO: ref.null
+    fn visit_ref_null(&mut self, hty: HeapType) -> Self::Output {
+        ensure!(matches!(hty, HeapType::Func), "only support Func");
         todo!("ref")
     }
 
     // wasm 2.0 reference_types
+    // TODO: ref.is_null
     fn visit_ref_is_null(&mut self) -> Self::Output {
         todo!("ref")
     }
 
     // wasm 2.0 reference_types
+    // TODO: ref.func
     fn visit_ref_func(&mut self, _function_index: u32) -> Self::Output {
         todo!("ref")
     }
@@ -4235,17 +4432,26 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // 2.4.7. Memory Instructions
 
     // wasm 2.0 bulk-memory-operations. required by LLVM !
-    fn visit_memory_init(&mut self, _data_index: u32, _mem: u32) -> Self::Output {
+    // TODO: memory.init
+    fn visit_memory_init(&mut self, data_index: u32, mem: u32) -> Self::Output {
+        ensure!(mem == 0, "multi memory is not supported");
+        let len = self.frame_pop().context("memory.init")?.get_i32()?;
+        let src_offset = self.frame_pop().context("memory.init")?.get_i32()?;
+        let dst_offset = self.frame_pop().context("memory.init")?.get_i32()?;
         todo!()
     }
 
     // wasm 2.0 bulk-memory-operations. required by LLVM !
+    // can call multiple times on same segments
+    // TODO: data.drop
     fn visit_data_drop(&mut self, _data_index: u32) -> Self::Output {
         todo!()
     }
 
     // wasm 2.0 bulk-memory-operations. required by LLVM !
-    fn visit_memory_copy(&mut self, _dst_mem: u32, _src_mem: u32) -> Self::Output {
+    fn visit_memory_copy(&mut self, dst_mem: u32, src_mem: u32) -> Self::Output {
+        ensure!(dst_mem == 0, "multi memory is not supported");
+        ensure!(src_mem == 0, "multi memory is not supported");
         let size = self.frame_pop().context("memory.copy.size")?.get_i32()?;
         let src = self.frame_pop().context("memory.src")?.get_i32()?;
         let dst = self.frame_pop().context("memory.copy.dst")?.get_i32()?;
@@ -4259,7 +4465,6 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let dst64 =
             self.builder
                 .build_int_z_extend(dst, self.ctx.i64_type(), "memory.copy.dst64")?;
-        // check
         if self.vmctx.memory_mode == MemoryMode::Branch {
             let memory_size = self.get_memory_size64()?;
             let src_end = self
@@ -4335,42 +4540,1540 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // 2.4.6. Table Instructions
 
     // wasm 2.0 bulk-memory-operations.
+    // TODO: table.init
     fn visit_table_init(&mut self, _elem_index: u32, _table: u32) -> Self::Output {
         todo!()
     }
 
     // wasm 2.0 bulk-memory-operations.
+    // TODO: elem.drop
     fn visit_elem_drop(&mut self, _elem_index: u32) -> Self::Output {
         todo!()
     }
 
     // wasm 2.0 bulk-memory-operations.
+    // TODO: table.copy
     fn visit_table_copy(&mut self, _dst_table: u32, _src_table: u32) -> Self::Output {
         todo!()
     }
 
     // wasm 2.0 reference-types
+    // TODO: table.fill
     fn visit_table_fill(&mut self, _table: u32) -> Self::Output {
         todo!()
     }
 
     // wasm 2.0 reference-types
+    // TODO: table.get
     fn visit_table_get(&mut self, _table: u32) -> Self::Output {
         todo!()
     }
 
     // wasm 2.0 reference-types
+    // TODO: table.set
     fn visit_table_set(&mut self, _table: u32) -> Self::Output {
         todo!()
     }
 
     // wasm 2.0 reference-types
+    // TODO: table.grow
     fn visit_table_grow(&mut self, _table: u32) -> Self::Output {
         todo!()
     }
 
     // wasm 2.0 reference-types
+    // TODO: table.size
     fn visit_table_size(&mut self, _table: u32) -> Self::Output {
+        todo!()
+    }
+
+    // typed function references
+    // TODO: call_ref
+    fn visit_call_ref(&mut self, type_index: u32) -> Self::Output {
+        todo!()
+    }
+
+    // typed function references + tail call
+    // TODO: return_call_ref
+    fn visit_return_call_ref(&mut self, type_index: u32) -> Self::Output {
+        todo!()
+    }
+
+    // typed function references
+    // TODO: ref.as_non_null
+    fn visit_ref_as_non_null(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    // typed function references
+    // TODO: br_on_null
+    fn visit_br_on_null(&mut self, relative_depth: u32) -> Self::Output {
+        todo!()
+    }
+
+    // typed function references
+    // TODO: br_on_non_null
+    fn visit_br_on_non_null(&mut self, relative_depth: u32) -> Self::Output {
+        todo!()
+    }
+
+    // threads proposal
+    // TODO: atomic.notify
+    // those need syscall: https://github.com/m-ou-se/atomic-wait
+    fn visit_memory_atomic_notify(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    // TODO: atomic.wait32
+    fn visit_memory_atomic_wait32(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    // TODO: atomic.wait64
+    fn visit_memory_atomic_wait64(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_atomic_fence(&mut self) -> Self::Output {
+        self.builder
+            .build_fence(AtomicOrdering::SequentiallyConsistent, 0, "")?;
+        Ok(())
+    }
+
+    fn visit_i32_atomic_load(&mut self, memarg: MemArg) -> Self::Output {
+        self.visit_i32_load(memarg)?;
+        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
+        Ok(())
+    }
+
+    fn visit_i64_atomic_load(&mut self, memarg: MemArg) -> Self::Output {
+        self.visit_i64_load(memarg)?;
+        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
+        Ok(())
+    }
+
+    fn visit_i32_atomic_load8_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.visit_i32_load8_u(memarg)?;
+        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
+        Ok(())
+    }
+
+    fn visit_i32_atomic_load16_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.visit_i32_load16_u(memarg)?;
+        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
+        Ok(())
+    }
+
+    fn visit_i64_atomic_load8_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.visit_i64_load8_u(memarg)?;
+        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
+        Ok(())
+    }
+
+    fn visit_i64_atomic_load16_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.visit_i64_load16_u(memarg)?;
+        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
+        Ok(())
+    }
+
+    fn visit_i64_atomic_load32_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.visit_i64_load32_u(memarg)?;
+        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
+        Ok(())
+    }
+
+    fn visit_i32_atomic_store(&mut self, memarg: MemArg) -> Self::Output {
+        self.visit_i32_store(memarg)?;
+        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
+        Ok(())
+    }
+
+    fn visit_i64_atomic_store(&mut self, memarg: MemArg) -> Self::Output {
+        self.visit_i32_store(memarg)?;
+        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
+        Ok(())
+    }
+
+    fn visit_i32_atomic_store8(&mut self, memarg: MemArg) -> Self::Output {
+        self.visit_i32_store8(memarg)?;
+        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
+        Ok(())
+    }
+
+    fn visit_i32_atomic_store16(&mut self, memarg: MemArg) -> Self::Output {
+        self.visit_i32_store16(memarg)?;
+        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
+        Ok(())
+    }
+
+    fn visit_i64_atomic_store8(&mut self, memarg: MemArg) -> Self::Output {
+        self.visit_i64_store8(memarg)?;
+        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
+        Ok(())
+    }
+
+    fn visit_i64_atomic_store16(&mut self, memarg: MemArg) -> Self::Output {
+        self.visit_i64_store16(memarg)?;
+        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
+        Ok(())
+    }
+
+    fn visit_i64_atomic_store32(&mut self, memarg: MemArg) -> Self::Output {
+        self.visit_i64_store32(memarg)?;
+        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
+        Ok(())
+    }
+
+    fn visit_i32_atomic_rmw_add(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Add, false, 4, self.ctx.i32_type())
+    }
+
+    fn visit_i64_atomic_rmw_add(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Add, true, 8, self.ctx.i64_type())
+    }
+
+    fn visit_i32_atomic_rmw8_add_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Add, false, 1, self.ctx.i8_type())
+    }
+
+    fn visit_i32_atomic_rmw16_add_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Add, false, 2, self.ctx.i16_type())
+    }
+
+    fn visit_i64_atomic_rmw8_add_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Add, true, 1, self.ctx.i8_type())
+    }
+
+    fn visit_i64_atomic_rmw16_add_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Add, true, 2, self.ctx.i16_type())
+    }
+
+    fn visit_i64_atomic_rmw32_add_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Add, true, 4, self.ctx.i32_type())
+    }
+
+    fn visit_i32_atomic_rmw_sub(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Sub, false, 4, self.ctx.i32_type())
+    }
+
+    fn visit_i64_atomic_rmw_sub(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Sub, true, 8, self.ctx.i64_type())
+    }
+
+    fn visit_i32_atomic_rmw8_sub_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Sub, false, 1, self.ctx.i8_type())
+    }
+
+    fn visit_i32_atomic_rmw16_sub_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Sub, false, 2, self.ctx.i16_type())
+    }
+
+    fn visit_i64_atomic_rmw8_sub_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Sub, true, 1, self.ctx.i8_type())
+    }
+
+    fn visit_i64_atomic_rmw16_sub_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Sub, true, 2, self.ctx.i16_type())
+    }
+
+    fn visit_i64_atomic_rmw32_sub_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Sub, true, 4, self.ctx.i32_type())
+    }
+
+    fn visit_i32_atomic_rmw_and(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::And, false, 4, self.ctx.i32_type())
+    }
+
+    fn visit_i64_atomic_rmw_and(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::And, true, 8, self.ctx.i64_type())
+    }
+
+    fn visit_i32_atomic_rmw8_and_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::And, false, 1, self.ctx.i8_type())
+    }
+
+    fn visit_i32_atomic_rmw16_and_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::And, false, 2, self.ctx.i16_type())
+    }
+
+    fn visit_i64_atomic_rmw8_and_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::And, true, 1, self.ctx.i8_type())
+    }
+
+    fn visit_i64_atomic_rmw16_and_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::And, true, 2, self.ctx.i16_type())
+    }
+
+    fn visit_i64_atomic_rmw32_and_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::And, true, 4, self.ctx.i32_type())
+    }
+
+    fn visit_i32_atomic_rmw_or(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Or, false, 4, self.ctx.i32_type())
+    }
+
+    fn visit_i64_atomic_rmw_or(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Or, true, 8, self.ctx.i64_type())
+    }
+
+    fn visit_i32_atomic_rmw8_or_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Or, false, 1, self.ctx.i8_type())
+    }
+
+    fn visit_i32_atomic_rmw16_or_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Or, false, 2, self.ctx.i16_type())
+    }
+
+    fn visit_i64_atomic_rmw8_or_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Or, true, 1, self.ctx.i8_type())
+    }
+
+    fn visit_i64_atomic_rmw16_or_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Or, true, 2, self.ctx.i16_type())
+    }
+
+    fn visit_i64_atomic_rmw32_or_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Or, true, 4, self.ctx.i32_type())
+    }
+
+    fn visit_i32_atomic_rmw_xor(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Xor, false, 4, self.ctx.i32_type())
+    }
+
+    fn visit_i64_atomic_rmw_xor(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Xor, true, 8, self.ctx.i64_type())
+    }
+
+    fn visit_i32_atomic_rmw8_xor_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Xor, false, 1, self.ctx.i8_type())
+    }
+
+    fn visit_i32_atomic_rmw16_xor_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Xor, false, 2, self.ctx.i16_type())
+    }
+
+    fn visit_i64_atomic_rmw8_xor_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Xor, true, 1, self.ctx.i8_type())
+    }
+
+    fn visit_i64_atomic_rmw16_xor_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Xor, true, 2, self.ctx.i16_type())
+    }
+
+    fn visit_i64_atomic_rmw32_xor_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Xor, true, 4, self.ctx.i32_type())
+    }
+
+    fn visit_i32_atomic_rmw_xchg(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Xchg, false, 4, self.ctx.i32_type())
+    }
+
+    fn visit_i64_atomic_rmw_xchg(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Xchg, true, 8, self.ctx.i64_type())
+    }
+
+    fn visit_i32_atomic_rmw8_xchg_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Xchg, false, 1, self.ctx.i8_type())
+    }
+
+    fn visit_i32_atomic_rmw16_xchg_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Xchg, false, 2, self.ctx.i16_type())
+    }
+
+    fn visit_i64_atomic_rmw8_xchg_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Xchg, true, 1, self.ctx.i8_type())
+    }
+
+    fn visit_i64_atomic_rmw16_xchg_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Xchg, true, 2, self.ctx.i16_type())
+    }
+
+    fn visit_i64_atomic_rmw32_xchg_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_rmw(&memarg, AtomicRMWBinOp::Xchg, true, 4, self.ctx.i32_type())
+    }
+
+    fn visit_i32_atomic_rmw_cmpxchg(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_cmpxchg(&memarg, false, 4, self.ctx.i32_type())
+    }
+
+    fn visit_i64_atomic_rmw_cmpxchg(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_cmpxchg(&memarg, true, 8, self.ctx.i64_type())
+    }
+
+    fn visit_i32_atomic_rmw8_cmpxchg_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_cmpxchg(&memarg, false, 1, self.ctx.i8_type())
+    }
+
+    fn visit_i32_atomic_rmw16_cmpxchg_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_cmpxchg(&memarg, false, 2, self.ctx.i16_type())
+    }
+
+    fn visit_i64_atomic_rmw8_cmpxchg_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_cmpxchg(&memarg, true, 1, self.ctx.i8_type())
+    }
+
+    fn visit_i64_atomic_rmw16_cmpxchg_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_cmpxchg(&memarg, true, 2, self.ctx.i16_type())
+    }
+
+    fn visit_i64_atomic_rmw32_cmpxchg_u(&mut self, memarg: MemArg) -> Self::Output {
+        self.build_atomic_cmpxchg(&memarg, true, 4, self.ctx.i32_type())
+    }
+
+    // shared-everything threads proposal
+    fn visit_global_atomic_get(&mut self, ordering: Ordering, global_index: u32) -> Self::Output {
+        self.visit_global_get(global_index)?;
+        let ordering = match ordering {
+            Ordering::AcqRel => AtomicOrdering::AcquireRelease,
+            Ordering::SeqCst => AtomicOrdering::SequentiallyConsistent,
+        };
+        self.set_last_instruction_atomic(ordering)?;
+        Ok(())
+    }
+
+    fn visit_global_atomic_set(&mut self, ordering: Ordering, global_index: u32) -> Self::Output {
+        self.visit_global_set(global_index)?;
+        let ordering = match ordering {
+            Ordering::AcqRel => AtomicOrdering::AcquireRelease,
+            Ordering::SeqCst => AtomicOrdering::SequentiallyConsistent,
+        };
+        self.set_last_instruction_atomic(ordering)?;
+        Ok(())
+    }
+
+    fn visit_global_atomic_rmw_add(
+        &mut self,
+        ordering: Ordering,
+        global_index: u32,
+    ) -> Self::Output {
+        self.build_global_atomic_rmw(AtomicRMWBinOp::Add, ordering, global_index)
+    }
+
+    fn visit_global_atomic_rmw_sub(
+        &mut self,
+        ordering: Ordering,
+        global_index: u32,
+    ) -> Self::Output {
+        self.build_global_atomic_rmw(AtomicRMWBinOp::Sub, ordering, global_index)
+    }
+
+    fn visit_global_atomic_rmw_and(
+        &mut self,
+        ordering: Ordering,
+        global_index: u32,
+    ) -> Self::Output {
+        self.build_global_atomic_rmw(AtomicRMWBinOp::And, ordering, global_index)
+    }
+
+    fn visit_global_atomic_rmw_or(
+        &mut self,
+        ordering: Ordering,
+        global_index: u32,
+    ) -> Self::Output {
+        self.build_global_atomic_rmw(AtomicRMWBinOp::Or, ordering, global_index)
+    }
+
+    fn visit_global_atomic_rmw_xor(
+        &mut self,
+        ordering: Ordering,
+        global_index: u32,
+    ) -> Self::Output {
+        self.build_global_atomic_rmw(AtomicRMWBinOp::Xor, ordering, global_index)
+    }
+
+    fn visit_global_atomic_rmw_xchg(
+        &mut self,
+        ordering: Ordering,
+        global_index: u32,
+    ) -> Self::Output {
+        self.build_global_atomic_rmw(AtomicRMWBinOp::Xchg, ordering, global_index)
+    }
+
+    fn visit_global_atomic_rmw_cmpxchg(
+        &mut self,
+        ordering: Ordering,
+        global_index: u32,
+    ) -> Self::Output {
+        let replacement = self.frame_pop().context("atomic.cmpxchg.replacement")?;
+        let expected = self.frame_pop().context("atomic.cmpxchg.expected")?;
+        match self
+            .vmctx
+            .globals
+            .get(global_index as usize)
+            .context("global.atomic.cmpxchg")?
+        {
+            AOTGlobal::Const(_) => {
+                bail!("global.atomic.cmpxchg on const global {}", global_index)
+            }
+            AOTGlobal::Mut(g) | AOTGlobal::ConstImport(g) => {
+                let mut ptr =
+                    self.build_get_current_vmctx(g.index, &format!("global{}_ptr", global_index))?;
+                let ty = g.ty;
+                let replacement = match ty {
+                    ValType::I32 => replacement.get_i32()?,
+                    ValType::I64 => replacement.get_i64()?,
+                    _ => bail!("unsupported type for global.atomic.cmpxchg: {:?}", ty),
+                };
+                let expected = match ty {
+                    ValType::I32 => expected.get_i32()?,
+                    ValType::I64 => expected.get_i64()?,
+                    _ => bail!("unsupported type for global.atomic.cmpxchg: {:?}", ty),
+                };
+                if g.indirect {
+                    ptr = self
+                        .builder
+                        .build_load(
+                            self.ptr_ty(),
+                            ptr,
+                            &format!("global{}_export_ptr", global_index),
+                        )?
+                        .into_pointer_value();
+                }
+                let ordering = match ordering {
+                    Ordering::AcqRel => AtomicOrdering::AcquireRelease,
+                    Ordering::SeqCst => AtomicOrdering::SequentiallyConsistent,
+                };
+                let res =
+                    self.builder
+                        .build_cmpxchg(ptr, expected, replacement, ordering, ordering)?;
+                // struct is { loaded: i32, equal: i1 }
+                let res = self
+                    .builder
+                    .build_extract_value(res, 0, "atomic.rmw.loaded")?
+                    .into_int_value();
+                match ty {
+                    ValType::I32 => self.frame_push(FrameValue::I32(res)),
+                    ValType::I64 => self.frame_push(FrameValue::I64(res)),
+                    _ => unreachable!(),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // SIMD
+    fn visit_v128_load(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_load8x8_s(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_load8x8_u(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_load16x4_s(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_load16x4_u(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_load32x2_s(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_load32x2_u(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_load8_splat(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_load16_splat(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_load32_splat(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_load64_splat(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_load32_zero(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_load64_zero(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_store(&mut self, memarg: MemArg) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_load8_lane(&mut self, memarg: MemArg, lane: u8) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_load16_lane(&mut self, memarg: MemArg, lane: u8) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_load32_lane(&mut self, memarg: MemArg, lane: u8) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_load64_lane(&mut self, memarg: MemArg, lane: u8) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_store8_lane(&mut self, memarg: MemArg, lane: u8) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_store16_lane(&mut self, memarg: MemArg, lane: u8) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_store32_lane(&mut self, memarg: MemArg, lane: u8) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_store64_lane(&mut self, memarg: MemArg, lane: u8) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_const(&mut self, value: wasmparser::V128) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_shuffle(&mut self, lanes: [u8; 16]) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_extract_lane_s(&mut self, lane: u8) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_extract_lane_u(&mut self, lane: u8) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_replace_lane(&mut self, lane: u8) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_extract_lane_s(&mut self, lane: u8) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_extract_lane_u(&mut self, lane: u8) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_replace_lane(&mut self, lane: u8) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_extract_lane(&mut self, lane: u8) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_replace_lane(&mut self, lane: u8) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_extract_lane(&mut self, lane: u8) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_replace_lane(&mut self, lane: u8) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_extract_lane(&mut self, lane: u8) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_replace_lane(&mut self, lane: u8) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_extract_lane(&mut self, lane: u8) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_replace_lane(&mut self, lane: u8) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_swizzle(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_splat(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_splat(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_splat(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_splat(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_splat(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_splat(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_eq(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_ne(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_lt_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_lt_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_gt_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_gt_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_le_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_le_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_ge_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_ge_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_eq(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_ne(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_lt_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_lt_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_gt_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_gt_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_le_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_le_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_ge_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_ge_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_eq(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_ne(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_lt_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_lt_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_gt_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_gt_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_le_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_le_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_ge_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_ge_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_eq(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_ne(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_lt_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_gt_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_le_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_ge_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_eq(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_ne(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_lt(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_gt(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_le(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_ge(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_eq(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_ne(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_lt(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_gt(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_le(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_ge(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_not(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_and(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_andnot(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_or(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_xor(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_bitselect(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_v128_any_true(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_abs(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_neg(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_popcnt(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_all_true(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_bitmask(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_narrow_i16x8_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_narrow_i16x8_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_shl(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_shr_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_shr_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_add(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_add_sat_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_add_sat_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_sub(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_sub_sat_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_sub_sat_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_min_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_min_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_max_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_max_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_avgr_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_extadd_pairwise_i8x16_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_extadd_pairwise_i8x16_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_abs(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_neg(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_q15mulr_sat_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_all_true(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_bitmask(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_narrow_i32x4_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_narrow_i32x4_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_extend_low_i8x16_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_extend_high_i8x16_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_extend_low_i8x16_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_extend_high_i8x16_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_shl(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_shr_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_shr_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_add(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_add_sat_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_add_sat_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_sub(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_sub_sat_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_sub_sat_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_mul(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_min_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_min_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_max_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_max_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_avgr_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_extmul_low_i8x16_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_extmul_high_i8x16_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_extmul_low_i8x16_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_extmul_high_i8x16_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_extadd_pairwise_i16x8_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_extadd_pairwise_i16x8_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_abs(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_neg(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_all_true(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_bitmask(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_extend_low_i16x8_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_extend_high_i16x8_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_extend_low_i16x8_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_extend_high_i16x8_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_shl(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_shr_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_shr_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_add(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_sub(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_mul(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_min_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_min_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_max_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_max_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_dot_i16x8_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_extmul_low_i16x8_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_extmul_high_i16x8_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_extmul_low_i16x8_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_extmul_high_i16x8_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_abs(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_neg(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_all_true(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_bitmask(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_extend_low_i32x4_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_extend_high_i32x4_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_extend_low_i32x4_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_extend_high_i32x4_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_shl(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_shr_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_shr_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_add(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_sub(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_mul(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_extmul_low_i32x4_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_extmul_high_i32x4_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_extmul_low_i32x4_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_extmul_high_i32x4_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_ceil(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_floor(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_trunc(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_nearest(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_abs(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_neg(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_sqrt(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_add(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_sub(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_mul(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_div(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_min(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_max(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_pmin(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_pmax(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_ceil(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_floor(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_trunc(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_nearest(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_abs(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_neg(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_sqrt(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_add(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_sub(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_mul(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_div(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_min(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_max(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_pmin(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_pmax(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_trunc_sat_f32x4_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_trunc_sat_f32x4_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_convert_i32x4_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_convert_i32x4_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_trunc_sat_f64x2_s_zero(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_trunc_sat_f64x2_u_zero(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_convert_low_i32x4_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_convert_low_i32x4_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_demote_f64x2_zero(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_promote_low_f32x4(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    // Relaxed SIMD
+    fn visit_i8x16_relaxed_swizzle(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_relaxed_trunc_f32x4_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_relaxed_trunc_f32x4_u(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_relaxed_trunc_f64x2_s_zero(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_relaxed_trunc_f64x2_u_zero(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_relaxed_madd(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_relaxed_nmadd(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_relaxed_madd(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_relaxed_nmadd(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i8x16_relaxed_laneselect(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_relaxed_laneselect(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_relaxed_laneselect(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i64x2_relaxed_laneselect(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_relaxed_min(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f32x4_relaxed_max(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_relaxed_min(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_f64x2_relaxed_max(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_relaxed_q15mulr_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i16x8_relaxed_dot_i8x16_i7x16_s(&mut self) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_i32x4_relaxed_dot_i8x16_i7x16_add_s(&mut self) -> Self::Output {
         todo!()
     }
 }

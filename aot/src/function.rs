@@ -24,6 +24,10 @@ pub enum FrameValue<'ctx> {
     // Ref as value: post MVP reference-types
 }
 
+struct RefFunc {
+    index: Option<u32>
+}
+
 impl<'ctx> std::fmt::Debug for FrameValue<'ctx> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
