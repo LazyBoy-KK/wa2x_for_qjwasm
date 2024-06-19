@@ -5,7 +5,7 @@
 | item                        | pass | total | status                    |
 | --------------------------- | ---- | ----- | ------------------------- |
 | address.wast                | 232  | 260   | todo: trap check          |
-| align.wast                  | 156  | 156   | pass                      |
+| align.wast                  | 162  | 162   | pass                      |
 | binary-leb128.wast          | 91   | 91    | pass                      |
 | binary.wast                 | 112  | 112   | pass                      |
 | block.wast                  | 223  | 223   | pass                      |

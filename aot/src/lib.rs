@@ -33,7 +33,10 @@ use inkwell::{
     context::Context as LLVMContext,
     intrinsics::Intrinsic,
     module::Module,
-    types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, IntType, PointerType, StructType},
+    types::{
+        BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, IntType, PointerType,
+        StructType,
+    },
     values::{
         BasicMetadataValueEnum, BasicValueEnum, FloatValue, FunctionValue, IntValue, PointerValue,
     },
@@ -1611,6 +1614,81 @@ impl<'ctx> ModuleContext<'ctx> {
         Ok(())
     }
 
+    fn build_int_load(
+        &mut self,
+        memarg: &MemArg,
+        is64bit: bool,
+        size: u32,
+        ty: IntType<'ctx>,
+        sign: bool,
+        atomic: bool,
+    ) -> Result<()> {
+        let ptr = self.get_memory_ptr(&memarg, size, "load.ptr")?;
+        let mut val = self.builder.build_load(ty, ptr, "load")?.into_int_value();
+        let inst = self
+            .last_block()
+            .get_last_instruction()
+            .context("last inst")?;
+        inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
+        if atomic {
+            inst.set_atomic_ordering(AtomicOrdering::SequentiallyConsistent)
+                .unwrap();
+            inst.set_volatile(true).unwrap();
+        }
+        let need_resize = if is64bit { size != 8 } else { size != 4 };
+        if need_resize {
+            let newty = if is64bit {
+                self.ctx.i64_type()
+            } else {
+                self.ctx.i32_type()
+            };
+            if sign {
+                val = self
+                    .builder
+                    .build_int_s_extend(val, newty, "load.s_extend")?;
+            } else {
+                val = self
+                    .builder
+                    .build_int_z_extend(val, newty, "load.z_extend")?;
+            }
+        }
+        if is64bit {
+            self.frame_push(FrameValue::I64(val));
+        } else {
+            self.frame_push(FrameValue::I32(val));
+        };
+        Ok(())
+    }
+
+    fn build_int_store(
+        &mut self,
+        memarg: &MemArg,
+        is64bit: bool,
+        size: u32,
+        ty: IntType<'ctx>,
+        atomic: bool,
+    ) -> Result<()> {
+        let val = self.frame_pop().context("store.val")?;
+        let mut val = if is64bit {
+            val.get_i64()?
+        } else {
+            val.get_i32()?
+        };
+        let need_resize = if is64bit { size != 8 } else { size != 4 };
+        if need_resize {
+            val = self.builder.build_int_cast(val, ty, "store.cast")?;
+        }
+        let ptr = self.get_memory_ptr(&memarg, size, "store.ptr")?;
+        let inst = self.builder.build_store(ptr, val)?;
+        inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
+        if atomic {
+            inst.set_atomic_ordering(AtomicOrdering::SequentiallyConsistent)
+                .unwrap();
+            inst.set_volatile(true).unwrap();
+        }
+        Ok(())
+    }
+
     fn set_last_instruction_atomic(&mut self, ordering: AtomicOrdering) -> Result<()> {
         self.last_block()
             .get_last_instruction()
@@ -1649,6 +1727,11 @@ impl<'ctx> ModuleContext<'ctx> {
         let mut res =
             self.builder
                 .build_atomicrmw(op, ptr, value, AtomicOrdering::SequentiallyConsistent)?;
+        self.last_block()
+            .get_last_instruction()
+            .context("last inst")?
+            .set_volatile(true)
+            .unwrap();
         if need_resize {
             let ty = if is64bit {
                 self.ctx.i64_type()
@@ -1664,11 +1747,6 @@ impl<'ctx> ModuleContext<'ctx> {
         } else {
             self.frame_push(FrameValue::I32(res))
         }
-        self.last_block()
-            .get_last_instruction()
-            .context("last inst")?
-            .set_volatile(true)
-            .unwrap();
         Ok(())
     }
 
@@ -1712,6 +1790,11 @@ impl<'ctx> ModuleContext<'ctx> {
             AtomicOrdering::SequentiallyConsistent,
             AtomicOrdering::SequentiallyConsistent,
         )?;
+        self.last_block()
+            .get_last_instruction()
+            .context("last inst")?
+            .set_volatile(true)
+            .unwrap();
         // struct is { loaded: i32, equal: i1 }
         let mut res = self
             .builder
@@ -1732,11 +1815,6 @@ impl<'ctx> ModuleContext<'ctx> {
         } else {
             self.frame_push(FrameValue::I32(res))
         }
-        self.last_block()
-            .get_last_instruction()
-            .context("last inst")?
-            .set_volatile(true)
-            .unwrap();
         Ok(())
     }
 
@@ -2406,33 +2484,11 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     //    2.4.7. Memory Instructions
 
     fn visit_i32_load(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, 4, "i32.load.ptr")?;
-        let val = self
-            .builder
-            .build_load(self.ctx.i32_type(), ptr, "i32.load")?;
-        self.last_block()
-            .get_last_instruction()
-            .context("last inst")?
-            .set_alignment(2u32.pow(memarg.align as u32))
-            .unwrap();
-        let val = Self::basic_value_to_frame(val, ValType::I32)?;
-        self.frame_push(val);
-        Ok(())
+        self.build_int_load(&memarg, false, 4, self.ctx.i32_type(), false, false)
     }
 
     fn visit_i64_load(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, 8, "i64.load.ptr")?;
-        let val = self
-            .builder
-            .build_load(self.ctx.i64_type(), ptr, "i64.load")?;
-        self.last_block()
-            .get_last_instruction()
-            .context("last inst")?
-            .set_alignment(2u32.pow(memarg.align as u32))
-            .unwrap();
-        let val = Self::basic_value_to_frame(val, ValType::I64)?;
-        self.frame_push(val);
-        Ok(())
+        self.build_int_load(&memarg, true, 8, self.ctx.i64_type(), false, false)
     }
 
     fn visit_f32_load(&mut self, memarg: MemArg) -> Self::Output {
@@ -2466,201 +2522,51 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_load8_s(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, 1, "i32.load.ptr")?;
-        let val = self.builder.build_load(self.ctx.i8_type(), ptr, "load8")?;
-        self.last_block()
-            .get_last_instruction()
-            .context("last inst")?
-            .set_alignment(2u32.pow(memarg.align as u32))
-            .unwrap();
-        let val = self.builder.build_int_s_extend(
-            val.into_int_value(),
-            self.ctx.i32_type(),
-            "i32.load8_s",
-        )?;
-        self.frame_push(FrameValue::I32(val));
-        Ok(())
+        self.build_int_load(&memarg, false, 1, self.ctx.i8_type(), true, false)
     }
 
     fn visit_i32_load8_u(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, 1, "i32.load.ptr")?;
-        let val = self.builder.build_load(self.ctx.i8_type(), ptr, "load8")?;
-        self.last_block()
-            .get_last_instruction()
-            .context("last inst")?
-            .set_alignment(2u32.pow(memarg.align as u32))
-            .unwrap();
-        let val = self.builder.build_int_z_extend(
-            val.into_int_value(),
-            self.ctx.i32_type(),
-            "i32.load8_u",
-        )?;
-        self.frame_push(FrameValue::I32(val));
-        Ok(())
+        self.build_int_load(&memarg, false, 1, self.ctx.i8_type(), false, false)
     }
 
     fn visit_i32_load16_s(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, 2, "i32.load.ptr")?;
-        let val = self
-            .builder
-            .build_load(self.ctx.i16_type(), ptr, "load16")?;
-        self.last_block()
-            .get_last_instruction()
-            .context("last inst")?
-            .set_alignment(2u32.pow(memarg.align as u32))
-            .unwrap();
-        let val = self.builder.build_int_s_extend(
-            val.into_int_value(),
-            self.ctx.i32_type(),
-            "i32.load16_s",
-        )?;
-        self.frame_push(FrameValue::I32(val));
-        Ok(())
+        self.build_int_load(&memarg, false, 2, self.ctx.i16_type(), true, false)
     }
 
     fn visit_i32_load16_u(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, 2, "i32.load.ptr")?;
-        let val = self
-            .builder
-            .build_load(self.ctx.i16_type(), ptr, "load16")?;
-        self.last_block()
-            .get_last_instruction()
-            .context("last inst")?
-            .set_alignment(2u32.pow(memarg.align as u32))
-            .unwrap();
-        let val = self.builder.build_int_z_extend(
-            val.into_int_value(),
-            self.ctx.i32_type(),
-            "i32.load16_u",
-        )?;
-        self.frame_push(FrameValue::I32(val));
-        Ok(())
+        self.build_int_load(&memarg, false, 2, self.ctx.i16_type(), false, false)
     }
 
     fn visit_i64_load8_s(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, 1, "i64.load.ptr")?;
-        let val = self.builder.build_load(self.ctx.i8_type(), ptr, "load8")?;
-        self.last_block()
-            .get_last_instruction()
-            .context("last inst")?
-            .set_alignment(2u32.pow(memarg.align as u32))
-            .unwrap();
-        let val = self.builder.build_int_s_extend(
-            val.into_int_value(),
-            self.ctx.i64_type(),
-            "i64.load8_s",
-        )?;
-        self.frame_push(FrameValue::I64(val));
-        Ok(())
+        self.build_int_load(&memarg, true, 1, self.ctx.i8_type(), true, false)
     }
 
     fn visit_i64_load8_u(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, 1, "i64.load.ptr")?;
-        let val = self.builder.build_load(self.ctx.i8_type(), ptr, "load8")?;
-        self.last_block()
-            .get_last_instruction()
-            .context("last inst")?
-            .set_alignment(2u32.pow(memarg.align as u32))
-            .unwrap();
-        let val = self.builder.build_int_z_extend(
-            val.into_int_value(),
-            self.ctx.i64_type(),
-            "i64.load8_u",
-        )?;
-        self.frame_push(FrameValue::I64(val));
-        Ok(())
+        self.build_int_load(&memarg, true, 1, self.ctx.i8_type(), false, false)
     }
 
     fn visit_i64_load16_s(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, 2, "i64.load.ptr")?;
-        let val = self
-            .builder
-            .build_load(self.ctx.i16_type(), ptr, "load16")?;
-        self.last_block()
-            .get_last_instruction()
-            .context("last inst")?
-            .set_alignment(2u32.pow(memarg.align as u32))
-            .unwrap();
-        let val = self.builder.build_int_s_extend(
-            val.into_int_value(),
-            self.ctx.i64_type(),
-            "i64.load16_s",
-        )?;
-        self.frame_push(FrameValue::I64(val));
-        Ok(())
+        self.build_int_load(&memarg, true, 2, self.ctx.i16_type(), true, false)
     }
 
     fn visit_i64_load16_u(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, 2, "i64.load.ptr")?;
-        let val = self
-            .builder
-            .build_load(self.ctx.i16_type(), ptr, "load16")?;
-        self.last_block()
-            .get_last_instruction()
-            .context("last inst")?
-            .set_alignment(2u32.pow(memarg.align as u32))
-            .unwrap();
-        let val = self.builder.build_int_z_extend(
-            val.into_int_value(),
-            self.ctx.i64_type(),
-            "i64.load16_u",
-        )?;
-        self.frame_push(FrameValue::I64(val));
-        Ok(())
+        self.build_int_load(&memarg, true, 2, self.ctx.i16_type(), false, false)
     }
 
     fn visit_i64_load32_s(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, 4, "i64.load.ptr")?;
-        let val = self
-            .builder
-            .build_load(self.ctx.i32_type(), ptr, "load32")?;
-        self.last_block()
-            .get_last_instruction()
-            .context("last inst")?
-            .set_alignment(2u32.pow(memarg.align as u32))
-            .unwrap();
-        let val = self.builder.build_int_s_extend(
-            val.into_int_value(),
-            self.ctx.i64_type(),
-            "i64.load32_s",
-        )?;
-        self.frame_push(FrameValue::I64(val));
-        Ok(())
+        self.build_int_load(&memarg, true, 4, self.ctx.i32_type(), true, false)
     }
 
     fn visit_i64_load32_u(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, 4, "i64.load.ptr")?;
-        let val = self
-            .builder
-            .build_load(self.ctx.i32_type(), ptr, "load32")?;
-        self.last_block()
-            .get_last_instruction()
-            .context("last inst")?
-            .set_alignment(2u32.pow(memarg.align as u32))
-            .unwrap();
-        let val = self.builder.build_int_z_extend(
-            val.into_int_value(),
-            self.ctx.i64_type(),
-            "i64.load32_u",
-        )?;
-        self.frame_push(FrameValue::I64(val));
-        Ok(())
+        self.build_int_load(&memarg, true, 4, self.ctx.i32_type(), false, false)
     }
 
     fn visit_i32_store(&mut self, memarg: MemArg) -> Self::Output {
-        let val = self.frame_pop().context("i32.store")?.get_i32()?;
-        let ptr = self.get_memory_ptr(&memarg, 4, "i32.store.ptr")?;
-        let inst = self.builder.build_store(ptr, val)?;
-        inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
-        Ok(())
+        self.build_int_store(&memarg, false, 4, self.ctx.i32_type(), false)
     }
 
     fn visit_i64_store(&mut self, memarg: MemArg) -> Self::Output {
-        let val = self.frame_pop().context("i64.store")?.get_i64()?;
-        let ptr = self.get_memory_ptr(&memarg, 8, "i64.store.ptr")?;
-        let inst = self.builder.build_store(ptr, val)?;
-        inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
-        Ok(())
+        self.build_int_store(&memarg, true, 8, self.ctx.i64_type(), false)
     }
 
     fn visit_f32_store(&mut self, memarg: MemArg) -> Self::Output {
@@ -2680,58 +2586,23 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_store8(&mut self, memarg: MemArg) -> Self::Output {
-        let val = self.frame_pop().context("i32.store8")?.get_i32()?;
-        let val = self
-            .builder
-            .build_int_cast(val, self.ctx.i8_type(), "i32.store8")?;
-        let ptr = self.get_memory_ptr(&memarg, 1, "i32.store8.ptr")?;
-        let inst = self.builder.build_store(ptr, val)?;
-        inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
-        Ok(())
+        self.build_int_store(&memarg, false, 1, self.ctx.i8_type(), false)
     }
 
     fn visit_i32_store16(&mut self, memarg: MemArg) -> Self::Output {
-        let val = self.frame_pop().context("i32.store16")?.get_i32()?;
-        let val = self
-            .builder
-            .build_int_cast(val, self.ctx.i16_type(), "i32.store16")?;
-        let ptr = self.get_memory_ptr(&memarg, 2, "i32.store16.ptr")?;
-        let inst = self.builder.build_store(ptr, val)?;
-        inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
-        Ok(())
+        self.build_int_store(&memarg, false, 2, self.ctx.i16_type(), false)
     }
 
     fn visit_i64_store8(&mut self, memarg: MemArg) -> Self::Output {
-        let val = self.frame_pop().context("i64.store8")?.get_i64()?;
-        let val = self
-            .builder
-            .build_int_cast(val, self.ctx.i8_type(), "i64.store8")?;
-        let ptr = self.get_memory_ptr(&memarg, 1, "i64.store8.ptr")?;
-        let inst = self.builder.build_store(ptr, val)?;
-        inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
-        Ok(())
+        self.build_int_store(&memarg, true, 1, self.ctx.i8_type(), false)
     }
 
     fn visit_i64_store16(&mut self, memarg: MemArg) -> Self::Output {
-        let val = self.frame_pop().context("i64.store16")?.get_i64()?;
-        let val = self
-            .builder
-            .build_int_cast(val, self.ctx.i16_type(), "i64.store16")?;
-        let ptr = self.get_memory_ptr(&memarg, 2, "i64.store16.ptr")?;
-        let inst = self.builder.build_store(ptr, val)?;
-        inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
-        Ok(())
+        self.build_int_store(&memarg, true, 2, self.ctx.i16_type(), false)
     }
 
     fn visit_i64_store32(&mut self, memarg: MemArg) -> Self::Output {
-        let val = self.frame_pop().context("i64.store32")?.get_i64()?;
-        let val = self
-            .builder
-            .build_int_cast(val, self.ctx.i32_type(), "i64.store32")?;
-        let ptr = self.get_memory_ptr(&memarg, 4, "i64.store32.ptr")?;
-        let inst = self.builder.build_store(ptr, val)?;
-        inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
-        Ok(())
+        self.build_int_store(&memarg, true, 4, self.ctx.i32_type(), false)
     }
 
     fn visit_memory_size(&mut self, _mem: u32) -> Self::Output {
@@ -4641,87 +4512,59 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_i32_atomic_load(&mut self, memarg: MemArg) -> Self::Output {
-        self.visit_i32_load(memarg)?;
-        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
-        Ok(())
+        self.build_int_load(&memarg, false, 4, self.ctx.i32_type(), false, true)
     }
 
     fn visit_i64_atomic_load(&mut self, memarg: MemArg) -> Self::Output {
-        self.visit_i64_load(memarg)?;
-        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
-        Ok(())
+        self.build_int_load(&memarg, true, 8, self.ctx.i64_type(), false, true)
     }
 
     fn visit_i32_atomic_load8_u(&mut self, memarg: MemArg) -> Self::Output {
-        self.visit_i32_load8_u(memarg)?;
-        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
-        Ok(())
+        self.build_int_load(&memarg, false, 1, self.ctx.i8_type(), false, true)
     }
 
     fn visit_i32_atomic_load16_u(&mut self, memarg: MemArg) -> Self::Output {
-        self.visit_i32_load16_u(memarg)?;
-        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
-        Ok(())
+        self.build_int_load(&memarg, false, 2, self.ctx.i16_type(), false, true)
     }
 
     fn visit_i64_atomic_load8_u(&mut self, memarg: MemArg) -> Self::Output {
-        self.visit_i64_load8_u(memarg)?;
-        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
-        Ok(())
+        self.build_int_load(&memarg, true, 1, self.ctx.i8_type(), false, true)
     }
 
     fn visit_i64_atomic_load16_u(&mut self, memarg: MemArg) -> Self::Output {
-        self.visit_i64_load16_u(memarg)?;
-        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
-        Ok(())
+        self.build_int_load(&memarg, true, 2, self.ctx.i16_type(), false, true)
     }
 
     fn visit_i64_atomic_load32_u(&mut self, memarg: MemArg) -> Self::Output {
-        self.visit_i64_load32_u(memarg)?;
-        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
-        Ok(())
+        self.build_int_load(&memarg, true, 4, self.ctx.i32_type(), false, true)
     }
 
     fn visit_i32_atomic_store(&mut self, memarg: MemArg) -> Self::Output {
-        self.visit_i32_store(memarg)?;
-        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
-        Ok(())
+        self.build_int_store(&memarg, false, 4, self.ctx.i32_type(), true)
     }
 
     fn visit_i64_atomic_store(&mut self, memarg: MemArg) -> Self::Output {
-        self.visit_i32_store(memarg)?;
-        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
-        Ok(())
+        self.build_int_store(&memarg, true, 8, self.ctx.i64_type(), true)
     }
 
     fn visit_i32_atomic_store8(&mut self, memarg: MemArg) -> Self::Output {
-        self.visit_i32_store8(memarg)?;
-        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
-        Ok(())
+        self.build_int_store(&memarg, false, 1, self.ctx.i8_type(), true)
     }
 
     fn visit_i32_atomic_store16(&mut self, memarg: MemArg) -> Self::Output {
-        self.visit_i32_store16(memarg)?;
-        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
-        Ok(())
+        self.build_int_store(&memarg, false, 2, self.ctx.i16_type(), true)
     }
 
     fn visit_i64_atomic_store8(&mut self, memarg: MemArg) -> Self::Output {
-        self.visit_i64_store8(memarg)?;
-        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
-        Ok(())
+        self.build_int_store(&memarg, true, 1, self.ctx.i8_type(), true)
     }
 
     fn visit_i64_atomic_store16(&mut self, memarg: MemArg) -> Self::Output {
-        self.visit_i64_store16(memarg)?;
-        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
-        Ok(())
+        self.build_int_store(&memarg, true, 2, self.ctx.i16_type(), true)
     }
 
     fn visit_i64_atomic_store32(&mut self, memarg: MemArg) -> Self::Output {
-        self.visit_i64_store32(memarg)?;
-        self.set_last_instruction_atomic(AtomicOrdering::SequentiallyConsistent)?;
-        Ok(())
+        self.build_int_store(&memarg, true, 4, self.ctx.i32_type(), true)
     }
 
     fn visit_i32_atomic_rmw_add(&mut self, memarg: MemArg) -> Self::Output {
