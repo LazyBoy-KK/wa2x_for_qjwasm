@@ -10,4 +10,4 @@ wast = "67"
 [dependencies.runtime]
 path = "../runtime"
 default-features = false
-features = ["std", "wat", "validate", "mmap", "wasi", "libloading", "external_aot", "prefer-dynamic", "target-x86"]
+features = ["std", "wat", "validate", "mmap", "wasi", "libloading", "threads", "external_aot", "prefer-dynamic", "target-x86"]

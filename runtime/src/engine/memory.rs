@@ -71,8 +71,6 @@ impl Engine {
 
     #[cfg(all(unix, feature = "mmap"))]
     pub(crate) fn setup_memory(&self, initial: u32) -> Result<*mut u8> {
-        use std::fs::File;
-
         use nix::sys::mman;
         use snafu::ResultExt;
 
@@ -104,8 +102,6 @@ impl Engine {
     #[cfg(all(unix, feature = "mmap"))]
     pub(crate) unsafe fn grow(&self, memory: &VMMemoryInstance, size: u32) -> Result<u32> {
         use core::ffi::c_void;
-        use std::fs::File;
-
         use nix::sys::mman;
         use snafu::ResultExt;
 

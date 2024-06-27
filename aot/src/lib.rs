@@ -33,10 +33,7 @@ use inkwell::{
     context::Context as LLVMContext,
     intrinsics::Intrinsic,
     module::Module,
-    types::{
-        BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, IntType, PointerType,
-        StructType,
-    },
+    types::{BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, IntType, PointerType, StructType},
     values::{
         BasicMetadataValueEnum, BasicValueEnum, FloatValue, FunctionValue, IntValue, PointerValue,
     },
@@ -52,13 +49,27 @@ use wasmparser::{
 
 #[derive(Debug, Default)]
 pub struct Builtin<'ctx> {
+    /// fn wa2x_trap(vmctx: *mut VMContext, reason: i32) -> !
     trap: OnceCell<FunctionValue<'ctx>>,
+    /// fn wa2x_type_check(vmctx: *const VMContext, type_index: i32, func: *const FuncRef)
     type_check: OnceCell<FunctionValue<'ctx>>,
+    /// fn wa2x_memory_init(vmctx: *mut VMContext, data_index: u32, len: u32, src_offset: u32, dst_offset: u32)
     memory_init: OnceCell<FunctionValue<'ctx>>,
+    /// fn wa2x_data_drop(vmctx: *mut VMContext, data_index: u32)
+    data_drop: OnceCell<FunctionValue<'ctx>>,
+    /// fn wa2x_memory_grow(vmctx: *mut VMContext, size: u32) -> i32
     memory_grow: OnceCell<FunctionValue<'ctx>>,
+    /// fn wa2x_table_init(vmctx: *mut VMContext, elem_index: u32, table: u32, len: u32, src_offset: u32, dst_offset: u32)
     table_init: OnceCell<FunctionValue<'ctx>>,
+    /// fn wa2x_elem_drop(vmctx: *mut VMContext, elem_index: u32)
+    elem_drop: OnceCell<FunctionValue<'ctx>>,
+    /// fn wa2x_table_grow(vmctx: *mut VMContext, table: u32, size: u32) -> i32
+    table_grow: OnceCell<FunctionValue<'ctx>>,
+    /// fn wa2x_atomic_notify(vmctx: *mut VMContext, addr: *const u32, count: u32) -> u32
     atomic_notify: OnceCell<FunctionValue<'ctx>>,
+    /// fn wa2x_atomic_wait32(vmctx: *mut VMContext, addr: *const u32, expected: u32, timeout: i64) -> u32
     atomic_wait32: OnceCell<FunctionValue<'ctx>>,
+    /// fn wa2x_atomic_wait64(vmctx: *mut VMContext, addr: *const u64, expected: u64, timeout: i64) -> u32
     atomic_wait64: OnceCell<FunctionValue<'ctx>>,
 }
 
@@ -76,6 +87,7 @@ pub enum TrapEnum {
     /// `unreachable` instruction
     UnreachableCodeReached = 5,
     StackOverflow = 6,
+    /// unaligned atomic
     HeapMisaligned = 7,
     IntegerOverflow = 8,
     IntegerDivisionByZero = 9,
@@ -1108,6 +1120,7 @@ impl<'ctx> ModuleContext<'ctx> {
         Ok(())
     }
 
+    /// extern "C-unwind" fn wa2x_trap(vmctx: *mut VMContext, reason: i32) -> !
     pub(crate) fn build_trap(&mut self, val: TrapEnum) -> Result<()> {
         let trap = *self.builtins.trap.get_or_init(|| {
             let ty = self
@@ -1280,13 +1293,14 @@ impl<'ctx> ModuleContext<'ctx> {
         memarg: &MemArg,
         size: u32,
         name: &str,
+        atomic: bool,
     ) -> Result<PointerValue<'ctx>> {
         if self.vmctx.memory_mode != MemoryMode::SoftMMU {
-            self.get_memory_ptr_direct(memarg, size, name)
+            self.get_memory_ptr_direct(memarg, size, name, atomic)
         } else if self.vmctx.softmmu_pte_size == PointerWidth::Bit32 {
-            self.get_memory_ptr_softmmu(memarg, size, name)
+            self.get_memory_ptr_softmmu(memarg, size, name, atomic)
         } else {
-            self.get_memory_ptr_softmmu64(memarg, size, name)
+            self.get_memory_ptr_softmmu64(memarg, size, name, atomic)
         }
     }
 
@@ -1295,10 +1309,14 @@ impl<'ctx> ModuleContext<'ctx> {
         memarg: &MemArg,
         size: u32,
         name: &str,
+        atomic: bool,
     ) -> Result<PointerValue<'ctx>> {
         ensure!(memarg.memory == 0, "don't support multi-memory");
         let base = self.get_memory_base()?;
         let offset = self.frame_pop().context("get memory offset")?.get_i32()?;
+        if atomic {
+            self.check_memalign(offset, memarg.align)?;
+        }
         let mut offset64 =
             self.builder
                 .build_int_z_extend(offset, self.ctx.i64_type(), "addr_base")?;
@@ -1334,9 +1352,13 @@ impl<'ctx> ModuleContext<'ctx> {
         memarg: &MemArg,
         _size: u32,
         _name: &str,
+        atomic: bool,
     ) -> Result<PointerValue<'ctx>> {
         ensure!(memarg.memory == 0, "don't support multi-memory");
         let mut offset = self.frame_pop().context("get memory offset")?.get_i32()?;
+        if atomic {
+            self.check_memalign(offset, memarg.align)?;
+        }
         if memarg.offset != 0 {
             // https://github.com/WebAssembly/spec/issues/648
             // this add may overflow
@@ -1405,9 +1427,13 @@ impl<'ctx> ModuleContext<'ctx> {
         memarg: &MemArg,
         _size: u32,
         _name: &str,
+        atomic: bool,
     ) -> Result<PointerValue<'ctx>> {
         ensure!(memarg.memory == 0, "don't support multi-memory");
         let mut offset = self.frame_pop().context("get memory offset")?.get_i32()?;
+        if atomic {
+            self.check_memalign(offset, memarg.align)?;
+        }
         if memarg.offset != 0 {
             // https://github.com/WebAssembly/spec/issues/648
             // this add may overflow
@@ -1513,8 +1539,8 @@ impl<'ctx> ModuleContext<'ctx> {
         Ok(())
     }
 
+    /// extern "C-unwind" fn wa2x_type_check(vmctx: *const VMContext, type_index: i32, func: *const FuncRef)
     pub(crate) fn get_wasm_type_check(&mut self) -> FunctionValue<'ctx> {
-        // fn wa2x_type_check(vmctx: *const VMContext, type_index: i32, func: *const FuncRef)
         *self.builtins.type_check.get_or_init(|| {
             let ty = [
                 self.ptr_ty().into(),
@@ -1524,31 +1550,6 @@ impl<'ctx> ModuleContext<'ctx> {
             let ty = self.ctx.void_type().fn_type(&ty, false);
             self.module.add_function(
                 "wa2x_type_check",
-                ty,
-                Some(inkwell::module::Linkage::External),
-            )
-        })
-    }
-
-    pub(crate) fn get_wasm_memory_init(&mut self) -> FunctionValue<'ctx> {
-        // fn wa2x_memory_init(vmctx: *const VMContext, data_index: u32)
-        *self.builtins.memory_init.get_or_init(|| {
-            let ty = [self.ptr_ty().into(), self.ctx.i32_type().into()];
-            let ty = self.ctx.void_type().fn_type(&ty, false);
-            self.module.add_function(
-                "wa2x_memory_init",
-                ty,
-                Some(inkwell::module::Linkage::External),
-            )
-        })
-    }
-
-    pub(crate) fn get_wasm_memory_grow(&mut self) -> FunctionValue<'ctx> {
-        *self.builtins.memory_grow.get_or_init(|| {
-            let ty = [self.ptr_ty().into(), self.ctx.i32_type().into()];
-            let ty = self.ctx.i32_type().fn_type(&ty, false);
-            self.module.add_function(
-                "wa2x_memory_grow",
                 ty,
                 Some(inkwell::module::Linkage::External),
             )
@@ -1614,6 +1615,19 @@ impl<'ctx> ModuleContext<'ctx> {
         Ok(())
     }
 
+    fn check_memalign(&mut self, ptr: IntValue<'ctx>, align: u8) -> Result<()> {
+        let align = 2u32.pow(align as u32);
+        let mask = self.ctx.i32_type().const_int(align as u64 - 1, false);
+        let not_aligned = self.builder.build_and(ptr, mask, "is_aligned")?;
+        let not_aligned = self.builder.build_int_compare(
+            IntPredicate::NE,
+            not_aligned,
+            self.ctx.i32_type().const_zero(),
+            "not_aligned",
+        )?;
+        self.trap_if(not_aligned, TrapEnum::HeapMisaligned)
+    }
+
     fn build_int_load(
         &mut self,
         memarg: &MemArg,
@@ -1623,7 +1637,7 @@ impl<'ctx> ModuleContext<'ctx> {
         sign: bool,
         atomic: bool,
     ) -> Result<()> {
-        let ptr = self.get_memory_ptr(&memarg, size, "load.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, size, "load.ptr", atomic)?;
         let mut val = self.builder.build_load(ty, ptr, "load")?.into_int_value();
         let inst = self
             .last_block()
@@ -1678,7 +1692,7 @@ impl<'ctx> ModuleContext<'ctx> {
         if need_resize {
             val = self.builder.build_int_cast(val, ty, "store.cast")?;
         }
-        let ptr = self.get_memory_ptr(&memarg, size, "store.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, size, "store.ptr", atomic)?;
         let inst = self.builder.build_store(ptr, val)?;
         inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
         if atomic {
@@ -1723,7 +1737,7 @@ impl<'ctx> ModuleContext<'ctx> {
                 .builder
                 .build_int_truncate(value, ty, "atomic.rmw.value.truncate")?;
         }
-        let ptr = self.get_memory_ptr(memarg, size, "atomic.rmw.ptr")?;
+        let ptr = self.get_memory_ptr(memarg, size, "atomic.rmw.ptr", true)?;
         let mut res =
             self.builder
                 .build_atomicrmw(op, ptr, value, AtomicOrdering::SequentiallyConsistent)?;
@@ -1782,7 +1796,7 @@ impl<'ctx> ModuleContext<'ctx> {
                 "atomic.cmpxchg.expected.truncate",
             )?;
         }
-        let ptr = self.get_memory_ptr(memarg, size, "atomic.rmw.ptr")?;
+        let ptr = self.get_memory_ptr(memarg, size, "atomic.rmw.ptr", true)?;
         let res = self.builder.build_cmpxchg(
             ptr,
             expected,
@@ -2345,12 +2359,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     // TODO: return_call
-    fn visit_return_call(&mut self, function_index: u32) -> Self::Output {
+    fn visit_return_call(&mut self, _function_index: u32) -> Self::Output {
         todo!("tail call")
     }
 
     // TODO: return_call_indirect
-    fn visit_return_call_indirect(&mut self, type_index: u32, table_index: u32) -> Self::Output {
+    fn visit_return_call_indirect(&mut self, _type_index: u32, _table_index: u32) -> Self::Output {
         todo!("return_call_indirect")
     }
 
@@ -2492,7 +2506,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f32_load(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, 4, "f32.load.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 4, "f32.load.ptr", false)?;
         let val = self
             .builder
             .build_load(self.ctx.f32_type(), ptr, "f32.load")?;
@@ -2507,7 +2521,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     fn visit_f64_load(&mut self, memarg: MemArg) -> Self::Output {
-        let ptr = self.get_memory_ptr(&memarg, 8, "f64.load.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 8, "f64.load.ptr", false)?;
         let val = self
             .builder
             .build_load(self.ctx.f64_type(), ptr, "f64.load")?;
@@ -2571,7 +2585,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_f32_store(&mut self, memarg: MemArg) -> Self::Output {
         let val = self.frame_pop().context("f32.store")?.get_f32()?;
-        let ptr = self.get_memory_ptr(&memarg, 4, "f32.store.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 4, "f32.store.ptr", false)?;
         let inst = self.builder.build_store(ptr, val)?;
         inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
         Ok(())
@@ -2579,7 +2593,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     fn visit_f64_store(&mut self, memarg: MemArg) -> Self::Output {
         let val = self.frame_pop().context("f64.store")?.get_f64()?;
-        let ptr = self.get_memory_ptr(&memarg, 8, "f64.store.ptr")?;
+        let ptr = self.get_memory_ptr(&memarg, 8, "f64.store.ptr", false)?;
         let inst = self.builder.build_store(ptr, val)?;
         inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
         Ok(())
@@ -2614,9 +2628,17 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_memory_grow(&mut self, mem: u32) -> Self::Output {
         ensure!(mem == 0, "don't support multi-memory");
         let size = self.frame_pop().context("memory.grow")?.get_i32()?;
-        let get_func = self.get_wasm_memory_grow();
+        let memory_grow = *self.builtins.memory_grow.get_or_init(|| {
+            let ty = [self.ptr_ty().into(), self.ctx.i32_type().into()];
+            let ty = self.ctx.i32_type().fn_type(&ty, false);
+            self.module.add_function(
+                "wa2x_memory_grow",
+                ty,
+                Some(inkwell::module::Linkage::External),
+            )
+        });
         let func = self.builder.build_call(
-            get_func,
+            memory_grow,
             &[self.get_current_vmctx_ptr()?.into(), size.into()],
             "memory.grow.old",
         )?;
@@ -4303,20 +4325,57 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // 2.4.7. Memory Instructions
 
     // wasm 2.0 bulk-memory-operations. required by LLVM !
-    // TODO: memory.init
     fn visit_memory_init(&mut self, data_index: u32, mem: u32) -> Self::Output {
         ensure!(mem == 0, "multi memory is not supported");
         let len = self.frame_pop().context("memory.init")?.get_i32()?;
         let src_offset = self.frame_pop().context("memory.init")?.get_i32()?;
         let dst_offset = self.frame_pop().context("memory.init")?.get_i32()?;
-        todo!()
+
+        // extern "C-unwind" fn wa2x_memory_init(vmctx: *mut VMContext, data_index: u32, len: u32, src_offset: u32, dst_offset: u32)
+        let memory_init = *self.builtins.memory_init.get_or_init(|| {
+            let i32ty = self.ctx.i32_type().into();
+            let ty = [self.ptr_ty().into(), i32ty, i32ty, i32ty, i32ty];
+            let ty = self.ctx.void_type().fn_type(&ty, false);
+            self.module.add_function(
+                "wa2x_memory_init",
+                ty,
+                Some(inkwell::module::Linkage::External),
+            )
+        });
+
+        let vmctx = self.get_current_vmctx_ptr()?;
+        let data_index = self.ctx.i32_type().const_int(data_index as u64, false);
+        self.builder.build_call(
+            memory_init,
+            &[
+                vmctx.into(),
+                data_index.into(),
+                len.into(),
+                src_offset.into(),
+                dst_offset.into(),
+            ],
+            "",
+        )?;
+        Ok(())
     }
 
     // wasm 2.0 bulk-memory-operations. required by LLVM !
     // can call multiple times on same segments
-    // TODO: data.drop
-    fn visit_data_drop(&mut self, _data_index: u32) -> Self::Output {
-        todo!()
+    fn visit_data_drop(&mut self, data_index: u32) -> Self::Output {
+        let data_drop = *self.builtins.data_drop.get_or_init(|| {
+            let ty = [self.ptr_ty().into(), self.ctx.i32_type().into()];
+            let ty = self.ctx.void_type().fn_type(&ty, false);
+            self.module.add_function(
+                "wa2x_data_drop",
+                ty,
+                Some(inkwell::module::Linkage::External),
+            )
+        });
+        let vmctx = self.get_current_vmctx_ptr()?;
+        let data_index = self.ctx.i32_type().const_int(data_index as u64, false);
+        self.builder
+            .build_call(data_drop, &[vmctx.into(), data_index.into()], "")?;
+        Ok(())
     }
 
     // wasm 2.0 bulk-memory-operations. required by LLVM !
@@ -4411,15 +4470,57 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // 2.4.6. Table Instructions
 
     // wasm 2.0 bulk-memory-operations.
-    // TODO: table.init
-    fn visit_table_init(&mut self, _elem_index: u32, _table: u32) -> Self::Output {
-        todo!()
+    fn visit_table_init(&mut self, elem_index: u32, table: u32) -> Self::Output {
+        let len = self.frame_pop().context("table.init")?.get_i32()?;
+        let src_offset = self.frame_pop().context("table.init")?.get_i32()?;
+        let dst_offset = self.frame_pop().context("table.init")?.get_i32()?;
+
+        // fn wa2x_table_init(vmctx: *mut VMContext, elem_index: u32, table: u32, len: u32, src_offset: u32, dst_offset: u32)
+        let table_init = *self.builtins.table_init.get_or_init(|| {
+            let i32ty = self.ctx.i32_type().into();
+            let ty = [self.ptr_ty().into(), i32ty, i32ty, i32ty, i32ty, i32ty];
+            let ty = self.ctx.void_type().fn_type(&ty, false);
+            self.module.add_function(
+                "wa2x_table_init",
+                ty,
+                Some(inkwell::module::Linkage::External),
+            )
+        });
+
+        let vmctx = self.get_current_vmctx_ptr()?;
+        let elem_index = self.ctx.i32_type().const_int(elem_index as u64, false);
+        let table = self.ctx.i32_type().const_int(table as u64, false);
+        self.builder.build_call(
+            table_init,
+            &[
+                vmctx.into(),
+                elem_index.into(),
+                table.into(),
+                len.into(),
+                src_offset.into(),
+                dst_offset.into(),
+            ],
+            "",
+        )?;
+        Ok(())
     }
 
     // wasm 2.0 bulk-memory-operations.
-    // TODO: elem.drop
-    fn visit_elem_drop(&mut self, _elem_index: u32) -> Self::Output {
-        todo!()
+    fn visit_elem_drop(&mut self, elem_index: u32) -> Self::Output {
+        let elem_drop = *self.builtins.elem_drop.get_or_init(|| {
+            let ty = [self.ptr_ty().into(), self.ctx.i32_type().into()];
+            let ty = self.ctx.void_type().fn_type(&ty, false);
+            self.module.add_function(
+                "wa2x_elem_drop",
+                ty,
+                Some(inkwell::module::Linkage::External),
+            )
+        });
+        let vmctx = self.get_current_vmctx_ptr()?;
+        let elem_index = self.ctx.i32_type().const_int(elem_index as u64, false);
+        self.builder
+            .build_call(elem_drop, &[vmctx.into(), elem_index.into()], "")?;
+        Ok(())
     }
 
     // wasm 2.0 bulk-memory-operations.
@@ -4447,9 +4548,34 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     // wasm 2.0 reference-types
-    // TODO: table.grow
-    fn visit_table_grow(&mut self, _table: u32) -> Self::Output {
-        todo!()
+    fn visit_table_grow(&mut self, table: u32) -> Self::Output {
+        let size = self.frame_pop().context("table.grow")?.get_i32()?;
+        let table_grow = *self.builtins.table_grow.get_or_init(|| {
+            let ty = [
+                self.ptr_ty().into(),
+                self.ctx.i32_type().into(),
+                self.ctx.i32_type().into(),
+            ];
+            let ty = self.ctx.i32_type().fn_type(&ty, false);
+            self.module.add_function(
+                "wa2x_table_grow",
+                ty,
+                Some(inkwell::module::Linkage::External),
+            )
+        });
+        let table = self.ctx.i32_type().const_int(table as u64, false);
+        let func = self.builder.build_call(
+            table_grow,
+            &[
+                self.get_current_vmctx_ptr()?.into(),
+                table.into(),
+                size.into(),
+            ],
+            "table.grow.old",
+        )?;
+        let val = func.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::I32)?);
+        Ok(())
     }
 
     // wasm 2.0 reference-types
@@ -4460,13 +4586,13 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // typed function references
     // TODO: call_ref
-    fn visit_call_ref(&mut self, type_index: u32) -> Self::Output {
+    fn visit_call_ref(&mut self, _type_index: u32) -> Self::Output {
         todo!()
     }
 
     // typed function references + tail call
     // TODO: return_call_ref
-    fn visit_return_call_ref(&mut self, type_index: u32) -> Self::Output {
+    fn visit_return_call_ref(&mut self, _type_index: u32) -> Self::Output {
         todo!()
     }
 
@@ -4478,31 +4604,125 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // typed function references
     // TODO: br_on_null
-    fn visit_br_on_null(&mut self, relative_depth: u32) -> Self::Output {
+    fn visit_br_on_null(&mut self, _relative_depth: u32) -> Self::Output {
         todo!()
     }
 
     // typed function references
     // TODO: br_on_non_null
-    fn visit_br_on_non_null(&mut self, relative_depth: u32) -> Self::Output {
+    fn visit_br_on_non_null(&mut self, _relative_depth: u32) -> Self::Output {
         todo!()
     }
 
     // threads proposal
-    // TODO: atomic.notify
-    // those need syscall: https://github.com/m-ou-se/atomic-wait
     fn visit_memory_atomic_notify(&mut self, memarg: MemArg) -> Self::Output {
-        todo!()
+        let count = self
+            .frame_pop()
+            .context("memory.atomic.notify")?
+            .get_i32()?;
+        let addr = self.get_memory_ptr(&memarg, 4, "memory.atomic.notify.addr", true)?;
+        if self.vmctx.memory_mode == MemoryMode::Hardware {
+            // do hardware bound check
+            let _ = self
+                .builder
+                .build_load(self.ctx.i32_type(), addr, "dummy_load")?;
+            self.set_last_instruction_atomic(AtomicOrdering::Acquire)?;
+        }
+        // fn wa2x_atomic_notify(vmctx: *mut VMContext, addr: *const u32, count: u32) -> u32
+        let atomic_notify = *self.builtins.atomic_notify.get_or_init(|| {
+            let ty = [
+                self.ptr_ty().into(),
+                self.ptr_ty().into(),
+                self.ctx.i32_type().into(),
+            ];
+            let ty = self.ctx.i32_type().fn_type(&ty, false);
+            self.module.add_function(
+                "wa2x_atomic_notify",
+                ty,
+                Some(inkwell::module::Linkage::External),
+            )
+        });
+        let vmctx = self.get_current_vmctx_ptr()?;
+        let func = self.builder.build_call(
+            atomic_notify,
+            &[vmctx.into(), addr.into(), count.into()],
+            "memory.atomic.notify",
+        )?;
+        let val = func.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::I32)?);
+        Ok(())
     }
 
-    // TODO: atomic.wait32
     fn visit_memory_atomic_wait32(&mut self, memarg: MemArg) -> Self::Output {
-        todo!()
+        let timeout = self
+            .frame_pop()
+            .context("memory.atomic.wait32")?
+            .get_i64()?;
+        let expected = self
+            .frame_pop()
+            .context("memory.atomic.wait32")?
+            .get_i32()?;
+        let addr = self.get_memory_ptr(&memarg, 4, "memory.atomic.notify.addr", true)?;
+        // fn wa2x_atomic_wait32(vmctx: *mut VMContext, addr: *const u32, expected: u32, timeout: i64) -> u32
+        let atomic_wait32 = *self.builtins.atomic_wait32.get_or_init(|| {
+            let ty = [
+                self.ptr_ty().into(),
+                self.ptr_ty().into(),
+                self.ctx.i32_type().into(),
+                self.ctx.i64_type().into(),
+            ];
+            let ty = self.ctx.i32_type().fn_type(&ty, false);
+            self.module.add_function(
+                "wa2x_atomic_wait32",
+                ty,
+                Some(inkwell::module::Linkage::External),
+            )
+        });
+        let vmctx = self.get_current_vmctx_ptr()?;
+        let func = self.builder.build_call(
+            atomic_wait32,
+            &[vmctx.into(), addr.into(), expected.into(), timeout.into()],
+            "memory.atomic.notify",
+        )?;
+        let val = func.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::I32)?);
+        Ok(())
     }
 
-    // TODO: atomic.wait64
     fn visit_memory_atomic_wait64(&mut self, memarg: MemArg) -> Self::Output {
-        todo!()
+        let timeout = self
+            .frame_pop()
+            .context("memory.atomic.wait64")?
+            .get_i64()?;
+        let expected = self
+            .frame_pop()
+            .context("memory.atomic.wait64")?
+            .get_i64()?;
+        let addr = self.get_memory_ptr(&memarg, 4, "memory.atomic.notify.addr", true)?;
+        // fn wa2x_atomic_wait64(vmctx: *mut VMContext, addr: *const u64, expected: u64, timeout: i64) -> u32
+        let atomic_wait64 = *self.builtins.atomic_wait64.get_or_init(|| {
+            let ty = [
+                self.ptr_ty().into(),
+                self.ptr_ty().into(),
+                self.ctx.i64_type().into(),
+                self.ctx.i64_type().into(),
+            ];
+            let ty = self.ctx.i32_type().fn_type(&ty, false);
+            self.module.add_function(
+                "wa2x_atomic_wait64",
+                ty,
+                Some(inkwell::module::Linkage::External),
+            )
+        });
+        let vmctx = self.get_current_vmctx_ptr()?;
+        let func = self.builder.build_call(
+            atomic_wait64,
+            &[vmctx.into(), addr.into(), expected.into(), timeout.into()],
+            "memory.atomic.notify",
+        )?;
+        let val = func.try_as_basic_value().expect_left("non void func");
+        self.frame_push(Self::basic_value_to_frame(val, ValType::I32)?);
+        Ok(())
     }
 
     fn visit_atomic_fence(&mut self) -> Self::Output {

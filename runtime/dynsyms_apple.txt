@@ -1,5 +1,13 @@
-_wa2x_memory_grow
-_wa2x_type_check
-_wa2x_trap
 _wa2x_setjmp
 _wa2x_longjmp
+_wa2x_trap
+_wa2x_type_check
+_wa2x_memory_init
+_wa2x_data_drop
+_wa2x_memory_grow
+_wa2x_table_init
+_wa2x_elem_drop
+_wa2x_table_grow
+_wa2x_atomic_notify
+_wa2x_atomic_wait32
+_wa2x_atomic_wait64

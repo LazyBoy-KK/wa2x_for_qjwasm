@@ -70,6 +70,7 @@ impl StoreArena {
 pub struct Func(pub(crate) Stored<StoredFuncRef>);
 
 impl Func {
+    // TODO: redisign
     pub fn new<T>(
         store: impl AsContextMut<Data = T>,
         ty: FuncType,
@@ -98,6 +99,7 @@ impl Func {
         }
     }
 
+    // TODO: redisign
     pub unsafe fn new_unchecked<T>(
         mut store: impl AsContextMut<Data = T>,
         ty: FuncType,

@@ -5,11 +5,12 @@
 use alloc::{
     alloc::{alloc_zeroed, dealloc, handle_alloc_error, realloc, Layout},
     boxed::Box,
+    collections::{BTreeMap, VecDeque},
     format,
     sync::Arc,
-    vec,
-    vec::Vec,
+    vec::{self, Vec},
 };
+use builtin::TrapCode;
 use core::{
     any::Any,
     ffi::c_void,
@@ -19,8 +20,10 @@ use core::{
     num::NonZeroU32,
     panic::RefUnwindSafe,
     ptr::{null_mut, NonNull},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    time::Duration,
 };
+use std::thread::Thread;
 
 use super::send_sync_ptr::SendSyncPtr;
 use crate::{
@@ -281,11 +284,11 @@ impl InstanceInner {
                 })
             }
             VMMemoryVisibility::Shared => {
-                let page_num: *const *const AtomicU32 =
+                let inner: *const *const VMSharedMemoryInner =
                     unsafe { self.vmctx_plus_offset(mem.page_num) };
-                let page_num = unsafe { page_num.read() };
-                let page_num = unsafe { Arc::from_raw(page_num) };
-                VMRawMemoryInstance::Shared(VMSharedMemoryInstance { base, page_num })
+                let inner = unsafe { inner.read() };
+                let inner = unsafe { Arc::from_raw(inner) };
+                VMRawMemoryInstance::Shared(VMSharedMemoryInstance { base, inner })
             }
         };
         Some(VMMemoryInstance {
@@ -293,6 +296,18 @@ impl InstanceInner {
             initial: mem.initial,
             maximum: mem.maximum,
         })
+    }
+
+    pub fn get_shared_memory_inner(&self) -> Option<&VMSharedMemoryInner> {
+        let mem = self.offsets().memory.as_ref()?;
+        if mem.vis == VMMemoryVisibility::Shared {
+            unsafe {
+                let inner: *const *const VMSharedMemoryInner = self.vmctx_plus_offset(mem.page_num);
+                inner.read().as_ref()
+            }
+        } else {
+            None
+        }
     }
 
     pub unsafe fn get_global(&self, global: &VMStoredGlobal) -> VMGlobalInstance {
@@ -394,11 +409,11 @@ impl InstanceInner {
                 if let VMRawMemoryInstance::Shared(mem) = memory {
                     let base_ptr: *mut *const u8 =
                         unsafe { self.vmctx_plus_offset_mut(ty.memory_base) };
-                    let page_num: *mut *const AtomicU32 =
+                    let inner: *mut *const VMSharedMemoryInner =
                         unsafe { self.vmctx_plus_offset_mut(ty.page_num) };
                     base_ptr.write(mem.base);
-                    let page_num_ptr = Arc::into_raw(mem.page_num.clone());
-                    page_num.write(page_num_ptr)
+                    let inner_ptr = Arc::into_raw(mem.inner.clone());
+                    inner.write(inner_ptr)
                 } else {
                     unreachable!()
                 }
@@ -467,13 +482,29 @@ impl InstanceInner {
         let module = self.module.clone();
         // initialize defined memory
         if let Some(mem) = &module.offsets().memory {
-            if mem.vis == VMMemoryVisibility::Private {
-                let initial = mem.initial;
-                let base = module.engine().setup_memory(initial)?;
-                let base_ptr: *mut *mut u8 = unsafe { self.vmctx_plus_offset_mut(mem.memory_base) };
-                let page_num: *mut u32 = unsafe { self.vmctx_plus_offset_mut(mem.page_num) };
-                base_ptr.write(base);
-                page_num.write(initial);
+            match mem.vis {
+                VMMemoryVisibility::Private => {
+                    let initial = mem.initial;
+                    let base = module.engine().setup_memory(initial)?;
+                    let base_ptr: *mut *mut u8 =
+                        unsafe { self.vmctx_plus_offset_mut(mem.memory_base) };
+                    let page_num: *mut u32 = unsafe { self.vmctx_plus_offset_mut(mem.page_num) };
+                    base_ptr.write(base);
+                    page_num.write(initial);
+                }
+                VMMemoryVisibility::Shared => {
+                    let initial = mem.initial;
+                    let base = module.engine().setup_memory(initial)?;
+                    let inner = Arc::new(VMSharedMemoryInner::new(initial));
+                    let inner = Arc::into_raw(inner);
+                    let base_ptr: *mut *mut u8 =
+                        unsafe { self.vmctx_plus_offset_mut(mem.memory_base) };
+                    let inner_ptr: *mut *const VMSharedMemoryInner =
+                        unsafe { self.vmctx_plus_offset_mut(mem.page_num) };
+                    base_ptr.write(base);
+                    inner_ptr.write(inner);
+                }
+                VMMemoryVisibility::Import => {}
             }
         }
         // initialize defined global
@@ -620,7 +651,7 @@ impl InstanceInner {
 
     /// drop memory alloced in init_vmctx
     // keep sync with init_vmctx
-    // note that init_vmctx can failed, so some pointer/value maybe null/not initialized.
+    // note that init_vmctx may failed, so some pointer/value maybe null/not initialized.
     pub unsafe fn drop_manually(&mut self) {
         let offsets = self.module.offsets();
         // drop defined/shared memory
@@ -635,11 +666,11 @@ impl InstanceInner {
                 }
                 VMMemoryVisibility::Shared => {
                     let base = self.vmctx_plus_offset::<*mut u8>(mem.memory_base).read();
-                    let page_num = self
-                        .vmctx_plus_offset::<*const AtomicU32>(mem.page_num)
+                    let inner = self
+                        .vmctx_plus_offset::<*const VMSharedMemoryInner>(mem.page_num)
                         .read();
-                    let page_num = Arc::from_raw(page_num);
-                    let mut mem = VMSharedMemoryInstance { base, page_num };
+                    let inner = Arc::from_raw(inner);
+                    let mut mem = VMSharedMemoryInstance { base, inner };
                     mem.drop_manually(&self.engine())
                 }
                 // drop in store
@@ -881,7 +912,7 @@ impl VMMemoryInstance {
         let raw = if ty.shared {
             VMRawMemoryInstance::Shared(VMSharedMemoryInstance {
                 base,
-                page_num: Arc::new(AtomicU32::new(initial)),
+                inner: Arc::new(VMSharedMemoryInner::new(initial)),
             })
         } else {
             VMRawMemoryInstance::Import(VMStoreMemoryInstance {
@@ -1010,7 +1041,7 @@ impl VMMemoryInstance {
             VMRawMemoryInstance::Defined(d) | VMRawMemoryInstance::Import(d) => unsafe {
                 d.page_num.read()
             },
-            VMRawMemoryInstance::Shared(s) => s.page_num.load(Ordering::Acquire),
+            VMRawMemoryInstance::Shared(s) => s.inner.page_num.load(Ordering::Acquire),
         }
     }
 
@@ -1019,7 +1050,7 @@ impl VMMemoryInstance {
             VMRawMemoryInstance::Defined(d) | VMRawMemoryInstance::Import(d) => unsafe {
                 d.page_num.write(size)
             },
-            VMRawMemoryInstance::Shared(s) => s.page_num.store(size, Ordering::Release),
+            VMRawMemoryInstance::Shared(s) => s.inner.page_num.store(size, Ordering::Release),
         }
     }
 
@@ -1036,28 +1067,36 @@ impl VMMemoryInstance {
         }
     }
 
+    #[deprecated = "use data instead"]
     pub unsafe fn get<T>(&self, ptr: MemPtr<T>) -> *mut T {
         let ptr = ptr.0 as usize;
         if ptr >= self.data_size() {
-            panic!(
-                "memory out of bound, pagesize: 0x{:0x?}, address: 0x{:0x?}",
-                self.size(),
-                ptr
-            )
+            crate::panic_any(TrapCode(TrapEnum::MemoryOutOfBounds as i32))
         }
         self.data_ptr().add(ptr) as _
     }
 
+    #[deprecated = "use data instead"]
     pub unsafe fn set<T>(&self, ptr: MemPtr<T>, val: T) {
         let ptr = ptr.0 as usize;
         if ptr >= self.data_size() {
-            panic!(
-                "memory out of bound, pagesize: 0x{:0x?}, address: 0x{:0x?}",
-                self.size(),
-                ptr
-            )
+            crate::panic_any(TrapCode(TrapEnum::MemoryOutOfBounds as i32))
         }
         self.data_ptr().add(ptr).cast::<T>().write(val)
+    }
+}
+
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy)]
+pub struct MemPtr<T>(u32, PhantomData<T>);
+
+impl<T> MemPtr<T> {
+    pub fn guest_addr(&self) -> u32 {
+        self.0
+    }
+
+    pub fn new(addr: u32) -> Self {
+        Self(addr, PhantomData)
     }
 }
 
@@ -1105,33 +1144,170 @@ pub struct VMSharedMemoryInstance {
     /// even after calling memory.grow
     pub base: *const u8,
 
-    /// the arc pointer to the number of pages in this memory
-    pub page_num: Arc<AtomicU32>,
+    /// the shared data structure of memory instance
+    pub inner: Arc<VMSharedMemoryInner>,
 }
 
 impl VMSharedMemoryInstance {
     pub unsafe fn drop_manually(&mut self, engine: &Engine) {
-        let page_num = core::mem::take(&mut self.page_num);
-        if let Some(page_num) = Arc::into_inner(page_num) {
+        let inner = core::mem::take(&mut self.inner);
+        if let Some(inner) = Arc::into_inner(inner) {
             unsafe {
-                engine.drop_memory(self.base.cast_mut(), page_num.load(Ordering::SeqCst));
+                engine.drop_memory(self.base.cast_mut(), inner.page_num.load(Ordering::SeqCst));
             }
         }
     }
 }
 
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy)]
-pub struct MemPtr<T>(u32, PhantomData<T>);
+#[repr(C)]
+#[derive(Default)]
+pub struct VMSharedMemoryInner {
+    /// the arc pointer to the number of pages in this memory
+    pub page_num: AtomicU32,
+    /// map from address to wait queue
+    pub wait: spin::Mutex<BTreeMap<usize, VecDeque<Task>>>,
+}
 
-impl<T> MemPtr<T> {
-    pub fn guest_addr(&self) -> u32 {
-        self.0
+pub struct Task {
+    thread: Thread,
+    /// whether woken up by other threads or timeout
+    notified: *const AtomicBool,
+}
+
+impl core::fmt::Debug for VMSharedMemoryInner {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("VMSharedMemoryInner")
+            .field("page_num", &self.page_num.load(Ordering::SeqCst))
+            .finish()
+    }
+}
+
+impl VMSharedMemoryInner {
+    fn new(initial: u32) -> Self {
+        Self {
+            page_num: AtomicU32::new(initial),
+            wait: spin::Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl VMSharedMemoryInner {
+    pub fn atomic_notify(&self, addr: &AtomicU32, count: u32) -> u32 {
+        if count == 0 {
+            return 0;
+        }
+        let key = addr.as_ptr() as usize;
+        let mut wait = self.wait.lock();
+        let (count, empty) = if let Some(queue) = wait.get_mut(&key) {
+            let mut n = 0;
+            while let Some(task) = queue.pop_front() {
+                unsafe { task.notified.as_ref().unwrap() }.store(true, Ordering::Release);
+                task.thread.unpark();
+                n += 1;
+                if n == count {
+                    break;
+                }
+            }
+            (n, queue.is_empty())
+        } else {
+            (0, false)
+        };
+        if empty {
+            wait.remove(&key);
+        }
+        count
     }
 
-    pub fn new(addr: u32) -> Self {
-        Self(addr, PhantomData)
+    pub fn atomic_wait32(
+        &self,
+        addr: &AtomicU32,
+        expected: u32,
+        timeout: Option<Duration>,
+    ) -> WaitResult {
+        self.atomic_wait(
+            addr.as_ptr() as usize,
+            || addr.load(Ordering::SeqCst) == expected,
+            timeout,
+        )
     }
+
+    pub fn atomic_wait64(
+        &self,
+        addr: &AtomicU64,
+        expected: u64,
+        timeout: Option<Duration>,
+    ) -> WaitResult {
+        self.atomic_wait(
+            addr.as_ptr() as usize,
+            || addr.load(Ordering::SeqCst) == expected,
+            timeout,
+        )
+    }
+
+    fn atomic_wait<F: Fn() -> bool>(
+        &self,
+        addr: usize,
+        equal: F,
+        timeout: Option<Duration>,
+    ) -> WaitResult {
+        let mut wait = self.wait.lock();
+        if !equal() {
+            return WaitResult::Mismatch;
+        }
+        let notified = AtomicBool::new(false);
+        {
+            let queue = wait.entry(addr).or_insert_with(VecDeque::new);
+            let task = Task {
+                thread: std::thread::current(),
+                notified: &notified,
+            };
+            queue.push_back(task);
+        }
+        if let Some(mut timeout) = timeout {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                drop(wait);
+                std::thread::park_timeout(timeout);
+                wait = self.wait.lock();
+                if notified.load(Ordering::Acquire) {
+                    break WaitResult::Ok;
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    let current = std::thread::current().id();
+                    let empty = if let Some(queue) = wait.get_mut(&addr) {
+                        queue.retain(|t| t.thread.id() != current);
+                        queue.is_empty()
+                    } else {
+                        false
+                    };
+                    if empty {
+                        wait.remove(&addr);
+                    }
+                    break WaitResult::TimedOut;
+                } else {
+                    timeout = deadline - now;
+                }
+            }
+        } else {
+            loop {
+                drop(wait);
+                std::thread::park();
+                wait = self.wait.lock();
+                if notified.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            WaitResult::Ok
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WaitResult {
+    Ok = 0,
+    Mismatch = 1,
+    TimedOut = 2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -1,7 +1,15 @@
 LIBRARY runtime.exe
 EXPORTS
-    wa2x_memory_grow
-    wa2x_type_check
-    wa2x_trap
     wa2x_setjmp
     wa2x_longjmp
+    wa2x_trap
+    wa2x_type_check
+    wa2x_memory_init
+    wa2x_data_drop
+    wa2x_memory_grow
+    wa2x_table_init
+    wa2x_elem_drop
+    wa2x_table_grow
+    wa2x_atomic_notify
+    wa2x_atomic_wait32
+    wa2x_atomic_wait64

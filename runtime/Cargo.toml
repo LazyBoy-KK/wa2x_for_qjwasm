@@ -63,7 +63,6 @@ optional=true
 [dependencies.spin]
 version = "0.9.8"
 default-features = false
-features=["rwlock"]
 optional=true
 
 [target."cfg(unix)".dependencies.nix]
@@ -86,7 +85,7 @@ optional = true
 cc = "1.0"
 
 [features]
-default = ["std", "external_aot", "wat", "mmap", "wasi", "libloading"]
+default = ["std", "external_aot", "wat", "mmap", "wasi", "libloading", "threads"]
 
 # parse wat
 wat = ["dep:wat", "wasm-llvm?/wat"]
@@ -96,6 +95,8 @@ validate = ["wasmparser/validate"]
 std = ["snafu/std", "wasmparser/std"]
 # load aot file using system api (dlopen/LoadLibrary)
 libloading = ["std", "dep:libloading"]
+# enable threads
+threads = ["std", "dep:spin", "spin/mutex", "spin/spin_mutex"]
 # protect memory using system api (mmap/VirtualAlloc)
 mmap = ["std", "dep:nix", "dep:windows-sys"]
 # compile wasm code using LLVM JIT
@@ -105,7 +106,7 @@ external_aot = ["std", "libloading", "dep:tempfile"]
 # enable wasi
 wasi = ["dep:getrandom", "dep:phf"]
 # provide panic support using unwinding, which is needed for no_std
-unwinding = ["dep:unwinding", "dep:spin"]
+unwinding = ["dep:unwinding", "dep:spin", "spin/rwlock"]
 # enable personality support using unwinding if you don't have one (usually no_std)
 personality = ["unwinding?/personality"]
 # see https://github.com/nbdd0121/unwinding/#unwinder

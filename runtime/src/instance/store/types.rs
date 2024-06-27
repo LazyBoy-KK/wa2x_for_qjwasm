@@ -5,23 +5,15 @@
 use alloc::borrow::ToOwned;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::AtomicU64;
+use core::time::Duration;
 use core::{cell::UnsafeCell, mem::size_of, ptr::NonNull};
-
-#[cfg(feature = "std")]
-use std::time::Instant;
 
 use wasmparser::ExternalKind;
 
 use super::*;
-use crate::{
-    instance::{
-        inner::{VMArrayCall, VMArrayCallContext, VMRawTableInstance},
-        send_sync_ptr::SendSyncPtr,
-        VMRawMemoryInstance,
-    },
-    module::{ExportItem, ImportFuncLinkage, VMGlobal, VMMemoryVisibility},
-    Error, ExternType, Func, InstanceInner, MemPtr, Module, TableType,
-};
+use crate::module::*;
+use crate::*;
 
 #[derive(Clone, Debug)]
 pub enum Extern {
@@ -29,6 +21,7 @@ pub enum Extern {
     Global(Global),
     Table(Table),
     Memory(Memory),
+    #[cfg(feature = "threads")]
     SharedMemory(SharedMemory),
 }
 
@@ -77,6 +70,7 @@ impl Extern {
     /// memory.
     ///
     /// Returns `None` if this is not a shared memory.
+    #[cfg(feature = "threads")]
     pub fn into_shared_memory(self) -> Option<SharedMemory> {
         match self {
             Extern::SharedMemory(memory) => Some(memory),
@@ -128,6 +122,7 @@ impl From<Memory> for Extern {
     }
 }
 
+#[cfg(feature = "threads")]
 impl From<SharedMemory> for Extern {
     fn from(value: SharedMemory) -> Self {
         Self::SharedMemory(value)
@@ -346,15 +341,18 @@ impl Memory {
     }
 }
 
+#[cfg(feature = "threads")]
 pub struct SharedMemory {
     inner: Box<SharedMemoryInner>,
 }
 
+#[cfg(feature = "threads")]
 struct SharedMemoryInner {
     raw: VMMemoryInstance,
     engine: Engine,
 }
 
+#[cfg(feature = "threads")]
 impl Clone for SharedMemory {
     fn clone(&self) -> Self {
         let new_raw = match &self.inner.raw.raw {
@@ -374,6 +372,7 @@ impl Clone for SharedMemory {
     }
 }
 
+#[cfg(feature = "threads")]
 impl Debug for SharedMemory {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SharedMemory")
@@ -383,13 +382,7 @@ impl Debug for SharedMemory {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum WaitResult {
-    Ok,
-    Mismatch,
-    TimedOut,
-}
-
+#[cfg(feature = "threads")]
 impl SharedMemory {
     pub fn new(engine: &Engine, ty: MemoryType) -> Result<Self> {
         assert!(ty.shared, "MemoryType is not shared memory");
@@ -427,32 +420,90 @@ impl SharedMemory {
         unsafe { self.inner.raw.grow(&self.inner.engine, delta) }
     }
 
-    // TODO: wasm threads
-    #[cfg(feature = "std")]
-    pub fn atomic_notify(&self, addr: u32, count: u32) -> Result<u32> {
-        todo!()
+    pub fn as_raw(&self) -> &VMSharedMemoryInstance {
+        match self.inner.raw.raw {
+            VMRawMemoryInstance::Shared(ref s) => s,
+            _ => unsafe { core::hint::unreachable_unchecked() },
+        }
     }
 
-    // TODO: wasm threads
-    #[cfg(feature = "std")]
+    pub fn atomic_notify(&self, addr: u32, count: u32) -> Result<u32> {
+        if addr as usize >= self.data_size() {
+            return Err(Box::new(Error::MemoryOverflow));
+        }
+        if addr % 4 != 0 {
+            return Err(Box::new(Error::Trap {
+                reason: TrapEnum::HeapMisaligned,
+            }));
+        }
+        let addr = unsafe {
+            self.inner
+                .raw
+                .data_ptr()
+                .add(addr as usize)
+                .cast_const()
+                .cast::<AtomicU32>()
+                .as_ref()
+                .unwrap()
+        };
+        let res = self.as_raw().inner.atomic_notify(addr, count);
+        Ok(res)
+    }
+
     pub fn atomic_wait32(
         &self,
         addr: u32,
         expected: u32,
-        timeout: Option<Instant>,
+        timeout: Option<Duration>,
     ) -> Result<WaitResult> {
-        todo!()
+        if addr as usize >= self.data_size() {
+            return Err(Box::new(Error::MemoryOverflow));
+        }
+        if addr % 4 != 0 {
+            return Err(Box::new(Error::Trap {
+                reason: TrapEnum::HeapMisaligned,
+            }));
+        }
+        let addr = unsafe {
+            self.inner
+                .raw
+                .data_ptr()
+                .add(addr as usize)
+                .cast_const()
+                .cast::<AtomicU32>()
+                .as_ref()
+                .unwrap()
+        };
+        let res = self.as_raw().inner.atomic_wait32(addr, expected, timeout);
+        Ok(res)
     }
 
-    // TODO: wasm threads
-    #[cfg(feature = "std")]
     pub fn atomic_wait64(
         &self,
         addr: u32,
         expected: u64,
-        timeout: Option<Instant>,
+        timeout: Option<Duration>,
     ) -> Result<WaitResult> {
-        todo!()
+        if addr as usize >= self.data_size() {
+            return Err(Box::new(Error::MemoryOverflow));
+        }
+        if addr % 4 != 0 {
+            return Err(Box::new(Error::Trap {
+                reason: TrapEnum::HeapMisaligned,
+            }));
+        }
+        let addr = unsafe {
+            self.inner
+                .raw
+                .data_ptr()
+                .add(addr as usize)
+                .cast_const()
+                .cast::<AtomicU64>()
+                .as_ref()
+                .unwrap()
+        };
+        let res = self.as_raw().inner.atomic_wait64(addr, expected, timeout);
+        Ok(res)
     }
 }
 
@@ -819,13 +870,17 @@ impl Instance {
                 if mem_vis == VMMemoryVisibility::Private {
                     let memory = inner.get_memory().unwrap();
                     Extern::Memory(Memory::from_raw(store, memory))
+                } else if let Some(ext) = instance
+                    .imports
+                    .iter()
+                    .find(|e| matches!(e, Extern::Memory(_)))
+                {
+                    ext.to_owned()
+                } else if mem_vis == VMMemoryVisibility::Shared {
+                    let memory = inner.get_memory().unwrap();
+                    Extern::Memory(Memory::from_raw(store, memory))
                 } else {
-                    instance
-                        .imports
-                        .iter()
-                        .find(|e| matches!(e, Extern::Memory(_)))
-                        .unwrap()
-                        .to_owned()
+                    panic!("Can't find memory export")
                 }
             }
             ExternalKind::Table => {
@@ -879,6 +934,7 @@ impl Instance {
         self.get_export(store, name)?.into_memory()
     }
 
+    #[cfg(feature = "threads")]
     pub fn get_shared_memory(&self, store: impl AsContextMut, name: &str) -> Option<SharedMemory> {
         self.get_export(store, name)?.into_shared_memory()
     }

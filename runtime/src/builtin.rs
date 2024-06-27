@@ -1,27 +1,16 @@
 // Copyright (C) 2023 韩朴宇.  All rights reserved.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-use core::fmt::Display;
+use core::{
+    fmt::Display,
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    time::Duration,
+};
 
 use crate::{
     instance::{InstanceInner, VMContext},
     VMFuncRef,
 };
-
-#[no_mangle]
-pub unsafe extern "C" fn wa2x_memory_grow(vmctx: *mut VMContext, size: u32) -> u32 {
-    InstanceInner::from_vmctx(vmctx, |inst| {
-        let engine = inst.engine();
-        let memory = inst.get_memory().unwrap();
-        let val = match memory.grow(&engine, size) {
-            Ok(old) => old,
-            Err(_) => u32::MAX,
-        };
-        #[cfg(feature = "softmmu")]
-        inst.grow_softmmu(val, val + size);
-        val
-    })
-}
 
 #[derive(Debug, Clone, Copy)]
 #[repr(transparent)]
@@ -41,12 +30,16 @@ pub enum TrapEnum {
     /// `unreachable` instruction
     UnreachableCodeReached = 5,
     StackOverflow = 6,
+    /// unaligned atomic
     HeapMisaligned = 7,
     /// `div_s` instruction
     IntegerOverflow = 8,
     /// `div_s`, `div_u`, `rem_s`, `rem_u` instruction
     IntegerDivisionByZero = 9,
+    /// `trunc_s`, `trunc_u` instruction
     BadConversionToInteger = 10,
+    /// atomic wait on non-shared memory
+    AtomicWaitNonSharedMemory = 11,
 }
 
 impl Display for TrapEnum {
@@ -60,9 +53,13 @@ impl Display for TrapEnum {
             TrapEnum::IndirectCallToNull => f.write_str("call to null func ref"),
             TrapEnum::BadSignature => f.write_str("indirect call type mismatch"),
             TrapEnum::UnreachableCodeReached => f.write_str("unreachable"),
+            TrapEnum::HeapMisaligned => f.write_str("unaligned atomic"),
             TrapEnum::IntegerOverflow => f.write_str("integer overflow"),
             TrapEnum::IntegerDivisionByZero => f.write_str("integer divide by zero"),
             TrapEnum::BadConversionToInteger => f.write_str("invalid conversion to integer"),
+            TrapEnum::AtomicWaitNonSharedMemory => {
+                f.write_str("atomic wait on non-shared memory, expected shared memory")
+            }
             _ => panic!("unknown trap: {self:?}"),
         }
     }
@@ -76,12 +73,19 @@ impl From<TrapCode> for TrapEnum {
             3 => TrapEnum::IndirectCallToNull,
             4 => TrapEnum::BadSignature,
             5 => TrapEnum::UnreachableCodeReached,
+            7 => TrapEnum::HeapMisaligned,
             8 => TrapEnum::IntegerOverflow,
             9 => TrapEnum::IntegerDivisionByZero,
             10 => TrapEnum::BadConversionToInteger,
+            11 => TrapEnum::AtomicWaitNonSharedMemory,
             _ => TrapEnum::Unknown,
         }
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C-unwind" fn wa2x_trap(_vmctx: *mut VMContext, reason: i32) -> ! {
+    crate::panic_any(TrapCode(reason))
 }
 
 // TODO: need rewrite
@@ -108,6 +112,126 @@ pub unsafe extern "C-unwind" fn wa2x_type_check(
 }
 
 #[no_mangle]
-pub unsafe extern "C-unwind" fn wa2x_trap(_vmctx: *mut VMContext, reason: i32) -> ! {
-    crate::panic_any(TrapCode(reason))
+pub unsafe extern "C-unwind" fn wa2x_memory_init(
+    vmctx: *mut VMContext,
+    data_index: u32,
+    len: u32,
+    src_offset: u32,
+    dst_offset: u32,
+) {
+    let err = InstanceInner::from_vmctx(vmctx, |inst| {
+        inst.init_memory(data_index, len, src_offset, dst_offset)
+    });
+    if let Err(e) = err {
+        crate::panic_any(e)
+    }
+}
+
+// TODO: data.drop
+#[no_mangle]
+pub unsafe extern "C-unwind" fn wa2x_data_drop(vmctx: *mut VMContext, data_index: u32) {}
+
+#[no_mangle]
+pub unsafe extern "C" fn wa2x_memory_grow(vmctx: *mut VMContext, size: u32) -> u32 {
+    InstanceInner::from_vmctx(vmctx, |inst| {
+        let engine = inst.engine();
+        let memory = inst.get_memory().unwrap();
+        let val = match memory.grow(&engine, size) {
+            Ok(old) => old,
+            Err(_) => u32::MAX,
+        };
+        #[cfg(feature = "softmmu")]
+        inst.grow_softmmu(val, val + size);
+        val
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C-unwind" fn wa2x_table_init(
+    vmctx: *mut VMContext,
+    elem_index: u32,
+    table: u32,
+    len: u32,
+    src_offset: u32,
+    dst_offset: u32,
+) {
+    let err = InstanceInner::from_vmctx(vmctx, |inst| {
+        inst.init_table(elem_index, table, len, src_offset, dst_offset)
+    });
+    if let Err(e) = err {
+        crate::panic_any(e)
+    }
+}
+
+// TODO: elem.drop
+#[no_mangle]
+pub unsafe extern "C-unwind" fn wa2x_elem_drop(vmctx: *mut VMContext, elem_index: u32) {}
+
+// TODO: table.grow
+#[no_mangle]
+pub unsafe extern "C-unwind" fn wa2x_table_grow(
+    vmctx: *mut VMContext,
+    table: u32,
+    size: u32,
+) -> i32 {
+    crate::panic_any(TrapCode(TrapEnum::Unknown as i32))
+}
+
+#[cfg(feature = "threads")]
+#[no_mangle]
+pub unsafe extern "C-unwind" fn wa2x_atomic_notify(
+    vmctx: *mut VMContext,
+    addr: *mut u32,
+    count: u32,
+) -> u32 {
+    InstanceInner::from_vmctx(vmctx, |inst| match inst.get_shared_memory_inner() {
+        Some(mem) => mem.atomic_notify(AtomicU32::from_ptr(addr), count),
+        None => 0,
+    })
+}
+
+#[cfg(feature = "threads")]
+#[no_mangle]
+pub unsafe extern "C-unwind" fn wa2x_atomic_wait32(
+    vmctx: *mut VMContext,
+    addr: *mut u32,
+    expected: u32,
+    timeout: i64,
+) -> u32 {
+    let timeout = if timeout < 0 {
+        None
+    } else {
+        Some(Duration::from_nanos(timeout as u64))
+    };
+    let res = InstanceInner::from_vmctx(vmctx, |inst| match inst.get_shared_memory_inner() {
+        Some(mem) => Ok(mem.atomic_wait32(AtomicU32::from_ptr(addr), expected, timeout)),
+        None => Err(TrapEnum::AtomicWaitNonSharedMemory),
+    });
+    match res {
+        Ok(res) => res as u32,
+        Err(e) => crate::panic_any(TrapCode(e as i32)),
+    }
+}
+
+#[cfg(feature = "threads")]
+#[no_mangle]
+pub unsafe extern "C-unwind" fn wa2x_atomic_wait64(
+    vmctx: *mut VMContext,
+    addr: *mut u64,
+    expected: u64,
+    timeout: i64,
+) -> u32 {
+    let timeout = if timeout < 0 {
+        None
+    } else {
+        Some(Duration::from_nanos(timeout as u64))
+    };
+    let res = InstanceInner::from_vmctx(vmctx, |inst| match inst.get_shared_memory_inner() {
+        Some(mem) => Ok(mem.atomic_wait64(AtomicU64::from_ptr(addr), expected, timeout)),
+        None => Err(TrapEnum::AtomicWaitNonSharedMemory),
+    });
+    match res {
+        Ok(res) => res as u32,
+        Err(e) => crate::panic_any(TrapCode(e as i32)),
+    }
 }

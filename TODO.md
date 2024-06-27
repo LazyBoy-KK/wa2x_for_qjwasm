@@ -6,6 +6,8 @@
 | --------------------------- | ---- | ----- | ------------------------- |
 | address.wast                | 232  | 260   | todo: trap check          |
 | align.wast                  | 162  | 162   | pass                      |
+| atomic.wast                 | 314  | 314   | pass                      |
+| atomic_wait_notify.wast     | 21   | 21    | pass                      |
 | binary-leb128.wast          | 91   | 91    | pass                      |
 | binary.wast                 | 112  | 112   | pass                      |
 | block.wast                  | 223  | 223   | pass                      |
