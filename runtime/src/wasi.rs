@@ -30,9 +30,9 @@ macros::register_function! {
 
 #[derive(Debug)]
 pub struct WasiState {
-    args: Vec<String>,
-    envs: Vec<(String, String)>,
-    now: Instant,
+    pub args: Vec<String>,
+    pub envs: Vec<(String, String)>,
+    pub now: Instant,
 }
 
 impl WasiState {
@@ -61,7 +61,7 @@ pub trait WasiCtx {
 
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.args_sizes_get"]
-pub unsafe extern "C" fn args_sizes_get(
+pub unsafe extern "C-unwind" fn args_sizes_get(
     vmctx: *mut VMContext,
     argc: MemPtr<u32>,
     argv_buf_size: MemPtr<u32>,
@@ -81,7 +81,7 @@ pub unsafe extern "C" fn args_sizes_get(
 
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.args_get"]
-pub unsafe extern "C" fn args_get(
+pub unsafe extern "C-unwind" fn args_get(
     vmctx: *mut VMContext,
     argv: MemPtr<u32>,
     argv_buf: MemPtr<u8>,
@@ -109,7 +109,7 @@ pub unsafe extern "C" fn args_get(
 
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.clock_time_get"]
-pub unsafe extern "C" fn clock_time_get(
+pub unsafe extern "C-unwind" fn clock_time_get(
     vmctx: *mut VMContext,
     id: i32,
     _precision: i64,
@@ -136,7 +136,7 @@ pub unsafe extern "C" fn clock_time_get(
 
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.fd_close"]
-pub unsafe extern "C" fn fd_close(_vmctx: *mut VMContext, fd: i32) -> i32 {
+pub unsafe extern "C-unwind" fn fd_close(_vmctx: *mut VMContext, fd: i32) -> i32 {
     if fd != 1 && fd != 2 {
         todo!("Unsupported fd: {}", fd);
     }
@@ -145,7 +145,7 @@ pub unsafe extern "C" fn fd_close(_vmctx: *mut VMContext, fd: i32) -> i32 {
 
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.fd_fdstat_get"]
-pub unsafe extern "C" fn fd_fdstat_get(vmctx: *mut VMContext, fd: i32, rp: MemPtr<u8>) -> i32 {
+pub unsafe extern "C-unwind" fn fd_fdstat_get(vmctx: *mut VMContext, fd: i32, rp: MemPtr<u8>) -> i32 {
     if fd != 1 && fd != 2 {
         todo!("Unsupported fd: {}", fd);
     }
@@ -169,7 +169,7 @@ pub unsafe extern "C" fn fd_fdstat_get(vmctx: *mut VMContext, fd: i32, rp: MemPt
 
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.fd_seek"]
-pub unsafe extern "C" fn fd_seek(
+pub unsafe extern "C-unwind" fn fd_seek(
     _vmctx: *mut VMContext,
     fd: i32,
     _offset: i64,
@@ -184,7 +184,7 @@ pub unsafe extern "C" fn fd_seek(
 
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.random_get"]
-pub unsafe extern "C" fn random_get(vmctx: *mut VMContext, ptr: MemPtr<u8>, size: u32) -> i32 {
+pub unsafe extern "C-unwind" fn random_get(vmctx: *mut VMContext, ptr: MemPtr<u8>, size: u32) -> i32 {
     Caller::with(vmctx, |caller: Caller<'_, WasiState>| {
         let inner = caller.inner();
         let mem = inner.get_memory().unwrap();
@@ -196,7 +196,7 @@ pub unsafe extern "C" fn random_get(vmctx: *mut VMContext, ptr: MemPtr<u8>, size
 
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.environ_sizes_get"]
-pub unsafe extern "C" fn environ_sizes_get(
+pub unsafe extern "C-unwind" fn environ_sizes_get(
     vmctx: *mut VMContext,
     number: MemPtr<u32>,
     size: MemPtr<u32>,
@@ -217,7 +217,7 @@ pub unsafe extern "C" fn environ_sizes_get(
 
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.environ_get"]
-pub unsafe extern "C" fn environ_get(
+pub unsafe extern "C-unwind" fn environ_get(
     vmctx: *mut VMContext,
     env_ptr: MemPtr<u32>,
     env_buf_ptr: MemPtr<u8>,
@@ -248,7 +248,7 @@ pub unsafe extern "C" fn environ_get(
 
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.fd_write"]
-pub unsafe extern "C" fn fd_write(
+pub unsafe extern "C-unwind" fn fd_write(
     vmctx: *mut VMContext,
     fd: i32,
     iovs_ptr: MemPtr<u32>,

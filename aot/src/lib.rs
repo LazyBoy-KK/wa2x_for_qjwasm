@@ -108,6 +108,7 @@ struct VMContext<'ctx> {
     tables: Vec<AOTTable>,
     elems: Vec<AOTElem<'ctx>>,
     datas: Vec<AOTData<'ctx>>,
+    datas_count: u32,
     dropmaps_index: VmctxOffset,
     ty: StructType<'ctx>,
     funcref: StructType<'ctx>,
@@ -143,6 +144,7 @@ impl<'ctx> VMContext<'ctx> {
             tables: vec![],
             elems: vec![],
             datas: vec![],
+            datas_count: 0,
             dropmaps_index: VmctxOffset::undef(),
             ty: ctx.opaque_struct_type("VMContext"),
             funcref: ctx.opaque_struct_type("VMFuncRef"),
@@ -780,8 +782,8 @@ impl<'ctx> ModuleContext<'ctx> {
             }
         }
 
-        let dropmaps_len = self.vmctx.datas.len() + self.vmctx.elems.len();
-        let dropmaps_size = dropmaps_len.div_ceil(8) as u32;
+        let dropmaps_len = self.vmctx.elems.len() as u32 + self.vmctx.datas_count;
+        let dropmaps_size = dropmaps_len.div_ceil(8);
         self.vmctx.dropmaps_index =
             builder.add(self.ctx.i8_type().array_type(dropmaps_size).into());
 
@@ -1267,9 +1269,6 @@ impl<'ctx> ModuleContext<'ctx> {
         }
         for (data_index, _, _, _) in data_inits {
             self.visit_data_drop(data_index)?;
-        }
-        if let Some(start) = self.vmctx.start_func {
-            self.visit_call(start)?;
         }
         self.builder.build_return(None)?;
         self.funcs.pop();
@@ -2661,7 +2660,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                 bail!("Can't set on const global")
             }
             AOTGlobal::Defined(g) => {
-                ensure!(g.mutable, "Can't set on const global");
+                ensure!(g.mutable || self.current().is_init, "Can't set on const global");
                 let mut ptr =
                     self.build_get_current_vmctx(g.index, &format!("global{}_ptr", index))?;
                 let ty = g.ty;

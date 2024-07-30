@@ -572,6 +572,18 @@ impl InstanceInner {
         Ok(())
     }
 
+    pub unsafe fn start(&mut self) -> Result<()> {
+        // run start function
+        if let Some(start) = self.module.metadata().start_func {
+            let func = self.get_func(start);
+            let addr = func.native_call;
+            let vmctx = func.vmctx;
+            let func: extern "C-unwind" fn(*mut VMContext) = unsafe { core::mem::transmute(addr) };
+            crate::catch_unwind(vmctx, || func(vmctx))?;
+        }
+        Ok(())
+    }
+
     /// drop memory alloced in init_vmctx
     // keep sync with init_vmctx
     // note that init_vmctx may failed, so some pointer/value maybe null/not initialized.

@@ -221,7 +221,15 @@ impl Metadata {
                             }
                             Operator::RefNull { .. } => todo!("ref"),
                             Operator::RefFunc { .. } => todo!("ref"),
-                            _ => unreachable!(),
+                            _ => {
+                                self.offsets.globals.push(VMGlobal::Mut(VMStoredGlobal {
+                                    offset: 0,
+                                    ty,
+                                    indirect: false,
+                                    mutable: false,
+                                }));
+                                continue;
+                            }
                         };
                         VMGlobal::Const(VMConstGlobal { val: init })
                     };
@@ -245,6 +253,9 @@ impl Metadata {
                         ty: export.kind,
                     });
                 }
+            }
+            Payload::StartSection { func, .. } => {
+                self.start_func = Some(func);
             }
             Payload::ElementSection(elems) => {
                 for elem in elems {

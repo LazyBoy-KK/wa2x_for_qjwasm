@@ -159,6 +159,7 @@ pub struct Metadata {
     pub export2idx: HashMap<&'static str, u32>,
     pub exports: Vec<ExportItem>,
     pub init: Option<NonNull<c_void>>,
+    pub start_func: Option<u32>,
     pub elems: Vec<ElementItem>,
     pub datas: Vec<DataItem>,
     pub customs: Vec<CustomSection>,

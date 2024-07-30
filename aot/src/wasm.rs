@@ -62,7 +62,6 @@ impl<'wasm> CoreWasmContext<'wasm> {
         for payload in Parser::new(0).parse_all(bytes) {
             self.parse_core_wasm_section(payload?)?
         }
-        self.finish_vmctx()?;
         Ok(())
     }
 
@@ -264,6 +263,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 log::debug!("Element section parsed");
             }
             Payload::DataCountSection { count, .. } => {
+                self.llvm.vmctx.datas_count = count;
                 log::debug!("Data sections parsed");
             }
             Payload::CodeSectionStart { .. } => {
@@ -328,6 +328,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 }
             }
             Payload::End(..) => {
+                self.finish_vmctx()?;
                 self.llvm.compile_init_function()?;
                 log::info!("Parsing WebAssembly core module completed")
             }
