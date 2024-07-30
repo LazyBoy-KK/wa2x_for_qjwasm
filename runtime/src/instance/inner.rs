@@ -30,9 +30,8 @@ use super::send_sync_ptr::SendSyncPtr;
 use crate::{
     engine::PAGE_SIZE,
     module::{
-        DataKind, ElementKind, ImportFunc, ImportFuncLinkage, Module, Mutability, Offset,
-        VMConstGlobal, VMGlobal, VMMemory, VMMemoryVisibility, VMOffsets, VMStoredGlobal, VMTable,
-        Val, ValRaw,
+        DataKind, ElementKind, ImportFunc, ImportFuncLinkage, Module, Mutability, VMConstGlobal,
+        VMGlobal, VMMemory, VMMemoryVisibility, VMOffsets, VMStoredGlobal, VMTable, Val, ValRaw,
     },
     *,
 };
@@ -507,18 +506,6 @@ impl InstanceInner {
                 VMMemoryVisibility::Import => {}
             }
         }
-        // initialize defined global
-        for global in module
-            .offsets()
-            .globals
-            .iter()
-            .skip(module.offsets().import_global_count as usize)
-        {
-            match global {
-                VMGlobal::Mut(global) => self.init_global(global),
-                VMGlobal::Const(_) => {}
-            }
-        }
         // initialize defined indirect table
         // direct table is initialized by element segments
         for table in module
@@ -546,74 +533,10 @@ impl InstanceInner {
                 }
             }
         }
-        // initialize active element segments
-        for (elem_index, elem) in module.metadata().elems.iter().enumerate() {
-            match &elem.kind {
-                ElementKind::Active { index, offset } => {
-                    let offset = match offset {
-                        Offset::Const(o) => *o,
-                        Offset::Global(idx) => {
-                            let global_ty = &module.offsets().globals[*idx as usize];
-                            match global_ty {
-                                VMGlobal::Mut(global_ty) => {
-                                    if global_ty.indirect {
-                                        let ptr = self
-                                            .vmctx_plus_offset::<*const u32>(global_ty.offset)
-                                            .read();
-                                        ptr.read()
-                                    } else {
-                                        let ptr = self.vmctx_plus_offset::<u32>(global_ty.offset);
-                                        ptr.read()
-                                    }
-                                }
-                                _ => return Error::invalid_const_expr(),
-                            }
-                        }
-                    };
-                    self.init_table(
-                        elem_index as u32,
-                        *index,
-                        elem.items.len() as u32,
-                        0,
-                        offset,
-                    )?;
-                }
-                _ => {}
-            }
-        }
-        // initialize active data segments
-        for (data_index, data) in module.metadata().datas.iter().enumerate() {
-            match &data.kind {
-                DataKind::Active { offset } => {
-                    let offset = match offset {
-                        Offset::Const(o) => *o,
-                        Offset::Global(idx) => {
-                            let global_ty = &module.offsets().globals[*idx as usize];
-                            match global_ty {
-                                VMGlobal::Mut(global_ty) => {
-                                    if global_ty.indirect {
-                                        let ptr = self
-                                            .vmctx_plus_offset::<*const u32>(global_ty.offset)
-                                            .read();
-                                        ptr.read()
-                                    } else {
-                                        let ptr = self.vmctx_plus_offset::<u32>(global_ty.offset);
-                                        ptr.read()
-                                    }
-                                }
-                                _ => return Error::invalid_const_expr(),
-                            }
-                        }
-                    };
-                    self.init_memory(data_index as u32, data.data.len() as u32, 0, offset)?;
-                }
-                _ => {}
-            }
-        }
         #[cfg(feature = "softmmu")]
         {
             #[cfg(feature = "softmmu_64bit_pte")]
-            if let Some(softmmu_offset) = self.offsets().memory.as_ref().map(|m| m.softmmu) {
+            if let Some(softmmu_offset) = module.offsets().memory.as_ref().map(|m| m.softmmu) {
                 let memory = self.get_memory().unwrap();
                 let softmmu = self.vmctx_plus_offset_mut::<u64>(softmmu_offset);
                 let softmmu = core::slice::from_raw_parts_mut(softmmu, memory.size() as usize);
@@ -625,7 +548,7 @@ impl InstanceInner {
                 softmmu.fill(memory_base >> 16)
             }
             #[cfg(feature = "softmmu_32bit_pte")]
-            if let Some(softmmu_offset) = self.offsets().memory.as_ref().map(|m| m.softmmu) {
+            if let Some(softmmu_offset) = module.offsets().memory.as_ref().map(|m| m.softmmu) {
                 let memory = self.get_memory().unwrap();
                 let softmmu = self.vmctx_plus_offset_mut::<u16>(softmmu_offset);
                 let softmmu = core::slice::from_raw_parts_mut(softmmu, memory.size() as usize);
@@ -641,16 +564,9 @@ impl InstanceInner {
                 softmmu.fill(memory_hi16 as u16)
             }
         }
-        Ok(())
-    }
-
-    pub unsafe fn start(&mut self) -> Result<()> {
-        // run start function
-        if let Some(start) = self.module.metadata().start_func {
-            let func = self.get_func(start);
-            let addr = func.native_call;
-            let vmctx = func.vmctx;
-            let func: extern "C-unwind" fn(*mut VMContext) = unsafe { core::mem::transmute(addr) };
+        if let Some(init) = module.metadata().init {
+            let func: extern "C-unwind" fn(*mut VMContext) = unsafe { core::mem::transmute(init) };
+            let vmctx = self.vmctx();
             crate::catch_unwind(vmctx, || func(vmctx))?;
         }
         Ok(())
@@ -682,24 +598,6 @@ impl InstanceInner {
                 }
                 // drop in store
                 VMMemoryVisibility::Import => {}
-            }
-        }
-        // drop defined global
-        for global in offsets
-            .globals
-            .iter()
-            .skip(offsets.import_global_count as usize)
-        {
-            match global {
-                VMGlobal::Mut(global) => {
-                    if global.indirect {
-                        let ptr = self.vmctx_plus_offset::<*mut u8>(global.offset).read();
-                        if !ptr.is_null() {
-                            VMGlobalInstance::drop_raw(global.ty, ptr)
-                        }
-                    }
-                }
-                VMGlobal::Const(_) => {}
             }
         }
         // drop defined indirect table
@@ -752,16 +650,6 @@ impl InstanceInner {
         let src = &data.data[src_offset..src_offset + len];
         memory.write_unchecked(dst_offset, src);
         Ok(())
-    }
-
-    pub unsafe fn init_global(&mut self, global: &VMStoredGlobal) {
-        if global.indirect {
-            let addr = global.init.into_raw_boxed();
-            self.vmctx_plus_offset_mut::<*mut u8>(global.offset)
-                .write(addr)
-        } else {
-            VMGlobalInstance::write_raw(self.vmctx_plus_offset_mut(global.offset), global.init);
-        }
     }
 
     pub unsafe fn init_table(
@@ -1469,11 +1357,12 @@ impl VMFuncRef {
                 }
                 ValType::Ref(r) => {
                     if r.is_extern_ref() {
-                        *result.next().unwrap_unchecked() = buf.next().unwrap_unchecked().get_val(*ty);
+                        *result.next().unwrap_unchecked() =
+                            buf.next().unwrap_unchecked().get_val(*ty);
                     } else {
                         todo!("unsupport ref: {r:?}")
                     }
-                },
+                }
                 _ => {
                     *result.next().unwrap_unchecked() = buf.next().unwrap_unchecked().get_val(*ty);
                 }

@@ -10,6 +10,7 @@ use wasmparser::Parser;
 
 use crate::{engine::Engine, module::*};
 pub(crate) const METADATA_SYMBOL_NAME: &str = "__wasm\0";
+const INIT_NAME: &str = "__wa2x_init";
 pub(crate) const WASM_MAGIC: u32 = u32::from_le_bytes([b'\0', b'a', b's', b'm']);
 pub(crate) const ELF_MAGIC: u32 = u32::from_le_bytes([0x7fu8, b'E', b'L', b'F']);
 const MACHO_MAGIC: u32 = 0xfeedfacf;
@@ -261,7 +262,9 @@ impl Module {
             let func_addr = library.get_sym(&w2a_name).ok();
             metadata.trampoline.w2a.push(func_addr);
         }
-        metadata.offsets.fill_offset();
+        metadata.init = library.get_sym(INIT_NAME).ok();
+        let dropmaps = metadata.datas.len() + metadata.elems.len();
+        metadata.offsets.fill_offset(dropmaps as u32);
         Ok(Module {
             inner: Arc::new(ModuleInner {
                 engine: engine.clone(),

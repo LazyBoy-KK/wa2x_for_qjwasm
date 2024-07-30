@@ -633,7 +633,6 @@ impl Instance {
             id: instance.clone(),
         };
         store[instance.0].as_mut().set_host_state(Box::new(host));
-        unsafe { store[instance.0].as_mut().start()? };
         Ok(instance)
     }
 

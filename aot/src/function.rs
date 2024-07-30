@@ -186,6 +186,8 @@ pub struct FunctionContext<'ctx> {
     pub(crate) ptr: FunctionValue<'ctx>,
     pub(crate) ty: FuncType,
     pub(crate) memory_base: OnceCell<PointerValue<'ctx>>,
+    // current function is init function
+    pub(crate) is_init: bool,
 }
 
 impl<'ctx> FunctionContext<'ctx> {
@@ -212,6 +214,7 @@ impl<'ctx> FunctionContext<'ctx> {
             ptr,
             ty,
             memory_base: OnceCell::new(),
+            is_init: false,
         }
     }
 

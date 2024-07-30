@@ -1,11 +1,11 @@
 // Copyright (C) 2023-2024 韩朴宇.  All rights reserved.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-use std::ops::Index;
+use std::{fmt::Debug, ops::Index};
 
 use indexmap::IndexSet;
 use inkwell::{context::Context as LLVMContext, types::VectorType, values::FunctionValue};
-use wasmparser::{FuncType, ValType, V128};
+use wasmparser::{ConstExpr, DataKind, ElementKind, FuncType, ValType, V128};
 
 use crate::{driver::Linkage, function::FrameValue};
 
@@ -192,22 +192,36 @@ impl ValRawSize for Val {
 }
 
 #[derive(Debug)]
-pub enum AOTGlobal {
-    Mut(MutGlobal),
+pub enum AOTGlobal<'wasm> {
+    Defined(DefinedGlobal<'wasm>),
     Const(Val),
-    ConstImport(MutGlobal),
 }
 
 #[derive(Debug)]
-pub struct MutGlobal {
+pub struct DefinedGlobal<'wasm> {
     /// index of this global in vmctx struct
     pub(crate) index: VmctxOffset,
     /// type of this global
     pub(crate) ty: ValType,
-    /// this global is import or export and mutable
+    /// Whether or not the global is mutable.
+    pub mutable: bool,
+    /// the constant initializer expression of this global
+    /// simple expression like *.const for const global is stored as AOTGlobal::Const(Val)
+    /// import global don't have initializer
+    pub(crate) init: Option<ConstExpr<'wasm>>,
+}
+
+impl<'wasm> DefinedGlobal<'wasm> {
     /// true: index is *mut Val
     /// false: index is Val
-    pub(crate) indirect: bool,
+    pub fn indirect(&self) -> bool {
+        self.mutable && self.import()
+    }
+
+    /// Whether or not the global is import.
+    pub fn import(&self) -> bool {
+        self.init.is_none()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -226,4 +240,37 @@ pub struct AOTTable {
     /// initial size of this table
     /// maximum of this table if !indirect
     pub(crate) initial: u32,
+}
+
+#[derive(Clone)]
+pub struct AOTElem<'wasm> {
+    pub(crate) kind: ElementKind<'wasm>,
+    pub(crate) len: u32,
+}
+
+impl Debug for AOTElem<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let msg = match self.kind {
+            ElementKind::Active { .. } => "Active",
+            ElementKind::Passive => "Passive",
+            ElementKind::Declared => "Declared",
+        };
+        f.debug_struct("AOTElem").field("kind", &msg).finish()
+    }
+}
+
+#[derive(Clone)]
+pub struct AOTData<'wasm> {
+    pub(crate) kind: DataKind<'wasm>,
+    pub(crate) len: u32,
+}
+
+impl Debug for AOTData<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let msg = match self.kind {
+            DataKind::Active { .. } => "Active",
+            DataKind::Passive => "Passive",
+        };
+        f.debug_struct("AOTData").field("kind", &msg).finish()
+    }
 }

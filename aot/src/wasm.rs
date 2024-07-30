@@ -10,7 +10,7 @@ use wasmparser::{Encoding, Parser, Payload, TableInit, TypeRef};
 
 use crate::{
     driver::{Linkage, ParsedCodeGenOptions},
-    ModuleContext, VMContextMode,
+    AOTData, AOTElem, ModuleContext, VMContextMode,
 };
 
 pub struct CoreWasmContext<'wasm> {
@@ -153,10 +153,9 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     self.llvm.create_table(&table)?;
                     self.table_count += 1;
                     if let TableInit::Expr(constexpr) = table.init {
-                        // TODO: runtime support
-                        todo!("runtime don't support parsing this");
-                        encoding_tables
-                            .table_with_init(table.ty.try_into().unwrap(), &constexpr.try_into()?);
+                        todo!("function references is not yet supported");
+                        // encoding_tables
+                        // .table_with_init(table.ty.try_into().unwrap(), &constexpr.try_into()?);
                     } else {
                         encoding_tables.table(table.ty.try_into().unwrap());
                     }
@@ -206,6 +205,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 log::debug!("Export section parsed");
             }
             Payload::StartSection { func, .. } => {
+                self.llvm.vmctx.start_func = Some(func);
                 self.encoding.section(&wasm_encoder::StartSection {
                     function_index: func,
                 });
@@ -213,14 +213,14 @@ impl<'wasm> CoreWasmContext<'wasm> {
             }
             Payload::ElementSection(elems) => {
                 let mut encoding_elements = wasm_encoder::ElementSection::new();
-                self.llvm.vmctx.elems_count = elems.count();
                 for elem in elems {
                     let elem = elem?;
                     let encoding_const_expr: wasm_encoder::ConstExpr;
                     let encoding_funcs: Vec<u32>;
                     let mut encoding_exprs: Vec<wasm_encoder::ConstExpr>;
+                    let len;
                     encoding_elements.segment(wasm_encoder::ElementSegment {
-                        mode: match elem.kind {
+                        mode: match elem.kind.clone() {
                             wasmparser::ElementKind::Active {
                                 table_index,
                                 offset_expr,
@@ -239,6 +239,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                         elements: match elem.items {
                             wasmparser::ElementItems::Functions(funcs) => {
                                 encoding_funcs = funcs.into_iter().try_collect()?;
+                                len = encoding_funcs.len() as u32;
                                 wasm_encoder::Elements::Functions(&encoding_funcs)
                             }
                             wasmparser::ElementItems::Expressions(ty, exprs) => {
@@ -246,6 +247,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                                 for e in exprs {
                                     encoding_exprs.push(e?.try_into()?)
                                 }
+                                len = encoding_exprs.len() as u32;
                                 wasm_encoder::Elements::Expressions(
                                     ty.try_into().unwrap(),
                                     &encoding_exprs,
@@ -253,12 +255,15 @@ impl<'wasm> CoreWasmContext<'wasm> {
                             }
                         },
                     });
+                    self.llvm.vmctx.elems.push(AOTElem {
+                        kind: elem.kind,
+                        len,
+                    });
                 }
                 self.encoding.section(&encoding_elements);
                 log::debug!("Element section parsed");
             }
             Payload::DataCountSection { count, .. } => {
-                self.llvm.vmctx.datas_count = count;
                 log::debug!("Data sections parsed");
             }
             Payload::CodeSectionStart { .. } => {
@@ -280,6 +285,10 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 let mut encoding_datas = wasm_encoder::DataSection::new();
                 for data in datas {
                     let data = data?;
+                    self.llvm.vmctx.datas.push(AOTData {
+                        kind: data.kind.clone(),
+                        len: data.data.len() as u32,
+                    });
                     let constexpr;
                     encoding_datas.segment(wasm_encoder::DataSegment {
                         mode: match data.kind {
@@ -319,6 +328,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 }
             }
             Payload::End(..) => {
+                self.llvm.compile_init_function()?;
                 log::info!("Parsing WebAssembly core module completed")
             }
             p @ _ => todo!("unknown section: {:?}", p),

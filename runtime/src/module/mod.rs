@@ -158,7 +158,7 @@ pub struct Metadata {
     pub funcs: Vec<InternalFunc>,
     pub export2idx: HashMap<&'static str, u32>,
     pub exports: Vec<ExportItem>,
-    pub start_func: Option<u32>,
+    pub init: Option<NonNull<c_void>>,
     pub elems: Vec<ElementItem>,
     pub datas: Vec<DataItem>,
     pub customs: Vec<CustomSection>,
@@ -175,8 +175,6 @@ pub struct VMOffsets {
     pub tables: Vec<VMTable>,
     pub import_global_count: u32,
     pub import_table_count: u32,
-    pub data_count: u32,
-    pub elem_count: u32,
     pub drop_maps: u32,
 }
 
@@ -218,7 +216,7 @@ impl VMOffset {
 
 impl VMOffsets {
     // keep sync with finish_vmctx_setup
-    pub(crate) fn fill_offset(&mut self) {
+    pub(crate) fn fill_offset(&mut self, dropmaps: u32) {
         let mut size = VMOffset::new();
         if let Some(mem) = &mut self.memory {
             mem.memory_base = size.add_size::<usize>();
@@ -255,7 +253,7 @@ impl VMOffsets {
                 table.len_ptr = 0;
             }
         }
-        let dropmaps_size = (self.data_count + self.elem_count).div_ceil(8);
+        let dropmaps_size = dropmaps.div_ceil(8);
         self.drop_maps = size.add_array::<u8>(dropmaps_size);
         #[cfg(feature = "softmmu")]
         if let Some(mem) = &mut self.memory {
@@ -539,7 +537,6 @@ pub struct VMStoredGlobal {
     pub ty: ValType,
     pub mutable: bool,
     pub indirect: bool,
-    pub init: Val,
 }
 
 impl VMStoredGlobal {
@@ -606,7 +603,7 @@ impl ValRaw {
                     todo!("funcref")
                 }
             }
-            ValType::V128 => unreachable!()
+            ValType::V128 => unreachable!(),
         }
     }
 }
@@ -809,26 +806,13 @@ pub struct ElementItem {
 
 #[derive(Debug)]
 pub enum ElementKind {
-    Active {
-        index: u32,
-        offset: Offset,
-    },
+    Active,
     /// wasm 2.0 reference-types
     /// used by ref.func
     Declared,
     /// wasm 2.0 bulk-memory-operations
     /// used by table.init
     Passive,
-}
-
-#[derive(Debug)]
-/// A instance time const i32 value
-pub enum Offset {
-    /// A i32.const value
-    Const(u32),
-    /// A global.get value
-    /// This contain the index of global
-    Global(u32),
 }
 
 #[derive(Debug)]
@@ -839,9 +823,7 @@ pub struct DataItem {
 
 #[derive(Debug)]
 pub enum DataKind {
-    Active {
-        offset: Offset,
-    },
+    Active,
     /// wasm 2.0 bulk-memory-operations
     /// used by memory.init
     Passive,

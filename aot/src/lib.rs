@@ -2,7 +2,7 @@
 // Copyright (C) 2023-2024 胡昀霏.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-// #![allow(unused_variables)]
+#![allow(unused_variables)]
 #![feature(once_cell_try)]
 #![feature(iterator_try_collect)]
 
@@ -46,9 +46,9 @@ use inkwell::{
 pub use llvm_sys;
 use module::*;
 use wasmparser::{
-    BlockType, BrTable, Export, ExternalKind, FuncType, Global, GlobalType, HeapType, Ieee32,
-    Ieee64, LocalsReader, MemArg, MemoryType, Operator, OperatorsReader, Ordering, RefType, Table,
-    TableType, ValType, VisitOperator,
+    BlockType, BrTable, DataKind, ElementKind, Export, ExternalKind, FuncType, Global, GlobalType,
+    HeapType, Ieee32, Ieee64, LocalsReader, MemArg, MemoryType, Operator, OperatorsReader,
+    Ordering, RefType, Table, TableType, ValType, VisitOperator,
 };
 
 #[derive(Debug, Default)]
@@ -102,11 +102,12 @@ pub enum TrapEnum {
 /// the index of VMContext struct
 struct VMContext<'ctx> {
     memory: Option<AOTMemory>,
-    globals: Vec<AOTGlobal>,
+    globals: Vec<AOTGlobal<'ctx>>,
     import_funcs: Vec<ImportFunc<'ctx>>,
+    start_func: Option<u32>,
     tables: Vec<AOTTable>,
-    elems_count: u32,
-    datas_count: u32,
+    elems: Vec<AOTElem<'ctx>>,
+    datas: Vec<AOTData<'ctx>>,
     dropmaps_index: VmctxOffset,
     ty: StructType<'ctx>,
     funcref: StructType<'ctx>,
@@ -123,6 +124,7 @@ struct VMContext<'ctx> {
     fastfp: bool,
     strictmem: bool,
     simd_strict_align: bool,
+    drop_is_noop: bool,
 }
 
 impl<'ctx> VMContext<'ctx> {
@@ -137,9 +139,10 @@ impl<'ctx> VMContext<'ctx> {
             memory: None,
             globals: vec![],
             import_funcs: vec![],
+            start_func: None,
             tables: vec![],
-            elems_count: 0,
-            datas_count: 0,
+            elems: vec![],
+            datas: vec![],
             dropmaps_index: VmctxOffset::undef(),
             ty: ctx.opaque_struct_type("VMContext"),
             funcref: ctx.opaque_struct_type("VMFuncRef"),
@@ -154,6 +157,7 @@ impl<'ctx> VMContext<'ctx> {
             fastfp: opt.fastfp,
             strictmem: true,
             simd_strict_align: opt.simd_strict_align,
+            drop_is_noop: true,
         }
     }
 }
@@ -583,23 +587,16 @@ impl<'ctx> ModuleContext<'ctx> {
             self.vmctx.ty.is_opaque(),
             "can't change global after setup vmctx"
         );
-        if global.mutable {
-            self.vmctx.globals.push(AOTGlobal::Mut(MutGlobal {
-                index: VmctxOffset::undef(),
-                ty: global.content_type,
-                indirect: true,
-            }));
-        } else {
-            self.vmctx.globals.push(AOTGlobal::ConstImport(MutGlobal {
-                index: VmctxOffset::undef(),
-                ty: global.content_type,
-                indirect: false,
-            }));
-        }
+        self.vmctx.globals.push(AOTGlobal::Defined(DefinedGlobal {
+            index: VmctxOffset::undef(),
+            ty: global.content_type,
+            mutable: global.mutable,
+            init: None,
+        }));
         Ok(())
     }
 
-    pub(crate) fn create_global<'module>(&mut self, global: &Global<'module>) -> Result<()> {
+    pub(crate) fn create_global<'module: 'ctx>(&mut self, global: &Global<'module>) -> Result<()> {
         ensure!(
             self.vmctx.ty.is_opaque(),
             "can't change global after setup vmctx"
@@ -617,16 +614,28 @@ impl<'ctx> ModuleContext<'ctx> {
                     Val::F64(f64::from_bits(value.bits()))
                 }
                 Operator::V128Const { value } if ty == ValType::V128 => Val::V128(value),
+                Operator::GlobalGet { global_index } => {
+                    self.vmctx.globals.push(AOTGlobal::Defined(DefinedGlobal {
+                        index: VmctxOffset::undef(), // set in finish_vmctx_setup
+                        ty,
+                        mutable: false,
+                        init: Some(global.init_expr.clone()),
+                    }));
+                    return Ok(());
+                }
                 Operator::RefNull { .. } => todo!("funcref"),
                 Operator::RefFunc { .. } => todo!("funcref"),
+                // {i32,i64}.{add,sub,mul} is valid when the extended-const proposal is enabled
+                // but they can't be the first instruction of a global initializer
                 _ => bail!("Invalid const expression"),
             };
             self.vmctx.globals.push(AOTGlobal::Const(val))
         } else {
-            self.vmctx.globals.push(AOTGlobal::Mut(MutGlobal {
+            self.vmctx.globals.push(AOTGlobal::Defined(DefinedGlobal {
                 index: VmctxOffset::undef(), // set in finish_vmctx_setup
                 ty: global.ty.content_type,
-                indirect: false, // set if export
+                mutable: true,
+                init: Some(global.init_expr.clone()),
             }));
         }
         Ok(())
@@ -683,15 +692,15 @@ impl<'ctx> ModuleContext<'ctx> {
                     index < self.vmctx.globals.len(),
                     "export global index out of bound"
                 );
-                if let AOTGlobal::Mut(global) = &mut self.vmctx.globals[index] {
-                    global.indirect = true;
-                }
+                // only import and mutable global is indirect
+                // defined global is alaways direct
             }
             ExternalKind::Table => {
                 ensure!(
                     index < self.vmctx.tables.len(),
                     "export table index out of bound"
                 );
+                // TODO: table.grow check
                 self.vmctx.tables[index].indirect = true;
             }
             _ => bail!("Tag is not supported"),
@@ -743,17 +752,14 @@ impl<'ctx> ModuleContext<'ctx> {
         let mut globals = std::mem::take(&mut self.vmctx.globals);
         for g in &mut globals {
             match g {
-                AOTGlobal::Mut(global) => {
-                    global.index = if global.indirect {
+                AOTGlobal::Defined(global) => {
+                    global.index = if global.indirect() {
                         builder.add(ptr_ty.into())
                     } else {
                         builder.add(self.map_wasm_type(global.ty))
                     };
                 }
                 AOTGlobal::Const(_) => {}
-                AOTGlobal::ConstImport(global) => {
-                    global.index = builder.add(self.map_wasm_type(global.ty));
-                }
             }
         }
         self.vmctx.globals = globals;
@@ -774,8 +780,8 @@ impl<'ctx> ModuleContext<'ctx> {
             }
         }
 
-        let dropmaps_len = self.vmctx.datas_count + self.vmctx.elems_count;
-        let dropmaps_size = dropmaps_len.div_ceil(8);
+        let dropmaps_len = self.vmctx.datas.len() + self.vmctx.elems.len();
+        let dropmaps_size = dropmaps_len.div_ceil(8) as u32;
         self.vmctx.dropmaps_index =
             builder.add(self.ctx.i8_type().array_type(dropmaps_size).into());
 
@@ -1152,6 +1158,122 @@ impl<'ctx> ModuleContext<'ctx> {
             }
         }
         self.current += 1;
+        Ok(())
+    }
+
+    fn compile_init_function(&mut self) -> Result<()> {
+        let mut params = vec![];
+        if self.vmctx.vmctx_mode == VMContextMode::FirstParam {
+            params.push(self.ptr_ty().into())
+        }
+        let ty = self.ctx.void_type().fn_type(&params, false);
+        let ptr =
+            self.module
+                .add_function("__wa2x_init", ty, Some(inkwell::module::Linkage::External));
+        utils::set_dso_local(ptr, true);
+        if !self.vmctx.fastfp {
+            let strictfp = Attribute::get_named_enum_kind_id("strictfp");
+            let strictfp = self.ctx.create_enum_attribute(strictfp, 0);
+            ptr.add_attribute(AttributeLoc::Function, strictfp);
+        }
+        let block = self.ctx.append_basic_block(ptr, "entry");
+        self.builder.position_at_end(block);
+        let func_ctx = FunctionContext::new(block, block, vec![], FuncType::new([], []), ptr);
+        let old_current = self.current;
+        self.funcs.push(func_ctx);
+        self.current = self.funcs.len() - 1;
+        self.current_mut().is_init = true;
+
+        let mut global_inits = vec![]; // workaround for borrow checker
+        for (idx, global) in self.vmctx.globals.iter().enumerate() {
+            let g = match global {
+                AOTGlobal::Const(_) => continue,
+                AOTGlobal::Defined(g) => g,
+            };
+            let Some(init) = &g.init else {
+                continue;
+            };
+            global_inits.push((idx, init.clone()))
+        }
+        for (idx, init) in global_inits {
+            let mut ops = init.get_operators_reader();
+            while !ops.eof() {
+                ops.visit_operator(self)??;
+            }
+            self.visit_global_set(idx as u32)?;
+            ensure!(self.current().frames.len() == 1)
+        }
+
+        let mut elem_inits = vec![];
+        for (elem_index, elem) in self.vmctx.elems.iter().enumerate() {
+            if let ElementKind::Active {
+                table_index,
+                offset_expr,
+            } = &elem.kind
+            {
+                let table_index = table_index.unwrap_or(0);
+                elem_inits.push((
+                    elem_index as u32,
+                    table_index,
+                    offset_expr.clone(),
+                    elem.len,
+                ))
+            }
+        }
+        for (elem_index, table_index, init, len) in &elem_inits {
+            // init_expr contains dst_offset
+            let mut ops = init.get_operators_reader();
+            while !ops.eof() {
+                ops.visit_operator(self)??;
+            }
+            // src_offset is 0
+            self.visit_i32_const(0)?;
+            // length of elem
+            self.visit_i32_const(*len as i32)?;
+            self.visit_table_init(*elem_index, *table_index)?;
+            ensure!(self.current().frames.len() == 1)
+        }
+
+        let mut data_inits = vec![];
+        for (data_index, data) in self.vmctx.datas.iter().enumerate() {
+            if let DataKind::Active {
+                memory_index,
+                offset_expr,
+            } = &data.kind
+            {
+                data_inits.push((
+                    data_index as u32,
+                    *memory_index,
+                    offset_expr.clone(),
+                    data.len,
+                ))
+            }
+        }
+        for (data_index, memory_index, init, len) in &data_inits {
+            // init_expr contains dst_offset
+            let mut ops = init.get_operators_reader();
+            while !ops.eof() {
+                ops.visit_operator(self)??;
+            }
+            // src_offset is 0
+            self.visit_i32_const(0)?;
+            // length of data
+            self.visit_i32_const(*len as i32)?;
+            self.visit_memory_init(*data_index, *memory_index)?;
+            ensure!(self.current().frames.len() == 1)
+        }
+        for (elem_index, _, _, _) in elem_inits {
+            self.visit_elem_drop(elem_index)?;
+        }
+        for (data_index, _, _, _) in data_inits {
+            self.visit_data_drop(data_index)?;
+        }
+        if let Some(start) = self.vmctx.start_func {
+            self.visit_call(start)?;
+        }
+        self.builder.build_return(None)?;
+        self.funcs.pop();
+        self.current = old_current;
         Ok(())
     }
 
@@ -1891,7 +2013,7 @@ impl<'ctx> ModuleContext<'ctx> {
             AOTGlobal::Const(_) => {
                 bail!("global.atomic.rmw on const global {}", global_index)
             }
-            AOTGlobal::Mut(g) | AOTGlobal::ConstImport(g) => {
+            AOTGlobal::Defined(g) => {
                 let mut ptr =
                     self.build_get_current_vmctx(g.index, &format!("global{}_ptr", global_index))?;
                 let ty = g.ty;
@@ -1900,7 +2022,7 @@ impl<'ctx> ModuleContext<'ctx> {
                     ValType::I64 => value.get_i64()?,
                     _ => bail!("unsupported type for global.atomic.rmw: {:?}", ty),
                 };
-                if g.indirect {
+                if g.indirect() {
                     ptr = self
                         .builder
                         .build_load(
@@ -2092,6 +2214,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // TODO: insert exceptions proposal here
 
     fn visit_end(&mut self) -> Self::Output {
+        if self.current().is_init {
+            return Ok(());
+        }
         let inst = self.current_mut().exit_block()?;
         match inst {
             BlockInstType::Func { return_block, .. } => {
@@ -2505,11 +2630,11 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                 let val = g.to_frame_value(&self.ctx);
                 self.frame_push(val);
             }
-            AOTGlobal::Mut(g) | AOTGlobal::ConstImport(g) => {
+            AOTGlobal::Defined(g) => {
                 let mut ptr =
                     self.build_get_current_vmctx(g.index, &format!("global{}_ptr", index))?;
                 let ty = g.ty;
-                if g.indirect {
+                if g.indirect() {
                     ptr = self
                         .builder
                         .build_load(self.ptr_ty(), ptr, &format!("global{}_export_ptr", index))?
@@ -2532,14 +2657,15 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             .get(index as usize)
             .context("global.get")?
         {
-            AOTGlobal::Const(_) | AOTGlobal::ConstImport(_) => {
-                bail!("Can't set const global")
+            AOTGlobal::Const(_) => {
+                bail!("Can't set on const global")
             }
-            AOTGlobal::Mut(g) => {
+            AOTGlobal::Defined(g) => {
+                ensure!(g.mutable, "Can't set on const global");
                 let mut ptr =
                     self.build_get_current_vmctx(g.index, &format!("global{}_ptr", index))?;
                 let ty = g.ty;
-                if g.indirect {
+                if g.indirect() {
                     ptr = self
                         .builder
                         .build_load(self.ptr_ty(), ptr, &format!("global{}_export_ptr", index))?
@@ -4388,37 +4514,44 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let src_offset = self.frame_pop().context("memory.init")?.get_i32()?;
         let dst_offset = self.frame_pop().context("memory.init")?.get_i32()?;
 
-        // load dropmap
-        let drop_maps_array =
-            self.build_get_current_vmctx(self.vmctx.dropmaps_index, "dropmaps")?;
-        let arrayitem = unsafe {
-            self.builder.build_gep(
-                self.ctx.i8_type(),
-                drop_maps_array,
-                &[self.ctx.i32_type().const_int(data_index as u64 / 8, false)],
-                "dropmaps_arrayitem",
+        let data_index = if self.current().is_init {
+            self.ctx
+                .i32_type()
+                .const_int(data_index as u64, false)
+                .into()
+        } else {
+            // load dropmap
+            let drop_maps_array =
+                self.build_get_current_vmctx(self.vmctx.dropmaps_index, "dropmaps")?;
+            let arrayitem = unsafe {
+                self.builder.build_gep(
+                    self.ctx.i8_type(),
+                    drop_maps_array,
+                    &[self.ctx.i32_type().const_int(data_index as u64 / 8, false)],
+                    "dropmaps_arrayitem",
+                )?
+            };
+            let mask = 1u8 << (data_index % 8);
+            let mask = self.ctx.i8_type().const_int(mask as u64, false);
+            let item_value = self
+                .builder
+                .build_load(self.ctx.i8_type(), arrayitem, "dropmaps_values")?
+                .into_int_value();
+            let item_value = self.builder.build_and(item_value, mask, "dropmaps_item")?;
+            let droped = self.builder.build_int_compare(
+                IntPredicate::NE,
+                self.ctx.i8_type().const_zero(),
+                item_value,
+                "dropmaps_item_is_droped",
+            )?;
+            // use out of bound data_index to emulate out of bound memory.init after data.drop
+            self.builder.build_select(
+                droped,
+                self.ctx.i32_type().const_int(u32::MAX as u64, false),
+                self.ctx.i32_type().const_int(data_index as u64, false),
+                "data_index",
             )?
         };
-        let mask = 1u8 << (data_index % 8);
-        let mask = self.ctx.i8_type().const_int(mask as u64, false);
-        let item_value = self
-            .builder
-            .build_load(self.ctx.i8_type(), arrayitem, "dropmaps_values")?
-            .into_int_value();
-        let item_value = self.builder.build_and(item_value, mask, "dropmaps_item")?;
-        let droped = self.builder.build_int_compare(
-            IntPredicate::NE,
-            self.ctx.i8_type().const_zero(),
-            item_value,
-            "dropmaps_item_is_droped",
-        )?;
-        // use out of bound data_index to emulate out of bound memory.init after data.drop
-        let data_index = self.builder.build_select(
-            droped,
-            self.ctx.i32_type().const_int(u32::MAX as u64, false),
-            self.ctx.i32_type().const_int(data_index as u64, false),
-            "data_index",
-        )?;
 
         // extern "C-unwind" fn wa2x_memory_init(vmctx: *mut VMContext, data_index: u32, len: u32, src_offset: u32, dst_offset: u32)
         let memory_init = *self.builtins.memory_init.get_or_init(|| {
@@ -4470,19 +4603,21 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             .builder
             .build_or(item_value, mask, "dropmaps_item_new_value")?;
         self.builder.build_store(arrayitem, item_value)?;
-        let data_drop = *self.builtins.data_drop.get_or_init(|| {
-            let ty = [self.ptr_ty().into(), self.ctx.i32_type().into()];
-            let ty = self.ctx.void_type().fn_type(&ty, false);
-            self.module.add_function(
-                "wa2x_data_drop",
-                ty,
-                Some(inkwell::module::Linkage::External),
-            )
-        });
-        let vmctx = self.get_current_vmctx_ptr()?;
-        let data_index = self.ctx.i32_type().const_int(data_index as u64, false);
-        self.builder
-            .build_call(data_drop, &[vmctx.into(), data_index.into()], "")?;
+        if !self.vmctx.drop_is_noop {
+            let data_drop = *self.builtins.data_drop.get_or_init(|| {
+                let ty = [self.ptr_ty().into(), self.ctx.i32_type().into()];
+                let ty = self.ctx.void_type().fn_type(&ty, false);
+                self.module.add_function(
+                    "wa2x_data_drop",
+                    ty,
+                    Some(inkwell::module::Linkage::External),
+                )
+            });
+            let vmctx = self.get_current_vmctx_ptr()?;
+            let data_index = self.ctx.i32_type().const_int(data_index as u64, false);
+            self.builder
+                .build_call(data_drop, &[vmctx.into(), data_index.into()], "")?;
+        }
         Ok(())
     }
 
@@ -4583,38 +4718,45 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let src_offset = self.frame_pop().context("table.init")?.get_i32()?;
         let dst_offset = self.frame_pop().context("table.init")?.get_i32()?;
 
-        // load dropmap
-        let data_index = self.vmctx.datas_count + elem_index;
-        let drop_maps_array =
-            self.build_get_current_vmctx(self.vmctx.dropmaps_index, "dropmaps")?;
-        let arrayitem = unsafe {
-            self.builder.build_gep(
-                self.ctx.i8_type(),
-                drop_maps_array,
-                &[self.ctx.i32_type().const_int(data_index as u64 / 8, false)],
-                "dropmaps_arrayitem",
+        let elem_index = if self.current().is_init {
+            self.ctx
+                .i32_type()
+                .const_int(elem_index as u64, false)
+                .into()
+        } else {
+            // load dropmap
+            let data_index = self.vmctx.datas.len() as u32 + elem_index;
+            let drop_maps_array =
+                self.build_get_current_vmctx(self.vmctx.dropmaps_index, "dropmaps")?;
+            let arrayitem = unsafe {
+                self.builder.build_gep(
+                    self.ctx.i8_type(),
+                    drop_maps_array,
+                    &[self.ctx.i32_type().const_int(data_index as u64 / 8, false)],
+                    "dropmaps_arrayitem",
+                )?
+            };
+            let mask = 1u8 << (data_index % 8);
+            let mask = self.ctx.i8_type().const_int(mask as u64, false);
+            let item_value = self
+                .builder
+                .build_load(self.ctx.i8_type(), arrayitem, "dropmaps_values")?
+                .into_int_value();
+            let item_value = self.builder.build_and(item_value, mask, "dropmaps_item")?;
+            let droped = self.builder.build_int_compare(
+                IntPredicate::NE,
+                self.ctx.i8_type().const_zero(),
+                item_value,
+                "dropmaps_item_is_droped",
+            )?;
+            // use out of bound elem_index to emulate out of bound table.init after elem.drop
+            self.builder.build_select(
+                droped,
+                self.ctx.i32_type().const_int(u32::MAX as u64, false),
+                self.ctx.i32_type().const_int(elem_index as u64, false),
+                "elem_index",
             )?
         };
-        let mask = 1u8 << (data_index % 8);
-        let mask = self.ctx.i8_type().const_int(mask as u64, false);
-        let item_value = self
-            .builder
-            .build_load(self.ctx.i8_type(), arrayitem, "dropmaps_values")?
-            .into_int_value();
-        let item_value = self.builder.build_and(item_value, mask, "dropmaps_item")?;
-        let droped = self.builder.build_int_compare(
-            IntPredicate::NE,
-            self.ctx.i8_type().const_zero(),
-            item_value,
-            "dropmaps_item_is_droped",
-        )?;
-        // use out of bound elem_index to emulate out of bound table.init after elem.drop
-        let elem_index = self.builder.build_select(
-            droped,
-            self.ctx.i32_type().const_int(u32::MAX as u64, false),
-            self.ctx.i32_type().const_int(elem_index as u64, false),
-            "elem_index",
-        )?;
 
         // fn wa2x_table_init(vmctx: *mut VMContext, elem_index: u32, table: u32, len: u32, src_offset: u32, dst_offset: u32)
         let table_init = *self.builtins.table_init.get_or_init(|| {
@@ -4647,7 +4789,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // wasm 2.0 bulk-memory-operations.
     fn visit_elem_drop(&mut self, elem_index: u32) -> Self::Output {
-        let data_index = self.vmctx.datas_count + elem_index;
+        let data_index = self.vmctx.datas.len() as u32 + elem_index;
         let drop_maps_array =
             self.build_get_current_vmctx(self.vmctx.dropmaps_index, "dropmaps")?;
         let arrayitem = unsafe {
@@ -4669,19 +4811,21 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             .build_or(item_value, mask, "dropmaps_item_new_value")?;
         self.builder.build_store(arrayitem, item_value)?;
 
-        let elem_drop = *self.builtins.elem_drop.get_or_init(|| {
-            let ty = [self.ptr_ty().into(), self.ctx.i32_type().into()];
-            let ty = self.ctx.void_type().fn_type(&ty, false);
-            self.module.add_function(
-                "wa2x_elem_drop",
-                ty,
-                Some(inkwell::module::Linkage::External),
-            )
-        });
-        let vmctx = self.get_current_vmctx_ptr()?;
-        let elem_index = self.ctx.i32_type().const_int(elem_index as u64, false);
-        self.builder
-            .build_call(elem_drop, &[vmctx.into(), elem_index.into()], "")?;
+        if !self.vmctx.drop_is_noop {
+            let elem_drop = *self.builtins.elem_drop.get_or_init(|| {
+                let ty = [self.ptr_ty().into(), self.ctx.i32_type().into()];
+                let ty = self.ctx.void_type().fn_type(&ty, false);
+                self.module.add_function(
+                    "wa2x_elem_drop",
+                    ty,
+                    Some(inkwell::module::Linkage::External),
+                )
+            });
+            let vmctx = self.get_current_vmctx_ptr()?;
+            let elem_index = self.ctx.i32_type().const_int(elem_index as u64, false);
+            self.builder
+                .build_call(elem_drop, &[vmctx.into(), elem_index.into()], "")?;
+        }
         Ok(())
     }
 
@@ -4885,8 +5029,33 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // wasm 2.0 reference-types
     // TODO: table.size
-    fn visit_table_size(&mut self, _table: u32) -> Self::Output {
-        todo!()
+    fn visit_table_size(&mut self, table: u32) -> Self::Output {
+        let table_index = table as usize;
+        let table = self.vmctx.tables[table_index].clone();
+        ensure!(
+            table_index < self.vmctx.tables.len(),
+            "table index out of bound"
+        );
+        let len = if table.indirect {
+            let ptr = self.build_get_current_vmctx(
+                table.len_ptr,
+                &format!("table{}_len_ptr_ptr", table_index),
+            )?;
+            let ptr = self
+                .builder
+                .build_load(self.ptr_ty(), ptr, &format!("table{}_len_ptr", table_index))?
+                .into_pointer_value();
+            let val = self.builder.build_load(
+                self.ctx.i32_type(),
+                ptr,
+                &format!("table{}_len", table_index),
+            )?;
+            val.into_int_value()
+        } else {
+            self.ctx.i32_type().const_int(table.initial as _, false)
+        };
+        self.frame_push(FrameValue::I32(len));
+        Ok(())
     }
 
     // typed function references
@@ -5388,7 +5557,8 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             AOTGlobal::Const(_) => {
                 bail!("global.atomic.cmpxchg on const global {}", global_index)
             }
-            AOTGlobal::Mut(g) | AOTGlobal::ConstImport(g) => {
+            AOTGlobal::Defined(g) => {
+                ensure!(g.mutable, "global.atomic.cmpxchg on const global");
                 let mut ptr =
                     self.build_get_current_vmctx(g.index, &format!("global{}_ptr", global_index))?;
                 let ty = g.ty;
@@ -5402,7 +5572,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                     ValType::I64 => expected.get_i64()?,
                     _ => bail!("unsupported type for global.atomic.cmpxchg: {:?}", ty),
                 };
-                if g.indirect {
+                if g.indirect() {
                     ptr = self
                         .builder
                         .build_load(

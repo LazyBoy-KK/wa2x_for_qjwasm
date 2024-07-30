@@ -83,7 +83,6 @@ impl Metadata {
                                 ty: global.content_type,
                                 indirect: global.mutable,
                                 mutable: global.mutable,
-                                init: Val::zero(global.content_type),
                             }))
                         }
                         wasmparser::TypeRef::Func(idx) => {
@@ -195,36 +194,35 @@ impl Metadata {
                 for global in globals {
                     let global = global.context(BinarySnafu)?;
                     let ty = global.ty.content_type;
-                    let init = match global
-                        .init_expr
-                        .get_operators_reader()
-                        .read()
-                        .context(BinarySnafu)?
-                    {
-                        Operator::I32Const { value } if ty == ValType::I32 => Val::I32(value),
-                        Operator::I64Const { value } if ty == ValType::I64 => Val::I64(value),
-                        Operator::F32Const { value } if ty == ValType::F32 => {
-                            Val::F32(f32::from_bits(value.bits()))
-                        }
-                        Operator::F64Const { value } if ty == ValType::F64 => {
-                            Val::F64(f64::from_bits(value.bits()))
-                        }
-                        Operator::V128Const { value } if ty == ValType::V128 => {
-                            Val::V128(u128::from_le_bytes(*value.bytes()))
-                        }
-                        Operator::RefNull { .. } => todo!("ref"),
-                        Operator::RefFunc { .. } => todo!("ref"),
-                        _ => return Error::invalid_const_expr(),
-                    };
                     let global = if global.ty.mutable {
                         VMGlobal::Mut(VMStoredGlobal {
                             offset: 0,
                             ty,
                             indirect: false,
                             mutable: true,
-                            init,
                         })
                     } else {
+                        let init = match global
+                            .init_expr
+                            .get_operators_reader()
+                            .read()
+                            .context(BinarySnafu)?
+                        {
+                            Operator::I32Const { value } if ty == ValType::I32 => Val::I32(value),
+                            Operator::I64Const { value } if ty == ValType::I64 => Val::I64(value),
+                            Operator::F32Const { value } if ty == ValType::F32 => {
+                                Val::F32(f32::from_bits(value.bits()))
+                            }
+                            Operator::F64Const { value } if ty == ValType::F64 => {
+                                Val::F64(f64::from_bits(value.bits()))
+                            }
+                            Operator::V128Const { value } if ty == ValType::V128 => {
+                                Val::V128(u128::from_le_bytes(*value.bytes()))
+                            }
+                            Operator::RefNull { .. } => todo!("ref"),
+                            Operator::RefFunc { .. } => todo!("ref"),
+                            _ => unreachable!(),
+                        };
                         VMGlobal::Const(VMConstGlobal { val: init })
                     };
                     self.offsets.globals.push(global)
@@ -237,13 +235,6 @@ impl Metadata {
                         ExternalKind::Table => {
                             self.offsets.tables[export.index as usize].indirect = true
                         }
-                        ExternalKind::Global => {
-                            if let VMGlobal::Mut(global) =
-                                &mut self.offsets.globals[export.index as usize]
-                            {
-                                global.indirect = true;
-                            }
-                        }
                         _ => {}
                     }
                     self.export2idx
@@ -255,36 +246,11 @@ impl Metadata {
                     });
                 }
             }
-            Payload::StartSection { func, .. } => {
-                self.start_func = Some(func);
-            }
             Payload::ElementSection(elems) => {
-                self.offsets.elem_count = elems.count();
                 for elem in elems {
                     let elem = elem.context(BinarySnafu)?;
                     let kind = match elem.kind {
-                        wasmparser::ElementKind::Active {
-                            table_index,
-                            offset_expr,
-                        } => {
-                            let table_index = table_index.unwrap_or(0);
-                            let offset = match offset_expr
-                                .get_operators_reader()
-                                .read()
-                                .context(BinarySnafu)?
-                            {
-                                Operator::I32Const { value } => Offset::Const(value as u32),
-                                Operator::GlobalGet { global_index } => {
-                                    // type is checked in validation
-                                    Offset::Global(global_index)
-                                }
-                                _ => return Error::invalid_const_expr(),
-                            };
-                            ElementKind::Active {
-                                index: table_index,
-                                offset,
-                            }
-                        }
+                        wasmparser::ElementKind::Active { .. } => ElementKind::Active,
                         // need by ref.func
                         wasmparser::ElementKind::Declared => ElementKind::Declared,
                         // need by table.init
@@ -323,34 +289,10 @@ impl Metadata {
                 }
             }
             Payload::DataSection(datas) => {
-                self.offsets.data_count = datas.count();
                 for data in datas {
                     let data = data.context(BinarySnafu)?;
                     let kind = match data.kind {
-                        wasmparser::DataKind::Active {
-                            memory_index,
-                            offset_expr,
-                        } => {
-                            ensure!(
-                                memory_index == 0,
-                                WIPSnafu {
-                                    proposal: "multi-memory"
-                                }
-                            );
-                            let offset = match offset_expr
-                                .get_operators_reader()
-                                .read()
-                                .context(BinarySnafu)?
-                            {
-                                Operator::I32Const { value } => Offset::Const(value as u32),
-                                Operator::GlobalGet { global_index } => {
-                                    // type is checked in validation
-                                    Offset::Global(global_index)
-                                }
-                                _ => return Error::invalid_const_expr(),
-                            };
-                            DataKind::Active { offset }
-                        }
+                        wasmparser::DataKind::Active { .. } => DataKind::Active,
                         wasmparser::DataKind::Passive => DataKind::Passive,
                     };
                     self.datas.push(DataItem {
