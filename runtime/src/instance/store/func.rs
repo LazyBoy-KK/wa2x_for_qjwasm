@@ -12,8 +12,8 @@ use core::{
 use super::*;
 use crate::{
     instance::inner::{VMArrayCall, VMArrayCallContext},
-    module::ValRaw,
-    AsContext, AsContextMut, Error, FuncType, Result, VMContext, VMFuncRef, Val,
+    module::{ValRaw, ValRawSize},
+    AsContext, AsContextMut, Error, FuncType, Result, VMContext, VMFuncRef, Val, ValType,
 };
 
 pub enum StoredFuncRef {
@@ -78,21 +78,45 @@ impl Func {
     ) -> Self {
         unsafe {
             let ty1 = ty.clone();
+            let params_len = ty.params().iter().map(|t| t.size()).sum();
+            let results_len = ty.results().iter().map(|t| t.size()).sum();
             Func::new_unchecked(store, ty1, move |mut caller, values| {
-                let params_len = ty.params().len();
-                let results_len = ty.results().len();
                 let mut buf = Vec::with_capacity(params_len + results_len);
-                for (idx, ty) in ty.params().into_iter().enumerate() {
-                    buf.push(values[idx].get_val(*ty));
+                let mut valraws = values.iter();
+                for ty in ty.params().into_iter() {
+                    match ty {
+                        ValType::V128 => {
+                            let low = valraws.next().unwrap().v128half;
+                            let high = valraws.next().unwrap().v128half;
+                            buf.push(Val::V128((low as u128) | ((high as u128) << 64)));
+                        }
+                        ValType::Ref(_) => todo!("ref"),
+                        _ => {
+                            buf.push(valraws.next().unwrap().get_val(*ty));
+                        }
+                    }
                 }
                 buf.extend(core::iter::repeat(Val::I32(0)).take(results_len));
                 let (params, results) = buf.split_at_mut(params_len);
                 func(caller.sub_caller(), params, results)?;
-                for (idx, ty) in ty.results().into_iter().enumerate() {
-                    if results[idx].ty() != *ty {
+                let mut results = results.iter();
+                let mut valraws = values.iter_mut();
+                for ty in ty.results().into_iter() {
+                    let res = results.next().unwrap();
+                    if res.ty() != *ty {
                         return Error::type_mismatch();
                     }
-                    values[idx] = results[idx].into_raw();
+                    match ty {
+                        ValType::V128 => {
+                            let [low, high] = res.v128_into_raw();
+                            *valraws.next().unwrap() = low;
+                            *valraws.next().unwrap() = high;
+                        }
+                        ValType::Ref(_) => todo!("ref"),
+                        _ => {
+                            *valraws.next().unwrap() = res.into_raw();
+                        }
+                    }
                 }
                 Ok(())
             })

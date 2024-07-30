@@ -209,8 +209,8 @@ impl Metadata {
                         Operator::F64Const { value } if ty == ValType::F64 => {
                             Val::F64(f64::from_bits(value.bits()))
                         }
-                        Operator::V128Const { .. } if ty == ValType::V128 => {
-                            todo!("v128")
+                        Operator::V128Const { value } if ty == ValType::V128 => {
+                            Val::V128(u128::from_le_bytes(*value.bytes()))
                         }
                         Operator::RefNull { .. } => todo!("ref"),
                         Operator::RefFunc { .. } => todo!("ref"),
@@ -259,6 +259,7 @@ impl Metadata {
                 self.start_func = Some(func);
             }
             Payload::ElementSection(elems) => {
+                self.offsets.elem_count = elems.count();
                 for elem in elems {
                     let elem = elem.context(BinarySnafu)?;
                     let kind = match elem.kind {
@@ -322,6 +323,7 @@ impl Metadata {
                 }
             }
             Payload::DataSection(datas) => {
+                self.offsets.data_count = datas.count();
                 for data in datas {
                     let data = data.context(BinarySnafu)?;
                     let kind = match data.kind {

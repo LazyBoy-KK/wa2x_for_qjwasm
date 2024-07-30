@@ -23,6 +23,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
+use module::ValRawSize;
 use std::thread::Thread;
 
 use super::send_sync_ptr::SendSyncPtr;
@@ -394,16 +395,15 @@ impl InstanceInner {
         match ty.vis {
             VMMemoryVisibility::Private => unreachable!(),
             VMMemoryVisibility::Import => {
-                if let VMRawMemoryInstance::Import(mem) = memory {
-                    let base_ptr: *mut *const u8 =
-                        unsafe { self.vmctx_plus_offset_mut(ty.memory_base) };
-                    let page_num: *mut *mut u32 =
-                        unsafe { self.vmctx_plus_offset_mut(ty.page_num) };
-                    base_ptr.write(mem.base);
-                    page_num.write(mem.page_num)
-                } else {
-                    unreachable!()
-                }
+                let mem = match memory {
+                    VMRawMemoryInstance::Defined(mem) | VMRawMemoryInstance::Import(mem) => mem,
+                    VMRawMemoryInstance::Shared(_) => unreachable!(),
+                };
+                let base_ptr: *mut *const u8 =
+                    unsafe { self.vmctx_plus_offset_mut(ty.memory_base) };
+                let page_num: *mut *mut u32 = unsafe { self.vmctx_plus_offset_mut(ty.page_num) };
+                base_ptr.write(mem.base);
+                page_num.write(mem.page_num)
             }
             VMMemoryVisibility::Shared => {
                 if let VMRawMemoryInstance::Shared(mem) = memory {
@@ -537,6 +537,13 @@ impl InstanceInner {
                     self.vmctx_plus_offset_mut(table.len_ptr);
                 ptr_ptr.write(raw.ptr);
                 len_ptr.write(raw.len_cap);
+            } else {
+                let ptr: *mut VMFuncRef = self.vmctx_plus_offset_mut(table.index);
+                let len = table.initial as usize;
+                let array = core::slice::from_raw_parts_mut(ptr, len);
+                for func in array {
+                    func.type_index = u32::MAX;
+                }
             }
         }
         // initialize active element segments
@@ -721,6 +728,16 @@ impl InstanceInner {
         src_offset: u32,
         dst_offset: u32,
     ) -> Result<()> {
+        // the data is dropped
+        if data_index == u32::MAX {
+            if len == 0 && src_offset == 0 {
+                return Ok(());
+            } else {
+                return Err(Box::new(Error::Trap {
+                    reason: TrapEnum::MemoryOutOfBounds,
+                }));
+            }
+        }
         let module = self.module.clone();
         let mut memory = self.get_memory().unwrap();
         let data = &module.metadata().datas[data_index as usize];
@@ -755,6 +772,16 @@ impl InstanceInner {
         src_offset: u32,
         dst_offset: u32,
     ) -> Result<()> {
+        // the elem is dropped
+        if elem_index == u32::MAX {
+            if len == 0 && src_offset == 0 {
+                return Ok(());
+            } else {
+                return Err(Box::new(Error::Trap {
+                    reason: TrapEnum::TableOutOfBounds,
+                }));
+            }
+        }
         let module = self.module.clone();
         let table = &module.offsets().tables[table as usize];
         let elem = &module.metadata().elems[elem_index as usize];
@@ -856,7 +883,7 @@ impl VMGlobalInstance {
             ValType::I64 => drop(Box::from_raw(ptr as *mut i64)),
             ValType::F32 => drop(Box::from_raw(ptr as *mut f32)),
             ValType::F64 => drop(Box::from_raw(ptr as *mut f64)),
-            ValType::V128 => todo!("v128"),
+            ValType::V128 => drop(Box::from_raw(ptr as *mut u128)),
             ValType::Ref(_) => todo!("ref"),
         }
     }
@@ -868,7 +895,7 @@ impl VMGlobalInstance {
                 ValType::I64 => Val::I64(self.ptr.cast::<i64>().read()),
                 ValType::F32 => Val::F32(self.ptr.cast::<f32>().read()),
                 ValType::F64 => Val::F64(self.ptr.cast::<f64>().read()),
-                ValType::V128 => todo!("v128"),
+                ValType::V128 => Val::V128(self.ptr.cast::<u128>().read()),
                 ValType::Ref(_) => todo!("ref"),
             }
         }
@@ -887,7 +914,7 @@ impl VMGlobalInstance {
             ValType::I64 => ptr.cast::<i64>().write(val.get_i64_unchecked()),
             ValType::F32 => ptr.cast::<f32>().write(val.get_f32_unchecked()),
             ValType::F64 => ptr.cast::<f64>().write(val.get_f64_unchecked()),
-            ValType::V128 => todo!("v128"),
+            ValType::V128 => ptr.cast::<u128>().write(val.get_v128_unchecked()),
             ValType::Ref(_) => todo!("ref"),
         }
     }
@@ -1398,10 +1425,26 @@ impl VMFuncRef {
         params: &[Val],
         results: &mut [Val],
     ) -> Result<()> {
-        let len = params.len().max(results.len());
+        let params_len: usize = params.iter().map(|t| t.size()).sum();
+        let results_len = results.iter().map(|t| t.size()).sum();
+        let len = params_len.max(results_len);
         let mut buf = Vec::with_capacity(len);
         for val in params {
-            buf.push(val.into_raw())
+            match val.ty() {
+                ValType::V128 => {
+                    let [low, high] = val.v128_into_raw();
+                    buf.push(low);
+                    buf.push(high)
+                }
+                ValType::Ref(r) => {
+                    if r.is_extern_ref() {
+                        buf.push(val.into_raw())
+                    } else {
+                        todo!("unsupport ref: {r:?}")
+                    }
+                }
+                _ => buf.push(val.into_raw()),
+            }
         }
         buf.resize_with(len, || ValRaw::i32(0));
 
@@ -1414,9 +1457,29 @@ impl VMFuncRef {
         let vmctx = self.vmctx;
         crate::catch_unwind(vmctx, || unsafe { trampoline(self, buf_ptr) })?;
 
-        for (i, ty) in ty.results().into_iter().enumerate() {
-            results[i] = buf[i].get_val(*ty);
+        let mut result = results.iter_mut();
+        let mut buf = buf.iter();
+        for ty in ty.results().into_iter() {
+            match ty {
+                ValType::V128 => {
+                    let low = buf.next().unwrap_unchecked().v128half;
+                    let high = buf.next().unwrap_unchecked().v128half;
+                    *result.next().unwrap_unchecked() =
+                        Val::V128((low as u128) | ((high as u128) << 64));
+                }
+                ValType::Ref(r) => {
+                    if r.is_extern_ref() {
+                        *result.next().unwrap_unchecked() = buf.next().unwrap_unchecked().get_val(*ty);
+                    } else {
+                        todo!("unsupport ref: {r:?}")
+                    }
+                },
+                _ => {
+                    *result.next().unwrap_unchecked() = buf.next().unwrap_unchecked().get_val(*ty);
+                }
+            }
         }
+        debug_assert!(result.next().is_none());
         Ok(())
     }
 
@@ -1585,7 +1648,7 @@ impl VMTableInstance {
         }
         match &mut self.raw {
             VMRawTableInstance::FuncRefIndirect(ref mut i) => i.grow(delta, init),
-            _ => unreachable!(),
+            _ => Error::table_overflow(),
         }
     }
 

@@ -1,8 +1,11 @@
 // Copyright (C) 2023-2024 韩朴宇.  All rights reserved.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-use inkwell::{context::Context as LLVMContext, values::FunctionValue};
-use wasmparser::{FuncType, ValType};
+use std::ops::Index;
+
+use indexmap::IndexSet;
+use inkwell::{context::Context as LLVMContext, types::VectorType, values::FunctionValue};
+use wasmparser::{FuncType, ValType, V128};
 
 use crate::{driver::Linkage, function::FrameValue};
 
@@ -11,6 +14,90 @@ pub(crate) const VMFUNCREF_VMCTX: u32 = 1;
 pub(crate) const VMFUNCREF_TYPE_INDEX: u32 = 2;
 pub(crate) const VMARRAY_CALL_CONTEXT_TRAMPOLINE: u32 = 0;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct VmctxOffset(u32);
+
+impl VmctxOffset {
+    pub fn get(&self) -> u32 {
+        self.0
+    }
+
+    pub fn undef() -> Self {
+        Self(u32::MAX)
+    }
+
+    pub fn new(index: u32) -> Self {
+        Self(index)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TypeIndex(u32);
+
+impl TypeIndex {
+    pub fn get32(&self) -> u32 {
+        self.0
+    }
+
+    pub fn get(&self) -> usize {
+        self.0 as _
+    }
+
+    pub fn undef() -> Self {
+        Self(u32::MAX)
+    }
+
+    pub fn new(index: u32) -> Self {
+        Self(index)
+    }
+}
+
+#[derive(Debug)]
+pub struct TypeMaps {
+    func_types: IndexSet<FuncType>,
+    type_index: Vec<TypeIndex>,
+}
+
+impl Index<TypeIndex> for TypeMaps {
+    type Output = FuncType;
+
+    fn index(&self, index: TypeIndex) -> &Self::Output {
+        &self.func_types[index.get()]
+    }
+}
+
+impl Index<u32> for TypeMaps {
+    type Output = FuncType;
+
+    fn index(&self, index: u32) -> &Self::Output {
+        let index = self.type_index[index as usize];
+        &self[index]
+    }
+}
+
+impl TypeMaps {
+    pub fn new() -> Self {
+        Self {
+            func_types: IndexSet::new(),
+            type_index: Vec::new(),
+        }
+    }
+    pub fn insert(&mut self, ty: FuncType) -> bool {
+        let (index, inserted) = self.func_types.insert_full(ty.clone());
+        self.type_index.push(TypeIndex::new(index as _));
+        inserted
+    }
+    pub fn len(&self) -> usize {
+        self.func_types.len()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &FuncType> {
+        self.func_types.iter()
+    }
+    pub fn map_type(&self, index: u32) -> TypeIndex {
+        self.type_index[index as usize]
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ImportFunc<'ctx> {
     /// type of this function
@@ -18,11 +105,11 @@ pub struct ImportFunc<'ctx> {
     /// linkage mode
     pub(crate) linkage: Linkage,
     /// the index of address in vmctx
-    pub(crate) index: u32,
+    pub(crate) index: VmctxOffset,
     /// the function value of PLT
     pub(crate) ptr: FunctionValue<'ctx>,
     /// index of type
-    pub(crate) ty_index: u32,
+    pub(crate) ty_index: TypeIndex,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -39,13 +126,13 @@ pub enum MemoryVisibility {
 pub struct AOTMemory {
     /// index of memory_base in vmctx struct.
     /// type: ptr
-    pub(crate) memory_base: u32,
+    pub(crate) memory_base: VmctxOffset,
     /// index of page_num in vmctx struct.
     /// type: u32 for wasm32.
-    pub(crate) page_num: u32,
+    pub(crate) page_num: VmctxOffset,
     /// index of softmmu in vmctx struct.
     /// type: array of u32 or u64
-    pub(crate) softmmu: u32,
+    pub(crate) softmmu: VmctxOffset,
     /// how to access page_num
     /// Private: page_num is u32
     /// Export: page_num is &mut u32
@@ -59,6 +146,7 @@ pub enum Val {
     I64(i64),
     F32(f32),
     F64(f64),
+    V128(V128),
 }
 
 impl Val {
@@ -68,6 +156,37 @@ impl Val {
             Val::I64(i) => FrameValue::I64(ctx.i64_type().const_int(*i as _, false)),
             Val::F32(f) => FrameValue::F32(ctx.f32_type().const_float(*f as _)),
             Val::F64(f) => FrameValue::F64(ctx.f64_type().const_float(*f)),
+            Val::V128(v) => FrameValue::V128({
+                let vals = v
+                    .bytes()
+                    .iter()
+                    .map(|&x| ctx.i8_type().const_int(x as _, false))
+                    .collect::<Vec<_>>();
+                VectorType::const_vector(&vals)
+            }),
+        }
+    }
+}
+
+pub(crate) trait ValRawSize {
+    fn size(&self) -> usize;
+}
+
+impl ValRawSize for ValType {
+    fn size(&self) -> usize {
+        match self {
+            ValType::V128 => 2,
+            ValType::Ref(_) => 4,
+            _ => 1,
+        }
+    }
+}
+
+impl ValRawSize for Val {
+    fn size(&self) -> usize {
+        match self {
+            Val::V128(_) => 2,
+            _ => 1,
         }
     }
 }
@@ -82,7 +201,7 @@ pub enum AOTGlobal {
 #[derive(Debug)]
 pub struct MutGlobal {
     /// index of this global in vmctx struct
-    pub(crate) index: u32,
+    pub(crate) index: VmctxOffset,
     /// type of this global
     pub(crate) ty: ValType,
     /// this global is import or export and mutable
@@ -95,10 +214,10 @@ pub struct MutGlobal {
 // TODO: only funcref (nullable function reference) is supported
 pub struct AOTTable {
     /// index of funcref array in vmctx struct
-    pub(crate) index: u32,
+    pub(crate) index: VmctxOffset,
     /// index of pointer to length in vmctx struct
     /// only when indirect
-    pub(crate) len_ptr: u32,
+    pub(crate) len_ptr: VmctxOffset,
     /// indirect: table is accessed via indirect pointer
     /// when initial != maximum or is import or export
     /// true: index is pointer to {ptr,ptr,ptr}

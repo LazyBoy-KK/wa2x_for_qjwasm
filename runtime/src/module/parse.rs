@@ -133,6 +133,9 @@ impl Module {
                 ImportFuncLinkage::GOT => cmd.arg("--force-linkage=got"),
             };
         }
+        for arg in &engine.config().aot_compiler_args {
+            cmd.arg(arg);
+        }
         let output = cmd.output().context(IOSnafu)?;
         ensure!(
             output.status.success(),

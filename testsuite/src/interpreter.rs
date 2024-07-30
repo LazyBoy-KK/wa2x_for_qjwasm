@@ -9,7 +9,7 @@ use runtime::{
 };
 use std::{fs, path::Path};
 use wast::{
-    core::{HeapType, NanPattern, WastArgCore, WastRetCore},
+    core::{HeapType, NanPattern, V128Pattern, WastArgCore, WastRetCore},
     token::{Float32, Float64, Id, Span},
     QuoteWat, Wast, WastArg, WastDirective, WastExecute, WastInvoke, WastRet, Wat,
 };
@@ -24,7 +24,8 @@ pub struct WastInterpreter {
 impl WastInterpreter {
     pub fn new() -> Result<Self> {
         let mut config = Config::default();
-        config.aot_compiler = std::path::PathBuf::from("/var/tmp/rust/release/wasm-llvm");
+        config.aot_compiler = std::path::PathBuf::from("/var/tmp/rust/debug/wasm-llvm");
+        // config.aot_compiler_args = vec!["--bound-check".into(), "branch".into(), "--check-divided-by-zero".into(), "true".into()];
         config.force_linkage = Some(runtime::ImportFuncLinkage::FuncRef);
         let engine = Engine::new(config)?;
         let store = Store::new(&engine, ());
@@ -146,17 +147,15 @@ impl WastInterpreter {
                     if refty.is_func_ref() {
                         todo!("ref")
                     } else if refty.is_extern_ref() {
-                        todo!("ref")
+                        results.push(Val::ExternRef(Default::default()))
                     } else {
                         todo!("ref")
                     }
                 }
-                // ValType::FuncRef => results.push(Val::FuncRef(Default::default())),
-                // ValType::ExternRef => results.push(Val::ExternRef(Default::default())),
-                ValType::V128 => todo!(),
+                ValType::V128 => results.push(Val::V128(Default::default())),
             }
         }
-        println!("call {name}: {params:?}");
+        println!("> call {name}: {params:?}");
         func.call(&mut self.store, &params, &mut results)?;
         println!("call {name}: {params:?} finished: {results:?}");
         Ok(results)
@@ -453,9 +452,9 @@ fn map_wast_arg_core_to_runtime_val(arg: WastArgCore) -> Val {
         WastArgCore::I64(x) => Val::I64(x),
         WastArgCore::F32(x) => Val::F32(f32::from_bits(x.bits)),
         WastArgCore::F64(x) => Val::F64(f64::from_bits(x.bits)),
-        WastArgCore::V128(_) => todo!(),
+        WastArgCore::V128(x) => Val::V128(u128::from_le_bytes(x.to_le_bytes())),
         WastArgCore::RefNull(ty) => convert_heap_ty(ty),
-        WastArgCore::RefExtern(x) => todo!("ref"),
+        WastArgCore::RefExtern(x) => Val::ExternRef(x),
         WastArgCore::RefHost(x) => todo!("ref"),
     }
 }
@@ -472,7 +471,13 @@ fn check_result(result: &Val, answer: &WastRetCore) -> Result<()> {
             }
             let res = result.i32().unwrap();
             if res != *x {
-                bail!("expected value {}, found {}", x, res);
+                bail!(
+                    "expected value {}, found {} ({:#x} != {:#x})",
+                    x,
+                    res,
+                    x,
+                    res
+                );
             }
         }
         WastRetCore::I64(x) => {
@@ -485,12 +490,75 @@ fn check_result(result: &Val, answer: &WastRetCore) -> Result<()> {
             }
             let res = result.i64().unwrap();
             if res != *x {
-                bail!("expected value {}, found {}", x, res);
+                bail!(
+                    "expected value {}, found {} ({:#x} != {:#x})",
+                    x,
+                    res,
+                    x,
+                    res
+                );
             }
         }
         WastRetCore::F32(x) => check_f32(result, x)?,
         WastRetCore::F64(x) => check_f64(result, x)?,
-        WastRetCore::V128(_) => todo!(),
+        WastRetCore::V128(x) => {
+            if result.ty() != ValType::V128 {
+                bail!(
+                    "expected value type {}, found {}",
+                    ValType::V128,
+                    result.ty()
+                );
+            }
+            let mut res = result.v128().unwrap();
+            match x {
+                V128Pattern::I8x16(arr) => {
+                    for num in arr {
+                        if (res as i8) != *num {
+                            bail!("expected value {}, found {}", num, res as i8);
+                        }
+                        res >>= 8;
+                    }
+                }
+                V128Pattern::I16x8(arr) => {
+                    for num in arr {
+                        if (res as i16) != *num {
+                            bail!("expected value {}, found {}", num, res as i16);
+                        }
+                        res >>= 16;
+                    }
+                }
+                V128Pattern::I32x4(arr) => {
+                    for num in arr {
+                        if (res as i32) != *num {
+                            bail!("expected value {}, found {}", num, res as i32);
+                        }
+                        res >>= 32;
+                    }
+                }
+                V128Pattern::I64x2(arr) => {
+                    for num in arr {
+                        if (res as i64) != *num {
+                            bail!("expected value {}, found {}", num, res as i64);
+                        }
+                        res >>= 64;
+                    }
+                }
+                V128Pattern::F32x4(arr) => {
+                    for num in arr {
+                        let float = f32::from_bits(res as u32);
+                        check_f32(&runtime::Val::F32(float), num)?;
+                        res >>= 32;
+                    }
+                }
+                V128Pattern::F64x2(arr) => {
+                    for num in arr {
+                        let float = f64::from_bits(res as u64);
+                        check_f64(&runtime::Val::F64(float), num)?;
+                        res >>= 64;
+                    }
+                }
+            }
+        }
         WastRetCore::RefNull(heap_type) => match heap_type {
             Some(HeapType::Func) => {
                 if result.ty() != ValType::Ref(RefType::FUNCREF) {
@@ -517,9 +585,11 @@ fn check_result(result: &Val, answer: &WastRetCore) -> Result<()> {
             if result.ty() != ValType::Ref(RefType::EXTERNREF) {
                 bail!("expected ExternRef, found {}", result.ty());
             }
-            todo!()
-            // let val = result.externref().unwrap();
-            // if let Some(extern_ref) = val {
+            let val = result.externref().unwrap();
+            if let Some(extern_ref) = x {
+                if val != *extern_ref {
+                    bail!("expected externref {:?}, found {:?}", extern_ref, val);
+                }
             //     let data = extern_ref.data().downcast_ref::<u32>();
             //     if let Some(inner) = data {
             //         if *inner != *x {
@@ -528,9 +598,9 @@ fn check_result(result: &Val, answer: &WastRetCore) -> Result<()> {
             //     } else {
             //         bail!("expected data type u32 in externref");
             //     }
-            // } else {
-            //     bail!("expected non-null externref, found null reference");
-            // }
+            } else {
+                bail!("expected non-null externref, found null reference");
+            }
         }
         _ => todo!(),
     }
@@ -613,8 +683,8 @@ fn check_f64(val: &Val, answer: &NanPattern<Float64>) -> Result<()> {
 // (module
 //   (global (export "global_i32") i32) ;; 666
 //   (global (export "global_i64") i64) ;; 666
-//   (global (export "global_f32") f32) ;; 0x4426_8000
-//   (global (export "global_f64") f64) ;; 0x4084_d000_0000_0000
+//   (global (export "global_f32") f32) ;; 666.6
+//   (global (export "global_f64") f64) ;; 666.6
 //
 //   (table (export "table") 10 20 funcref)
 //
@@ -641,15 +711,11 @@ pub fn init_spectest(mut store: &mut Store<()>, linker: &mut Linker<()>) -> Resu
     linker.define("spectest", "global_i64", global)?;
 
     let global_ty = GlobalType::new(ValType::F32, Mutability::Const);
-    let global = Global::new(&mut store, global_ty, Val::F32(f32::from_bits(0x4426_8000)))?;
+    let global = Global::new(&mut store, global_ty, Val::F32(666.6))?;
     linker.define("spectest", "global_f32", global)?;
 
     let global_ty = GlobalType::new(ValType::F64, Mutability::Const);
-    let global = Global::new(
-        &mut store,
-        global_ty,
-        Val::F64(f64::from_bits(0x4084_d000_0000_0000)),
-    )?;
+    let global = Global::new(&mut store, global_ty, Val::F64(666.6))?;
     linker.define("spectest", "global_f64", global)?;
 
     // define table
@@ -676,7 +742,7 @@ pub fn init_spectest(mut store: &mut Store<()>, linker: &mut Linker<()>) -> Resu
         "print_i32",
         FuncType::new([ValType::I32], []),
         |caller, params, results| {
-            println!("i32:{:?}", params[0].i32());
+            // println!("i32:{:?}", params[0].i32());
             Ok(())
         },
     )?;
@@ -686,7 +752,7 @@ pub fn init_spectest(mut store: &mut Store<()>, linker: &mut Linker<()>) -> Resu
         "print_i64",
         FuncType::new([ValType::I64], []),
         |caller, params, results| {
-            println!("i64:{:?}", params[0].i64());
+            // println!("i64:{:?}", params[0].i64());
             Ok(())
         },
     )?;
@@ -696,7 +762,7 @@ pub fn init_spectest(mut store: &mut Store<()>, linker: &mut Linker<()>) -> Resu
         "print_f32",
         FuncType::new([ValType::F32], []),
         |caller, params, results| {
-            println!("f32:{:?}", params[0].f32());
+            // println!("f32:{:?}", params[0].f32());
             Ok(())
         },
     )?;
@@ -706,7 +772,7 @@ pub fn init_spectest(mut store: &mut Store<()>, linker: &mut Linker<()>) -> Resu
         "print_f64",
         FuncType::new([ValType::F64], []),
         |caller, params, results| {
-            println!("f64:{:?}", params[0].f64());
+            // println!("f64:{:?}", params[0].f64());
             Ok(())
         },
     )?;
@@ -716,7 +782,7 @@ pub fn init_spectest(mut store: &mut Store<()>, linker: &mut Linker<()>) -> Resu
         "print_i32_f32",
         FuncType::new([ValType::I32, ValType::F32], []),
         |caller, params, results| {
-            println!("i32:{:?} f32:{:?}", params[0].i32(), params[1].f32());
+            // println!("i32:{:?} f32:{:?}", params[0].i32(), params[1].f32());
             Ok(())
         },
     )?;
@@ -726,7 +792,7 @@ pub fn init_spectest(mut store: &mut Store<()>, linker: &mut Linker<()>) -> Resu
         "print_f64_f64",
         FuncType::new([ValType::F64, ValType::F64], []),
         |caller, params, results| {
-            println!("f64:{:?} f64:{:?}", params[0].f64(), params[1].f64());
+            // println!("f64:{:?} f64:{:?}", params[0].f64(), params[1].f64());
             Ok(())
         },
     )?;

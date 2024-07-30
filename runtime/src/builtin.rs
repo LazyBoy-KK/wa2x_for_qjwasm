@@ -50,7 +50,7 @@ impl Display for TrapEnum {
             TrapEnum::TableOutOfBounds => {
                 f.write_str("undefined element: out of bounds table access")
             }
-            TrapEnum::IndirectCallToNull => f.write_str("call to null func ref"),
+            TrapEnum::IndirectCallToNull => f.write_str("uninitialized element"),
             TrapEnum::BadSignature => f.write_str("indirect call type mismatch"),
             TrapEnum::UnreachableCodeReached => f.write_str("unreachable"),
             TrapEnum::HeapMisaligned => f.write_str("unaligned atomic"),
@@ -97,6 +97,9 @@ pub unsafe extern "C-unwind" fn wa2x_type_check(
     func: *const VMFuncRef,
 ) {
     let ref_type = func.as_ref().unwrap();
+    if ref_type.type_index == u32::MAX {
+        crate::panic_any(TrapCode(TrapEnum::IndirectCallToNull as i32))
+    }
     let mismatch;
     if !ref_type.is_null() {
         mismatch = InstanceInner::from_vmctx(vmctx, |inst| {
@@ -127,7 +130,7 @@ pub unsafe extern "C-unwind" fn wa2x_memory_init(
     }
 }
 
-// TODO: data.drop
+// do nothing
 #[no_mangle]
 pub unsafe extern "C-unwind" fn wa2x_data_drop(vmctx: *mut VMContext, data_index: u32) {}
 
@@ -163,7 +166,7 @@ pub unsafe extern "C-unwind" fn wa2x_table_init(
     }
 }
 
-// TODO: elem.drop
+// do nothing
 #[no_mangle]
 pub unsafe extern "C-unwind" fn wa2x_elem_drop(vmctx: *mut VMContext, elem_index: u32) {}
 
@@ -173,8 +176,14 @@ pub unsafe extern "C-unwind" fn wa2x_table_grow(
     vmctx: *mut VMContext,
     table: u32,
     size: u32,
+    init: *const VMFuncRef,
 ) -> i32 {
-    crate::panic_any(TrapCode(TrapEnum::Unknown as i32))
+    let err = InstanceInner::from_vmctx(vmctx, |inst| {
+        let table = &inst.offsets().tables[table as usize];
+        let mut table_inst = inst.get_table(table);
+        table_inst.grow(size, *init)
+    });
+    todo!()
 }
 
 #[cfg(feature = "threads")]

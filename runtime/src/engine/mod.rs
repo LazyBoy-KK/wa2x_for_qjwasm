@@ -5,6 +5,8 @@ use alloc::sync::Arc;
 use core::num::NonZeroU32;
 #[cfg(feature = "std")]
 use std::path::PathBuf;
+use alloc::vec::Vec;
+use alloc::string::String;
 
 use crate::{module::ImportFuncLinkage, Result};
 mod memory;
@@ -26,6 +28,8 @@ pub struct Config {
     pub(crate) cache: PathBuf,
     #[cfg(feature = "external_aot")]
     pub aot_compiler: PathBuf,
+    #[cfg(feature = "external_aot")]
+    pub aot_compiler_args: Vec<String>,
     #[cfg(any(feature = "jit", feature = "external_aot"))]
     pub force_linkage: Option<ImportFuncLinkage>,
 }

@@ -71,6 +71,9 @@ pub struct CodeGenOptions {
     /// Don't follow IEEE float semantics to generate faster code
     #[arg(long)]
     pub fastfp: Option<bool>,
+    /// v128 type is needed align to 16 bytes
+    #[arg(long)]
+    pub simd_strict_align: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -81,7 +84,8 @@ pub struct ParsedCodeGenOptions {
     pub pointer_width: PointerWidth,
     pub check_divided_by_zero: bool,
     pub softmmu_pte_size: PointerWidth,
-    pub fastfp: bool
+    pub fastfp: bool,
+    pub simd_strict_align: bool,
 }
 
 impl From<ParsedCodeGenOptions> for CodeGenOptions {
@@ -92,7 +96,8 @@ impl From<ParsedCodeGenOptions> for CodeGenOptions {
             bound_check: value.memory_mode,
             check_divided_by_zero: Some(value.check_divided_by_zero),
             softmmu_use_32bit_pte: Some(value.softmmu_pte_size == PointerWidth::Bit32),
-            fastfp: Some(value.fastfp)
+            fastfp: Some(value.fastfp),
+            simd_strict_align: Some(value.simd_strict_align),
         }
     }
 }
@@ -191,6 +196,21 @@ pub enum MemoryMode {
 pub enum PointerWidth {
     Bit32,
     Bit64,
+}
+
+impl PointerWidth {
+    pub fn align(self) -> u32 {
+        match self {
+            Self::Bit32 => 4,
+            Self::Bit64 => 8,
+        }
+    }
+    pub fn funcref_size(self) -> u32 {
+        match self {
+            Self::Bit32 => 4 * 4,
+            Self::Bit64 => 8 * 4,
+        }
+    }
 }
 
 impl Default for PointerWidth {
@@ -343,7 +363,8 @@ impl CodeGenContext {
             } else {
                 pointer_width
             },
-            fastfp: codegen_opt.fastfp.unwrap_or(false)
+            fastfp: codegen_opt.fastfp.unwrap_or(false),
+            simd_strict_align: codegen_opt.simd_strict_align.unwrap_or(false),
         };
         if opt.pointer_width == PointerWidth::Bit32 {
             if opt.memory_mode == MemoryMode::Hardware {

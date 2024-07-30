@@ -175,6 +175,9 @@ pub struct VMOffsets {
     pub tables: Vec<VMTable>,
     pub import_global_count: u32,
     pub import_table_count: u32,
+    pub data_count: u32,
+    pub elem_count: u32,
+    pub drop_maps: u32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -252,6 +255,8 @@ impl VMOffsets {
                 table.len_ptr = 0;
             }
         }
+        let dropmaps_size = (self.data_count + self.elem_count).div_ceil(8);
+        self.drop_maps = size.add_array::<u8>(dropmaps_size);
         #[cfg(feature = "softmmu")]
         if let Some(mem) = &mut self.memory {
             use crate::engine::SOFTMMU_SIZE;
@@ -559,6 +564,9 @@ pub union ValRaw {
     pub i64: i64,
     pub f32: f32,
     pub f64: f64,
+    pub v128half: u64,
+    pub funcref: NonNull<VMFuncRef>,
+    pub externref: u32,
 }
 
 macro_rules! val_raw_enum_impl {
@@ -580,7 +588,9 @@ impl ValRaw {
         {i32, i32, get_i32_unchecked},
         {i64, i64, get_i64_unchecked},
         {f32, f32, get_f32_unchecked},
-        {f64, f64, get_f64_unchecked}
+        {f64, f64, get_f64_unchecked},
+        {funcref, NonNull<VMFuncRef>, get_funcref_unchecked},
+        {externref, u32, get_externref_unchecked}
     }
 
     pub unsafe fn get_val(&self, ty: ValType) -> Val {
@@ -589,7 +599,14 @@ impl ValRaw {
             ValType::I64 => Val::I64(self.i64),
             ValType::F32 => Val::F32(self.f32),
             ValType::F64 => Val::F64(self.f64),
-            _ => panic!("try to get Ref from ValRaw"),
+            ValType::Ref(r) => {
+                if r.is_extern_ref() {
+                    Val::ExternRef(self.externref)
+                } else {
+                    todo!("funcref")
+                }
+            }
+            ValType::V128 => unreachable!()
         }
     }
 }
@@ -602,6 +619,7 @@ pub enum Val {
     F64(f64),
     V128(u128),
     FuncRef(Option<Func>),
+    ExternRef(u32),
 }
 
 macro_rules! val_enum_impl {
@@ -633,7 +651,9 @@ impl Val {
         {I64, i64, i64, unwrap_i64, get_i64_unchecked},
         {F32, f32, f32, unwrap_f32, get_f32_unchecked},
         {F64, f64, f64, unwrap_f64, get_f64_unchecked},
-        {FuncRef, Option<Func>, funcref, unwrap_func, get_func_unchecked}
+        {V128, u128, v128, unwrap_v128, get_v128_unchecked},
+        {FuncRef, Option<Func>, funcref, unwrap_func, get_func_unchecked},
+        {ExternRef, u32, externref, unwrap_externref, get_externref_unchecked}
     }
 
     pub fn zero(ty: ValType) -> Val {
@@ -642,7 +662,8 @@ impl Val {
             ValType::I64 => Val::I64(0),
             ValType::F32 => Val::F32(0.),
             ValType::F64 => Val::F64(0.),
-            _ => todo!("v128 or ref"),
+            ValType::V128 => Val::V128(0),
+            _ => todo!("ref"),
         }
     }
 
@@ -658,6 +679,7 @@ impl Val {
             Val::F64(_) => ValType::F64,
             Val::V128(_) => ValType::V128,
             Val::FuncRef(_) => ValType::Ref(RefType::FUNCREF),
+            Val::ExternRef(_) => ValType::Ref(RefType::EXTERNREF),
         }
     }
 
@@ -667,9 +689,27 @@ impl Val {
             Val::I64(v) => ValRaw::i64(v),
             Val::F32(v) => ValRaw::f32(v),
             Val::F64(v) => ValRaw::f64(v),
-            Val::V128(v) => todo!("v128"),
+            Val::ExternRef(r) => ValRaw::externref(r),
+            Val::V128(v) => unreachable!(),
             _ => todo!("funcref"),
         }
+    }
+
+    pub fn v128_into_raw(self) -> [ValRaw; 2] {
+        match self {
+            Val::V128(v) => {
+                let high = ValRaw {
+                    v128half: (v >> 64) as u64,
+                };
+                let low = ValRaw { v128half: v as u64 };
+                [low, high]
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn funcref_into_raw(self) -> [ValRaw; 4] {
+        todo!("ref")
     }
 
     pub fn into_raw_boxed(self) -> *mut u8 {
@@ -680,6 +720,30 @@ impl Val {
             Val::F64(v) => Box::leak(Box::new(v)) as *mut _ as *mut u8,
             Val::V128(v) => Box::leak(Box::new(v)) as *mut _ as *mut u8,
             _ => todo!("funcref"),
+        }
+    }
+}
+
+pub(crate) trait ValRawSize {
+    fn size(&self) -> usize;
+}
+
+impl ValRawSize for ValType {
+    fn size(&self) -> usize {
+        match self {
+            ValType::V128 => 2,
+            ValType::Ref(_) => 4,
+            _ => 1,
+        }
+    }
+}
+
+impl ValRawSize for Val {
+    fn size(&self) -> usize {
+        match self {
+            Val::V128(_) => 2,
+            Val::FuncRef(_) => 4,
+            _ => 1,
         }
     }
 }

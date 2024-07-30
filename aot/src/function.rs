@@ -11,7 +11,7 @@ use inkwell::{
         BasicValueEnum, FloatValue, FunctionValue, IntValue, PhiValue, PointerValue, VectorValue,
     },
 };
-use wasmparser::{FuncType, Operator, ValType, VisitOperator};
+use wasmparser::{FuncType, Operator, RefType, ValType, VisitOperator};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum FrameValue<'ctx> {
@@ -20,12 +20,14 @@ pub enum FrameValue<'ctx> {
     F32(FloatValue<'ctx>),
     F64(FloatValue<'ctx>),
     V128(VectorValue<'ctx>),
+    Ref(RefValue<'ctx>),
     Block(Box<BlockFrameItem<'ctx>>),
-    // Ref as value: post MVP reference-types
 }
 
-struct RefFunc {
-    index: Option<u32>
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct RefValue<'ctx> {
+    pub ptr: PointerValue<'ctx>,
+    pub ty: RefType,
 }
 
 impl<'ctx> std::fmt::Debug for FrameValue<'ctx> {
@@ -42,6 +44,9 @@ impl<'ctx> std::fmt::Debug for FrameValue<'ctx> {
                 }
                 write!(f, "{}", b.inst)
             }
+            FrameValue::Ref(r) => {
+                write!(f, "{:?})", r.ty)
+            }
         }
     }
 }
@@ -54,6 +59,7 @@ impl<'ctx> FrameValue<'ctx> {
             FrameValue::F32(_) => ValType::F32,
             FrameValue::F64(_) => ValType::F64,
             FrameValue::V128(_) => ValType::V128,
+            FrameValue::Ref(r) => ValType::Ref(r.ty),
             _ => unreachable!("exception value, found block frame"),
         }
     }
@@ -65,6 +71,7 @@ impl<'ctx> FrameValue<'ctx> {
             FrameValue::F32(float) => float.into(),
             FrameValue::F64(float) => float.into(),
             FrameValue::V128(vector) => vector.into(),
+            FrameValue::Ref(r) => r.ptr.into(),
             _ => unreachable!("exception value, found block frame"),
         }
     }

@@ -82,13 +82,7 @@ pub fn panic_any<M: 'static + Any + Send>(msg: M) -> ! {
 pub fn catch_unwind<F: Fn() + UnwindSafe>(ctx: *mut VMContext, f: F) -> Result<()> {
     #[cfg(all(feature = "std", any(target_pointer_width = "64", feature = "softmmu")))]
     CUR_INST.set(Some(ctx));
-    match std::panic::catch_unwind(f) {
-        Ok(_) => Ok(()),
-        Err(e) => match e.downcast::<Box<Error>>() {
-            Ok(e) => Err(*e),
-            Err(e) => Err(map_err(e)),
-        },
-    }
+    std::panic::catch_unwind(f).map_err(map_err)
 }
 
 #[cfg(all(feature = "unwinding", not(feature = "disable_unwind")))]
@@ -103,13 +97,7 @@ pub fn panic_any<M: 'static + Any + Send>(msg: M) -> ! {
 pub fn catch_unwind<F: Fn() + UnwindSafe>(ctx: *mut VMContext, f: F) -> Result<()> {
     #[cfg(all(feature = "std", any(target_pointer_width = "64", feature = "softmmu")))]
     CUR_INST.set(Some(ctx));
-    match unwinding::panic::catch_unwind(f) {
-        Ok(_) => Ok(()),
-        Err(e) => match e.downcast::<Box<Error>>() {
-            Ok(e) => Err(*e),
-            Err(e) => Err(map_err(e)),
-        },
-    }
+    unwinding::panic::catch_unwind(f).map_err(map_err)
 }
 
 #[cfg(any(

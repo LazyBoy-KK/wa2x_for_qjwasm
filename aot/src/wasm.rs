@@ -92,8 +92,11 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     for &r in functy.results() {
                         results.push(r.try_into().unwrap())
                     }
-                    self.llvm.types.push(functy.clone());
-                    encoding_types.function(params, results);
+                    if self.llvm.types.insert(functy.clone()) {
+                        encoding_types.function(params, results);
+                    } else {
+                        log::warn!("duplicate type ignored: {:?}", functy);
+                    }
                 }
                 self.encoding.section(&encoding_types);
                 log::debug!("Type section parsed");
@@ -104,13 +107,12 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     let import = import?;
                     let encoding_import = match import.ty {
                         TypeRef::Func(idx) => {
-                            self.llvm.create_import_function(
-                                idx as usize,
-                                import.module,
-                                import.name,
-                            )?;
+                            self.llvm
+                                .create_import_function(idx, import.module, import.name)?;
                             self.func_count += 1;
-                            wasm_encoder::EntityType::Function(idx)
+                            wasm_encoder::EntityType::Function(
+                                self.llvm.types.map_type(idx).get32(),
+                            )
                         }
                         TypeRef::Memory(memory) => {
                             self.llvm.create_memory(memory, true)?;
@@ -136,9 +138,10 @@ impl<'wasm> CoreWasmContext<'wasm> {
             Payload::FunctionSection(funcs) => {
                 let mut encoding_funcs = wasm_encoder::FunctionSection::new();
                 for func in funcs {
-                    let func = func?;
-                    self.llvm.create_next_function(func)?;
-                    encoding_funcs.function(func);
+                    let func_type_index = func?;
+                    let maped_type_index = self.llvm.types.map_type(func_type_index);
+                    self.llvm.create_next_function(maped_type_index)?;
+                    encoding_funcs.function(maped_type_index.get32());
                 }
                 self.encoding.section(&encoding_funcs);
                 log::debug!("Function section parsed");
@@ -150,6 +153,8 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     self.llvm.create_table(&table)?;
                     self.table_count += 1;
                     if let TableInit::Expr(constexpr) = table.init {
+                        // TODO: runtime support
+                        todo!("runtime don't support parsing this");
                         encoding_tables
                             .table_with_init(table.ty.try_into().unwrap(), &constexpr.try_into()?);
                     } else {
@@ -264,7 +269,11 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 let locals = code.get_locals_reader()?;
                 let ops = code.get_operators_reader()?;
                 self.llvm.compile_function(locals, ops)?;
-                log::debug!("CodeSection parsed: func{}", self.func_count);
+                log::debug!(
+                    "CodeSection parsed: func{} {:?}",
+                    self.func_count,
+                    &self.llvm.funcs[self.llvm.current - 1].ty
+                );
                 self.func_count += 1;
             }
             Payload::DataSection(datas) => {
@@ -322,7 +331,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
             return Ok(());
         }
         self.llvm.finish_vmctx_setup()?;
-        // currently array call trampline will be generated only if vmctx mode is first param
+        // TODO: currently array call trampline will be generated only if vmctx mode is first param
         if self.llvm.vmctx.vmctx_mode == VMContextMode::FirstParam {
             let mut have_wtoa = vec![false; self.llvm.types.len()];
             for (i, fty) in self.llvm.types.iter().enumerate() {
@@ -335,13 +344,16 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     // wasm to array trampoline will be generated if a type is used in import function
                     // host can set function value for func table, but array call don't work because
                     // js api don't declare the wasm type for js function
-                    have_wtoa[impfunc.ty_index as usize] = true;
+                    have_wtoa[impfunc.ty_index.get()] = true;
                 }
             }
-            for (idx, have) in have_wtoa.into_iter().enumerate() {
+            for (idx, (have, ty)) in have_wtoa
+                .into_iter()
+                .zip(self.llvm.types.iter())
+                .enumerate()
+            {
                 if have {
-                    self.llvm
-                        .create_wasm_to_array_trampoline(idx, &self.llvm.types[idx])?;
+                    self.llvm.create_wasm_to_array_trampoline(idx, ty)?;
                 }
             }
         }
