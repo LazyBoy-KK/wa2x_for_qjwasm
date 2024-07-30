@@ -24,7 +24,7 @@ total pass tatio: 27628/28247 = 97.8%
 | conversions.wast            | 619  | 619   | pass                      |
 | custom.wast                 | 11   | 11    | pass                      |
 | data.wast                   | 61   | 61    | pass                      |
-| elem.wast                   | 81   | 98    | todo: ref                 |
+| elem.wast                   | 82   | 98    | todo: ref                 |
 | endianness.wast             | 69   | 69    | pass                      |
 | exports.wast                | 96   | 96    | pass                      |
 | f32.wast                    | 2370 | 2514  | todo: nan canonical       |
@@ -41,7 +41,7 @@ total pass tatio: 27628/28247 = 97.8%
 | forward.wast                | 5    | 5     | pass                      |
 | func.wast                   | 172  | 172   | pass                      |
 | func_ptrs.wast              | 36   | 36    | pass                      |
-| global.wast                 | 102  | 110   | todo:ref as value         |
+| global.wast                 | 104  | 110   | todo:ref as value         |
 | i32.wast                    | 460  | 460   | pass                      |
 | i64.wast                    | 416  | 416   | pass                      |
 | if.wast                     | 241  | 241   | pass                      |
@@ -72,7 +72,7 @@ total pass tatio: 27628/28247 = 97.8%
 | ref_is_null.wast            | 2    | 16    | todo:ref                  |
 | ref_null.wast               | 0    | 3     | todo:ref                  |
 | return.wast                 | 84   | 84    | pass                      |
-| select.wast                 | 144  | 148   | todo:ref                  |
+| select.wast                 | 145  | 148   | todo:ref                  |
 | skip-stack-guard-page.wast  | 0    | 10    | todo: stackoverflow check |
 | stack.wast                  | 7    | 7     | pass                      |
 | start.wast                  | 20   | 20    | pass                      |
@@ -84,11 +84,11 @@ total pass tatio: 27628/28247 = 97.8%
 | table_fill.wast             | 9    | 45    | todo:ref                  |
 | table_get.wast              | 5    | 16    | todo:ref                  |
 | table_grow.wast             | 7    | 50    | todo:ref                  |
-| table_init.wast             | 779  | 780   | todo:ref                  |
+| table_init.wast             | 780  | 780   | pass                      |
 | table_set.wast              | 7    | 26    | todo:ref                  |
 | table_size.wast             | 2    | 39    | todo:ref                  |
 | token.wast                  | 58   | 58    | pass                      |
-| traps.wast                  | 14   | 36    | DCE                       |
+| traps.wast                  | 14   | 36    | DCE?                      |
 | type.wast                   | 3    | 3     | pass                      |
 | unreachable.wast            | 64   | 64    | pass                      |
 | unreached-invalid.wast      | 118  | 118   | pass                      |
@@ -103,13 +103,67 @@ total pass tatio: 27628/28247 = 97.8%
 
 ## rewrite init_vmctx
 
-### elem.wast, table_init.wast
+performance regression: 99e2755c1ace1ecd1edf6d2c36a9f8e52e2a1e39
 
-* drop elem for implicitly/declare elements
+**-11.37%**
 
-### global.wast
+old:
 
-* global.get as const expr
+```
+2K performance run parameters for coremark.
+CoreMark Size    : 666
+Total ticks      : 13593
+Total time (secs): 13.593000
+Iterations/Sec   : 44140.366365
+Iterations       : 600000
+Compiler version : Clang 15.0.3 (https://github.com/llvm/llvm-project.git 4a2c05b05ed07f1f620e94f6524a8b4b2760a0b1)
+Compiler flags   : -Os -g -ftlo
+Memory location  : Please put data memory location here
+                        (e.g. code in flash, data on heap etc)
+seedcrc          : 0xe9f5
+[0]crclist       : 0xe714
+[0]crcmatrix     : 0x1fd7
+[0]crcstate      : 0x8e3a
+[0]crcfinal      : 0xa14c
+Correct operation validated. See README.md for run and reporting rules.
+CoreMark 1.0 : 44140.366365 / Clang 15.0.3 (https://github.com/llvm/llvm-project.git 4a2c05b05ed07f1f620e94f6524a8b4b2760a0b1) -Os -g -ftlo / Heap
+```
+
+new:
+
+```
+2K performance run parameters for coremark.
+CoreMark Size    : 666
+Total ticks      : 15336
+Total time (secs): 15.336000
+Iterations/Sec   : 39123.630673
+Iterations       : 600000
+Compiler version : Clang 15.0.3 (https://github.com/llvm/llvm-project.git 4a2c05b05ed07f1f620e94f6524a8b4b2760a0b1)
+Compiler flags   : -Os -g -ftlo
+Memory location  : Please put data memory location here
+                        (e.g. code in flash, data on heap etc)
+seedcrc          : 0xe9f5
+[0]crclist       : 0xe714
+[0]crcmatrix     : 0x1fd7
+[0]crcstate      : 0x8e3a
+[0]crcfinal      : 0xa14c
+Correct operation validated. See README.md for run and reporting rules.
+CoreMark 1.0 : 39123.630673 / Clang 15.0.3 (https://github.com/llvm/llvm-project.git 4a2c05b05ed07f1f620e94f6524a8b4b2760a0b1) -Os -g -ftlo / Heap
+```
+
+## elem.wast
+
+```wasm
+(module
+  (table 10 funcref)
+  (elem $e declare func $f)
+  (func $f)
+  (func (export "init")
+    (table.init $e (i32.const 0) (i32.const 0) (i32.const 1))
+  )
+)
+(assert_trap (invoke "init") "out of bounds table access")
+```
 
 ## global.wast
 
@@ -199,24 +253,32 @@ nan canonical in {f32, f64}.{min ,max}
 
 ### int_exprs.wast
 
---check-divided-by-zero=false
+when pass `--check-divided-by-zero=false` (default on x86)
 
 * x/x is not folded to 1. (x = 0)
-* Test that x%x is not folded to 0. (x = 0)
-* Test that x/0 works
+* x%x is not folded to 0. (x = 0)
+* x/0 works
 
-## table_init table_size
+### Ref as value
 
-* todo
+funcref as value/global
+externref as nullable boxed value
 
-## externref, funcref
-
-现在externref是值类型，应该允许引用类型
-
-- elem.wast
+* elem.wast
+* global.wast
+* ref_func.wast
+* ref_is_null.wast
+* ref_null.wast
+* select.wast
+* table_fill.wast
+* table_get.wast
+* table_grow.wast
+* table_set.wast
+* table_size.wast
 
 ## atomic_wait_notify use-after-free
 
+```
      Running `/var/tmp/rust/x86_64-unknown-linux-musl/debug/testsuite tests/wasm-core/atomic_wait_notify.wast`
 call init: [I64(281474976710655)]
 call init: [I64(281474976710655)] finished: []
@@ -368,6 +430,7 @@ Shadow byte legend (one shadow byte represents 8 application bytes):
   Left alloca redzone:     ca
   Right alloca redzone:    cb
 ==3236045==ABORTING
+```
 
 # imports.wast leak memory and errors
 
@@ -433,6 +496,7 @@ Location:
     testsuite/src/interpreter.rs:116:32
 ```
 
+```
 =================================================================
 ==3490501==ERROR: LeakSanitizer: detected memory leaks
 
@@ -464,13 +528,233 @@ Direct leak of 8 byte(s) in 2 object(s) allocated from:
     #24 0x55ef456ff4bd in main (/var/tmp/rust/x86_64-unknown-linux-musl/debug/testsuite+0x39f4bd)
 
 SUMMARY: AddressSanitizer: 8 byte(s) leaked in 2 allocation(s).
+```
+
+## linking.wast use-after-free
+
+     Running `/var/tmp/rust/x86_64-unknown-linux-musl/debug/testsuite tests/wasm-core/linking.wast`
+```
+> call call: []
+call call: [] finished: [I32(2)]
+> call Mf.call: []
+call Mf.call: [] finished: [I32(2)]
+> call call: []
+call call: [] finished: [I32(3)]
+> call call Mf.call: []
+call call Mf.call: [] finished: [I32(2)]
+> call get: []
+call get: [] finished: [I32(42)]
+> call Mg.get: []
+call Mg.get: [] finished: [I32(42)]
+> call get: []
+call get: [] finished: [I32(43)]
+> call get_mut: []
+call get_mut: [] finished: [I32(142)]
+> call Mg.get_mut: []
+call Mg.get_mut: [] finished: [I32(142)]
+> call set_mut: [I32(241)]
+call set_mut: [I32(241)] finished: []
+> call get_mut: []
+call get_mut: [] finished: [I32(241)]
+> call Mg.get_mut: []
+call Mg.get_mut: [] finished: [I32(241)]
+> call call: [I32(2)]
+call call: [I32(2)] finished: [I32(4)]
+> call Mt.call: [I32(2)]
+call Mt.call: [I32(2)] finished: [I32(4)]
+> call call: [I32(2)]
+call call: [I32(2)] finished: [I32(5)]
+> call call Mt.call: [I32(2)]
+call call Mt.call: [I32(2)] finished: [I32(4)]
+> call call: [I32(1)]
+> call Mt.call: [I32(1)]
+> call call: [I32(1)]
+call call: [I32(1)] finished: [I32(5)]
+> call call Mt.call: [I32(1)]
+> call call: [I32(0)]
+> call Mt.call: [I32(0)]
+> call call: [I32(0)]
+call call: [I32(0)] finished: [I32(5)]
+> call call Mt.call: [I32(0)]
+> call call: [I32(20)]
+> call Mt.call: [I32(20)]
+> call call: [I32(7)]
+> call call Mt.call: [I32(20)]
+> call call: [I32(3)]
+call call: [I32(3)] finished: [I32(-4)]
+> call call: [I32(4)]
+> call call: [I32(3)]
+call call: [I32(3)] finished: [I32(4)]
+> call Mt.call: [I32(3)]
+call Mt.call: [I32(3)] finished: [I32(4)]
+> call call Mt.call: [I32(3)]
+call call Mt.call: [I32(3)] finished: [I32(4)]
+> call call: [I32(3)]
+call call: [I32(3)] finished: [I32(4)]
+> call call: [I32(2)]
+call call: [I32(2)] finished: [I32(-4)]
+> call Mt.call: [I32(2)]
+call Mt.call: [I32(2)] finished: [I32(-4)]
+> call call: [I32(2)]
+call call: [I32(2)] finished: [I32(5)]
+> call call Mt.call: [I32(2)]
+call call Mt.call: [I32(2)] finished: [I32(-4)]
+> call call: [I32(2)]
+call call: [I32(2)] finished: [I32(-4)]
+> call call: [I32(1)]
+call call: [I32(1)] finished: [I32(6)]
+> call Mt.call: [I32(1)]
+call Mt.call: [I32(1)] finished: [I32(6)]
+> call call: [I32(1)]
+call call: [I32(1)] finished: [I32(5)]
+> call call Mt.call: [I32(1)]
+call call Mt.call: [I32(1)] finished: [I32(6)]
+> call call: [I32(1)]
+call call: [I32(1)] finished: [I32(6)]
+> call call: [I32(0)]
+> call Mt.call: [I32(0)]
+> call call: [I32(0)]
+call call: [I32(0)] finished: [I32(5)]
+> call call Mt.call: [I32(0)]
+> call call: [I32(0)]
+> call call: [I32(20)]
+> call call: [I32(7)]
+> call call: [I32(7)]
+=================================================================
+==3579998==ERROR: AddressSanitizer: heap-use-after-free on address 0x50600000a2e0 at pc 0x55e466dca128 bp 0x7ffd5fd1ec60 sp 0x7ffd5fd1ec58
+READ of size 8 at 0x50600000a2e0 thread T0
+/usr/lib/llvm/18/bin/llvm-symbolizer: error: '/home/han/Project/runtime/.tmpoyyIBv/module.so': No such file or directory
+    #0 0x55e466dca127 in core::ptr::non_null::NonNull$LT$T$GT$::as_ref::h599014e8295766e4 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/core/src/ptr/non_null.rs:402:20
+    #1 0x55e466dca127 in alloc::sync::Arc$LT$T$C$A$GT$::inner::hc00726a12989b6ac /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/alloc/src/sync.rs:1836:27
+    #2 0x55e466dca127 in _$LT$alloc..sync..Arc$LT$T$C$A$GT$$u20$as$u20$core..ops..deref..Deref$GT$::deref::h03e4fc7fc1c91696 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/alloc/src/sync.rs:2146:15
+    #3 0x55e466ddd84a in runtime::module::Module::metadata::ha988c4c5c131ef93 /home/han/Project/runtime/runtime/src/module/mod.rs:110:10
+    #4 0x55e466d4f4ff in runtime::instance::inner::VMFuncRef::ty::_$u7b$$u7b$closure$u7d$$u7d$::h766d1b217b6501f7 /home/han/Project/runtime/runtime/src/instance/inner.rs:1365:18
+    #5 0x55e466d4c02a in runtime::instance::inner::InstanceInner::from_vmctx::h666d5d45e876de8b /home/han/Project/runtime/runtime/src/instance/inner.rs:170:9
+    #6 0x55e466d3f8ef in runtime::instance::inner::VMFuncRef::ty::h6cea1a45ff219af3 /home/han/Project/runtime/runtime/src/instance/inner.rs:1364:13
+    #7 0x55e466dacc80 in runtime::builtin::wa2x_type_check::_$u7b$$u7b$closure$u7d$$u7d$::hdfce659cd4531222 /home/han/Project/runtime/runtime/src/builtin.rs:107:13
+    #8 0x55e466d4b4ff in runtime::instance::inner::InstanceInner::from_vmctx::h0f20c96e48cc6b50 /home/han/Project/runtime/runtime/src/instance/inner.rs:170:9
+    #9 0x55e466daa0a0 in wa2x_type_check /home/han/Project/runtime/runtime/src/builtin.rs:105:20
+    #10 0x7fd4dec37553  (/home/han/Project/runtime/.tmpoyyIBv/module.so+0x1553)
+    #11 0x7fd4dec375be  (/home/han/Project/runtime/.tmpoyyIBv/module.so+0x15be)
+    #12 0x55e466d4f79e in runtime::instance::inner::VMFuncRef::call_unchecked::_$u7b$$u7b$closure$u7d$$u7d$::h14c2a2f4cf76173c /home/han/Project/runtime/runtime/src/instance/inner.rs:1458:48
+    #13 0x55e466d57838 in core::ops::function::FnOnce::call_once::h8d2968578202a346 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/core/src/ops/function.rs:250:5
+    #14 0x55e466dcafc6 in std::panicking::try::do_call::h64cb1e4a31aa83ac /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panicking.rs:557:40
+    #15 0x55e466dcaeba in __rust_try bgozb31wcqu3vu3db46gwk409
+    #16 0x55e466dcac23 in std::panicking::try::he7ad63b4019342f5 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panicking.rs:521:19
+    #17 0x55e466dcac23 in std::panic::catch_unwind::h94011634e95c4d46 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panic.rs:350:14
+    #18 0x55e466dabac1 in runtime::unwind::catch_unwind::hb58b76a65b7b707c /home/han/Project/runtime/runtime/src/unwind.rs:85:5
+    #19 0x55e466d40244 in runtime::instance::inner::VMFuncRef::call_unchecked::h69e14ca4c0706173 /home/han/Project/runtime/runtime/src/instance/inner.rs:1458:9
+    #20 0x55e4668ef5ff in runtime::instance::store::func::Func::call::hcf8755f9e0812648 /home/han/Project/runtime/runtime/src/instance/store/func.rs:205:48
+    #21 0x55e4668ccae5 in testsuite::interpreter::WastInterpreter::invoke_handler::hf25dcf6d1643a833 /home/han/Project/runtime/testsuite/src/interpreter.rs:159:9
+    #22 0x55e4668ce8f4 in testsuite::interpreter::WastInterpreter::assert_return::h052a1195ce68869a /home/han/Project/runtime/testsuite/src/interpreter.rs:186:28
+    #23 0x55e466917f14 in testsuite::interpreter::WastInterpreter::run::h8a5ce4cfe876b281 /home/han/Project/runtime/testsuite/src/interpreter.rs:350:21
+    #24 0x55e4668babae in testsuite::run_test::h3db1a06805796486 /home/han/Project/runtime/testsuite/src/main.rs:10:45
+    #25 0x55e4668bc4b6 in testsuite::main::hb560914b653c877e /home/han/Project/runtime/testsuite/src/main.rs:27:9
+    #26 0x55e4669086fa in core::ops::function::FnOnce::call_once::hb8f59705c3e4236d /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/core/src/ops/function.rs:250:5
+    #27 0x55e46691124d in std::sys::backtrace::__rust_begin_short_backtrace::h09124b72b5d9687c /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/sys/backtrace.rs:152:18
+    #28 0x55e466900dc4 in std::rt::lang_start::_$u7b$$u7b$closure$u7d$$u7d$::hfdb8f78506049bb1 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/rt.rs:162:18
+    #29 0x55e466f04ff6 in core::ops::function::impls::_$LT$impl$u20$core..ops..function..FnOnce$LT$A$GT$$u20$for$u20$$RF$F$GT$::call_once::h0c633869f535598f /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/core/src/ops/function.rs:284:13
+    #30 0x55e466f04ff6 in std::panicking::try::do_call::h9b1eb85772834adc /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panicking.rs:557:40
+    #31 0x55e466f04ff6 in std::panicking::try::he9aae974e8bbf2fa /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panicking.rs:521:19
+    #32 0x55e466f04ff6 in std::panic::catch_unwind::h718ce26a1b296680 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panic.rs:350:14
+    #33 0x55e466f04ff6 in std::rt::lang_start_internal::_$u7b$$u7b$closure$u7d$$u7d$::h8749a3b3440528ab /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/rt.rs:141:48
+    #34 0x55e466f04ff6 in std::panicking::try::do_call::h0ed8002c38a5a9f0 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panicking.rs:557:40
+    #35 0x55e466f04ff6 in std::panicking::try::h25a0ea1f78153742 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panicking.rs:521:19
+    #36 0x55e466f04ff6 in std::panic::catch_unwind::h30c14427b055df76 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panic.rs:350:14
+    #37 0x55e466f04ff6 in std::rt::lang_start_internal::h0520a7d82352a371 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/rt.rs:141:20
+    #38 0x55e466900c68 in std::rt::lang_start::h7659ab62126dfe40 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/rt.rs:161:17
+    #39 0x55e4668bc78d in main (/var/tmp/rust/x86_64-unknown-linux-musl/debug/testsuite+0x3a178d)
+
+0x50600000a2e0 is located 0 bytes inside of 49-byte region [0x50600000a2e0,0x50600000a311)
+freed by thread T0 here:
+    #0 0x55e466885397 in free.part.0 /checkout/src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:52:3
+    #1 0x55e466de3594 in alloc::alloc::dealloc::hdbe9acbaa228ecde /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/alloc/src/alloc.rs:119:14
+    #2 0x55e466d342d0 in runtime::instance::inner::InstanceInner::dealloc::h4c795df37d5af027 /home/han/Project/runtime/runtime/src/instance/inner.rs:124:9
+    #3 0x55e466910a06 in runtime::instance::store::types::Instance::new::hb2b214bdcc77d4ff /home/han/Project/runtime/runtime/src/instance/store/types.rs:630:24
+    #4 0x55e466930447 in runtime::instance::store::linker::Linker$LT$T$GT$::instantiate::hb45e9f07d20dc35c /home/han/Project/runtime/runtime/src/instance/store/linker.rs:228:9
+    #5 0x55e4668c9c7c in testsuite::interpreter::WastInterpreter::module_handler::h0e180bcac18024a4 /home/han/Project/runtime/testsuite/src/interpreter.rs:47:24
+    #6 0x55e4668cb1db in testsuite::interpreter::WastInterpreter::assert_trap::h2c55d95e8e1da169 /home/han/Project/runtime/testsuite/src/interpreter.rs:89:38
+    #7 0x55e466917e9b in testsuite::interpreter::WastInterpreter::run::h8a5ce4cfe876b281 /home/han/Project/runtime/testsuite/src/interpreter.rs:337:21
+    #8 0x55e4668babae in testsuite::run_test::h3db1a06805796486 /home/han/Project/runtime/testsuite/src/main.rs:10:45
+    #9 0x55e4668bc4b6 in testsuite::main::hb560914b653c877e /home/han/Project/runtime/testsuite/src/main.rs:27:9
+    #10 0x55e4669086fa in core::ops::function::FnOnce::call_once::hb8f59705c3e4236d /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/core/src/ops/function.rs:250:5
+    #11 0x55e466f04ff6 in core::ops::function::impls::_$LT$impl$u20$core..ops..function..FnOnce$LT$A$GT$$u20$for$u20$$RF$F$GT$::call_once::h0c633869f535598f /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/core/src/ops/function.rs:284:13
+    #12 0x55e466f04ff6 in std::panicking::try::do_call::h9b1eb85772834adc /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panicking.rs:557:40
+    #13 0x55e466f04ff6 in std::panicking::try::he9aae974e8bbf2fa /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panicking.rs:521:19
+    #14 0x55e466f04ff6 in std::panic::catch_unwind::h718ce26a1b296680 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panic.rs:350:14
+    #15 0x55e466f04ff6 in std::rt::lang_start_internal::_$u7b$$u7b$closure$u7d$$u7d$::h8749a3b3440528ab /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/rt.rs:141:48
+    #16 0x55e466f04ff6 in std::panicking::try::do_call::h0ed8002c38a5a9f0 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panicking.rs:557:40
+    #17 0x55e466f04ff6 in std::panicking::try::h25a0ea1f78153742 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panicking.rs:521:19
+    #18 0x55e466f04ff6 in std::panic::catch_unwind::h30c14427b055df76 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panic.rs:350:14
+    #19 0x55e466f04ff6 in std::rt::lang_start_internal::h0520a7d82352a371 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/rt.rs:141:20
+    #20 0x55e466900c68 in std::rt::lang_start::h7659ab62126dfe40 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/rt.rs:161:17
+    #21 0x55e4668bc78d in main (/var/tmp/rust/x86_64-unknown-linux-musl/debug/testsuite+0x3a178d)
+
+previously allocated by thread T0 here:
+    #0 0x55e466886327 in calloc /checkout/src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:75:3
+    #1 0x55e466de2e15 in alloc::alloc::alloc_zeroed::he50fc2914f56d786 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/alloc/src/alloc.rs:172:14
+    #2 0x55e466d3412c in runtime::instance::inner::InstanceInner::new::h343d92d79f6fa612 /home/han/Project/runtime/runtime/src/instance/inner.rs:108:23
+    #3 0x55e466d9ed9b in runtime::instance::store::types::Instance::new_inner::ha3f38fbc8d6f6d1c /home/han/Project/runtime/runtime/src/instance/store/types.rs:641:32
+    #4 0x55e466910a06 in runtime::instance::store::types::Instance::new::hb2b214bdcc77d4ff /home/han/Project/runtime/runtime/src/instance/store/types.rs:630:24
+    #5 0x55e466930447 in runtime::instance::store::linker::Linker$LT$T$GT$::instantiate::hb45e9f07d20dc35c /home/han/Project/runtime/runtime/src/instance/store/linker.rs:228:9
+    #6 0x55e4668c9c7c in testsuite::interpreter::WastInterpreter::module_handler::h0e180bcac18024a4 /home/han/Project/runtime/testsuite/src/interpreter.rs:47:24
+    #7 0x55e4668cb1db in testsuite::interpreter::WastInterpreter::assert_trap::h2c55d95e8e1da169 /home/han/Project/runtime/testsuite/src/interpreter.rs:89:38
+    #8 0x55e466917e9b in testsuite::interpreter::WastInterpreter::run::h8a5ce4cfe876b281 /home/han/Project/runtime/testsuite/src/interpreter.rs:337:21
+    #9 0x55e4668babae in testsuite::run_test::h3db1a06805796486 /home/han/Project/runtime/testsuite/src/main.rs:10:45
+    #10 0x55e4668bc4b6 in testsuite::main::hb560914b653c877e /home/han/Project/runtime/testsuite/src/main.rs:27:9
+    #11 0x55e4669086fa in core::ops::function::FnOnce::call_once::hb8f59705c3e4236d /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/core/src/ops/function.rs:250:5
+    #12 0x55e466f04ff6 in core::ops::function::impls::_$LT$impl$u20$core..ops..function..FnOnce$LT$A$GT$$u20$for$u20$$RF$F$GT$::call_once::h0c633869f535598f /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/core/src/ops/function.rs:284:13
+    #13 0x55e466f04ff6 in std::panicking::try::do_call::h9b1eb85772834adc /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panicking.rs:557:40
+    #14 0x55e466f04ff6 in std::panicking::try::he9aae974e8bbf2fa /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panicking.rs:521:19
+    #15 0x55e466f04ff6 in std::panic::catch_unwind::h718ce26a1b296680 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panic.rs:350:14
+    #16 0x55e466f04ff6 in std::rt::lang_start_internal::_$u7b$$u7b$closure$u7d$$u7d$::h8749a3b3440528ab /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/rt.rs:141:48
+    #17 0x55e466f04ff6 in std::panicking::try::do_call::h0ed8002c38a5a9f0 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panicking.rs:557:40
+    #18 0x55e466f04ff6 in std::panicking::try::h25a0ea1f78153742 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panicking.rs:521:19
+    #19 0x55e466f04ff6 in std::panic::catch_unwind::h30c14427b055df76 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panic.rs:350:14
+    #20 0x55e466f04ff6 in std::rt::lang_start_internal::h0520a7d82352a371 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/rt.rs:141:20
+    #21 0x55e466900c68 in std::rt::lang_start::h7659ab62126dfe40 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/rt.rs:161:17
+    #22 0x55e4668bc78d in main (/var/tmp/rust/x86_64-unknown-linux-musl/debug/testsuite+0x3a178d)
+
+SUMMARY: AddressSanitizer: heap-use-after-free /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/core/src/ptr/non_null.rs:402:20 in core::ptr::non_null::NonNull$LT$T$GT$::as_ref::h599014e8295766e4
+Shadow bytes around the buggy address:
+  0x50600000a000: fd fd fd fd fa fa fa fa fd fd fd fd fd fd fd fd
+  0x50600000a080: fa fa fa fa fd fd fd fd fd fd fd fa fa fa fa fa
+  0x50600000a100: fd fd fd fd fd fd fd fa fa fa fa fa fd fd fd fd
+  0x50600000a180: fd fd fd fa fa fa fa fa fd fd fd fd fd fd fd fd
+  0x50600000a200: fa fa fa fa fd fd fd fd fd fd fd fd fa fa fa fa
+=>0x50600000a280: fd fd fd fd fd fd fd fd fa fa fa fa[fd]fd fd fd
+  0x50600000a300: fd fd fd fa fa fa fa fa fd fd fd fd fd fd fd fd
+  0x50600000a380: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x50600000a400: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x50600000a480: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x50600000a500: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+==3579998==ABORTING
+```
 
 # wasm runtime
 
 * implement ExternRef Table
   * Val::ExternRef implement
   * VMRawTableInstance::ExternRef(VMExternTableInstance) implement
-    * always as indirect table
 
 * Fix import Table
   * type_index map and check
