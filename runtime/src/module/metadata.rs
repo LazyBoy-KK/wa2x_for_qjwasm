@@ -121,6 +121,7 @@ impl Metadata {
                                 } else {
                                     None
                                 },
+                                ty: table.element_type,
                             })
                         }
                         wasmparser::TypeRef::Tag(_) => panic!("unimplemented import type: Tag"),
@@ -152,6 +153,7 @@ impl Metadata {
                         } else {
                             None
                         },
+                        ty: table.ty.element_type,
                     });
                 }
             }
@@ -217,9 +219,13 @@ impl Metadata {
                                 Val::F64(f64::from_bits(value.bits()))
                             }
                             Operator::V128Const { value } if ty == ValType::V128 => {
-                                Val::V128(u128::from_le_bytes(*value.bytes()))
+                                Val::V128(V128::from_le_bytes(*value.bytes()))
                             }
-                            Operator::RefNull { .. } => todo!("ref"),
+                            Operator::RefNull { hty } => match hty {
+                                HeapType::Func => Val::FuncRef(None),
+                                HeapType::Extern => Val::ExternRef(None),
+                                _ => todo!("unsupportd heap type: {:?}", hty),
+                            },
                             Operator::RefFunc { .. } => todo!("ref"),
                             _ => {
                                 self.offsets.globals.push(VMGlobal::Mut(VMStoredGlobal {
@@ -267,17 +273,12 @@ impl Metadata {
                         // need by table.init
                         wasmparser::ElementKind::Passive => ElementKind::Passive,
                     };
-                    let items = match elem.items {
-                        wasmparser::ElementItems::Functions(items) => {
-                            items.into_iter().try_collect().context(BinarySnafu)?
-                        }
+                    let (items, ty) = match elem.items {
+                        wasmparser::ElementItems::Functions(items) => (
+                            items.into_iter().try_collect().context(BinarySnafu)?,
+                            RefType::FUNCREF,
+                        ),
                         wasmparser::ElementItems::Expressions(ty, exprs) => {
-                            ensure!(
-                                ty.is_func_ref(),
-                                WIPSnafu {
-                                    proposal: "reference-types"
-                                }
-                            );
                             let mut items = vec![];
                             for expr in exprs {
                                 match expr
@@ -293,10 +294,10 @@ impl Metadata {
                                     _ => return Error::invalid_const_expr(),
                                 }
                             }
-                            items
+                            (items, ty)
                         }
                     };
-                    self.elems.push(ElementItem { kind, items })
+                    self.elems.push(ElementItem { kind, items, ty })
                 }
             }
             Payload::DataSection(datas) => {

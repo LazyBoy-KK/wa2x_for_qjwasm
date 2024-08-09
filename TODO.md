@@ -9,7 +9,7 @@ total pass tatio: 27628/28247 = 97.8%
 | address.wast                | 232  | 260   | DCE?                      |
 | align.wast                  | 162  | 162   | pass                      |
 | atomic.wast                 | 314  | 314   | pass                      |
-| atomic_wait_notify.wast     | 21   | 21    | pass                      |
+| atomic_wait_notify.wast     | 21   | 21    | pass(uaf!!!)              |
 | binary-leb128.wast          | 91   | 91    | pass                      |
 | binary.wast                 | 112  | 112   | pass                      |
 | block.wast                  | 223  | 223   | pass                      |
@@ -24,7 +24,7 @@ total pass tatio: 27628/28247 = 97.8%
 | conversions.wast            | 619  | 619   | pass                      |
 | custom.wast                 | 11   | 11    | pass                      |
 | data.wast                   | 61   | 61    | pass                      |
-| elem.wast                   | 82   | 98    | todo: ref                 |
+| elem.wast                   | 94   | 98    | todo: ref                 |
 | endianness.wast             | 69   | 69    | pass                      |
 | exports.wast                | 96   | 96    | pass                      |
 | f32.wast                    | 2370 | 2514  | todo: nan canonical       |
@@ -41,11 +41,11 @@ total pass tatio: 27628/28247 = 97.8%
 | forward.wast                | 5    | 5     | pass                      |
 | func.wast                   | 172  | 172   | pass                      |
 | func_ptrs.wast              | 36   | 36    | pass                      |
-| global.wast                 | 104  | 110   | todo:ref as value         |
+| global.wast                 | 108  | 108   | pass                      |
 | i32.wast                    | 460  | 460   | pass                      |
 | i64.wast                    | 416  | 416   | pass                      |
 | if.wast                     | 241  | 241   | pass                      |
-| imports.wast                | 177  | 183   | runtime check             |
+| imports.wast                | 180  | 186   | runtime check             |
 | inline-module.wast          | 1    | 1     | pass                      |
 | int_exprs.wast              | 96   | 108   | const fold?               |
 | int_literals.wast           | 51   | 51    | pass                      |
@@ -70,9 +70,9 @@ total pass tatio: 27628/28247 = 97.8%
 | obsolete-keywords.wast      | 11   | 11    | pass                      |
 | ref_func.wast               | 5    | 17    | todo:ref                  |
 | ref_is_null.wast            | 2    | 16    | todo:ref                  |
-| ref_null.wast               | 0    | 3     | todo:ref                  |
+| ref_null.wast               | 3    | 3     | pass                      |
 | return.wast                 | 84   | 84    | pass                      |
-| select.wast                 | 145  | 148   | todo:ref                  |
+| select.wast                 | 148  | 148   | pass                      |
 | skip-stack-guard-page.wast  | 0    | 10    | todo: stackoverflow check |
 | stack.wast                  | 7    | 7     | pass                      |
 | start.wast                  | 20   | 20    | pass                      |
@@ -81,8 +81,8 @@ total pass tatio: 27628/28247 = 97.8%
 | table-sub.wast              | 2    | 2     | pass                      |
 | table.wast                  | 19   | 19    | pass                      |
 | table_copy.wast             | 1728 | 1728  | pass                      |
-| table_fill.wast             | 9    | 45    | todo:ref                  |
-| table_get.wast              | 5    | 16    | todo:ref                  |
+| table_fill.wast             | 43   | 45    | todo:ref                  |
+| table_get.wast              | 16   | 16    | todo:ref                  |
 | table_grow.wast             | 7    | 50    | todo:ref                  |
 | table_init.wast             | 780  | 780   | pass                      |
 | table_set.wast              | 7    | 26    | todo:ref                  |
@@ -101,13 +101,13 @@ total pass tatio: 27628/28247 = 97.8%
 
 ## issue found by testsuite
 
-## rewrite init_vmctx
+### rewrite init_vmctx
 
 performance regression: 99e2755c1ace1ecd1edf6d2c36a9f8e52e2a1e39
 
-**-11.37%**
+zen4: **-11.37%**
 
-old:
+zen4 old:
 
 ```
 2K performance run parameters for coremark.
@@ -129,7 +129,7 @@ Correct operation validated. See README.md for run and reporting rules.
 CoreMark 1.0 : 44140.366365 / Clang 15.0.3 (https://github.com/llvm/llvm-project.git 4a2c05b05ed07f1f620e94f6524a8b4b2760a0b1) -Os -g -ftlo / Heap
 ```
 
-new:
+zen4 new:
 
 ```
 2K performance run parameters for coremark.
@@ -151,53 +151,25 @@ Correct operation validated. See README.md for run and reporting rules.
 CoreMark 1.0 : 39123.630673 / Clang 15.0.3 (https://github.com/llvm/llvm-project.git 4a2c05b05ed07f1f620e94f6524a8b4b2760a0b1) -Os -g -ftlo / Heap
 ```
 
-## elem.wast
+m1 old:
 
-```wasm
-(module
-  (table 10 funcref)
-  (elem $e declare func $f)
-  (func $f)
-  (func (export "init")
-    (table.init $e (i32.const 0) (i32.const 0) (i32.const 1))
-  )
-)
-(assert_trap (invoke "init") "out of bounds table access")
+```
+Total ticks      : 14500
+Total time (secs): 14.500000
+Iterations/Sec   : 27586.206897
+Iterations       : 400000
 ```
 
-## global.wast
+m1 new:
 
-* expected malformed module to failed to instantiate
-
-```wasm
-(assert_malformed
-  (module binary
-    "\00asm" "\01\00\00\00"
-    "\02\98\80\80\80\00"             ;; import section
-      "\01"                          ;; length 1
-      "\08\73\70\65\63\74\65\73\74"  ;; "spectest"
-      "\0a\67\6c\6f\62\61\6c\5f\69\33\32" ;; "global_i32"
-      "\03"                          ;; GlobalImport
-      "\7f"                          ;; i32
-      "\02"                          ;; malformed mutability
-  )
-  "malformed mutability"
-)
-(assert_malformed
-  (module binary
-    "\00asm" "\01\00\00\00"
-    "\06\86\80\80\80\00"  ;; global section
-      "\01"               ;; length 1
-      "\7f"               ;; i32
-      "\02"               ;; malformed mutability
-      "\41\00"            ;; i32.const 0
-      "\0b"               ;; end
-  )
-  "malformed mutability"
-)
+```
+Total ticks      : 14554
+Total time (secs): 14.554000
+Iterations/Sec   : 27483.853236
+Iterations       : 400000
 ```
 
-## DCE: address.wast traps.wast
+### DCE: address.wast traps.wast
 
 traps in dead code removed by optimization
 
@@ -247,13 +219,24 @@ Recursive function call
 
 parser error: Newline recognition. need report to wasmparser? 
 
+### obsolete-keywords.wast
+
+```wat
+(assert_malformed
+  (module quote
+    "(global $g anyfunc (ref.null func))"
+  )
+  "unknown operator anyfunc"
+)
+```
+
 ### f32.wast/f64.wast
 
 nan canonical in {f32, f64}.{min ,max}
 
 ### int_exprs.wast
 
-when pass `--check-divided-by-zero=false` (default on x86)
+pass with `--check-divided-by-zero` or non x86 cpu
 
 * x/x is not folded to 1. (x = 0)
 * x%x is not folded to 0. (x = 0)
@@ -261,22 +244,72 @@ when pass `--check-divided-by-zero=false` (default on x86)
 
 ### Ref as value
 
+```
+;; Initializing a table with an externref-type element segment
+
+(module $m
+  (table $t (export "table") 2 externref)
+  (func (export "get") (param $i i32) (result externref)
+        (table.get $t (local.get $i)))
+  (func (export "set") (param $i i32) (param $x externref)
+        (table.set $t (local.get $i) (local.get $x))))
+
+(register "exporter" $m)
+
+(assert_return (invoke $m "get" (i32.const 0)) (ref.null extern))
+(assert_return (invoke $m "get" (i32.const 1)) (ref.null extern))
+
+(assert_return (invoke $m "set" (i32.const 0) (ref.extern 42)))
+(assert_return (invoke $m "set" (i32.const 1) (ref.extern 137)))
+
+(assert_return (invoke $m "get" (i32.const 0)) (ref.extern 42))
+(assert_return (invoke $m "get" (i32.const 1)) (ref.extern 137))
+
+(module
+  (import "exporter" "table" (table $t 2 externref))
+  (elem (i32.const 0) externref (ref.null extern)))
+
+(assert_return (invoke $m "get" (i32.const 0)) (ref.null extern))
+(assert_return (invoke $m "get" (i32.const 1)) (ref.extern 137))
+
+;; Initializing a table with imported funcref global
+
+(module $module4
+  (func (result i32)
+    i32.const 42
+  )
+  (global (export "f") funcref (ref.func 0))
+)
+
+(register "module4" $module4)
+
+(module
+  (import "module4" "f" (global funcref))
+  (type $out-i32 (func (result i32)))
+  (table 10 funcref)
+  (elem (offset (i32.const 0)) funcref (global.get 0))
+  (func (export "call_imported_elem") (type $out-i32)
+    (call_indirect (type $out-i32) (i32.const 0))
+  )
+)
+
+(assert_return (invoke "call_imported_elem") (i32.const 42))
+```
+
 funcref as value/global
 externref as nullable boxed value
 
 * elem.wast
-* global.wast
 * ref_func.wast
 * ref_is_null.wast
 * ref_null.wast
-* select.wast
 * table_fill.wast
 * table_get.wast
 * table_grow.wast
 * table_set.wast
 * table_size.wast
 
-## atomic_wait_notify use-after-free
+### atomic_wait_notify use-after-free
 
 ```
      Running `/var/tmp/rust/x86_64-unknown-linux-musl/debug/testsuite tests/wasm-core/atomic_wait_notify.wast`
@@ -432,7 +465,39 @@ Shadow byte legend (one shadow byte represents 8 application bytes):
 ==3236045==ABORTING
 ```
 
-# imports.wast leak memory and errors
+### imports.wast leak memory and memory maximum limit error
+
+```
+(module
+  (import "spectest" "memory" (memory 0 3))  ;; actual has max size 2
+  (func (export "grow") (param i32) (result i32) (memory.grow (local.get 0)))
+)
+(assert_return (invoke "grow" (i32.const 0)) (i32.const 1))
+(assert_return (invoke "grow" (i32.const 1)) (i32.const 1))
+(assert_return (invoke "grow" (i32.const 0)) (i32.const 2))
+(assert_return (invoke "grow" (i32.const 1)) (i32.const -1))
+(assert_return (invoke "grow" (i32.const 0)) (i32.const 2))
+
+(module $Mgm
+  (memory (export "memory") 1) ;; initial size is 1
+  (func (export "grow") (result i32) (memory.grow (i32.const 1)))
+)
+(register "grown-memory" $Mgm)
+(assert_return (invoke $Mgm "grow") (i32.const 1)) ;; now size is 2
+(module $Mgim1
+  ;; imported memory limits should match, because external memory size is 2 now
+  (memory (export "memory") (import "grown-memory" "memory") 2) 
+  (func (export "grow") (result i32) (memory.grow (i32.const 1)))
+)
+(register "grown-imported-memory" $Mgim1)
+(assert_return (invoke $Mgim1 "grow") (i32.const 2)) ;; now size is 3
+(module $Mgim2
+  ;; imported memory limits should match, because external memory size is 3 now
+  (import "grown-imported-memory" "memory" (memory 3))
+  (func (export "size") (result i32) (memory.size))
+)
+(assert_return (invoke $Mgim2 "size") (i32.const 3))
+```
 
      Running `/var/tmp/rust/x86_64-unknown-linux-musl/debug/testsuite tests/wasm-core/imports.wast`
 imports.wast: 177/183 
@@ -530,7 +595,7 @@ Direct leak of 8 byte(s) in 2 object(s) allocated from:
 SUMMARY: AddressSanitizer: 8 byte(s) leaked in 2 allocation(s).
 ```
 
-## linking.wast use-after-free
+### linking.wast use-after-free
 
      Running `/var/tmp/rust/x86_64-unknown-linux-musl/debug/testsuite tests/wasm-core/linking.wast`
 ```

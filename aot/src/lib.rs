@@ -67,7 +67,7 @@ pub struct Builtin<'ctx> {
     table_init: OnceCell<FunctionValue<'ctx>>,
     /// fn wa2x_elem_drop(vmctx: *mut VMContext, elem_index: u32)
     elem_drop: OnceCell<FunctionValue<'ctx>>,
-    /// fn wa2x_table_grow(vmctx: *mut VMContext, table: u32, size: u32) -> i32
+    /// fn wa2x_table_grow(vmctx: *mut VMContext, table: u32, size: u32, init: *const c_void) -> i32
     table_grow: OnceCell<FunctionValue<'ctx>>,
     /// fn wa2x_atomic_notify(vmctx: *mut VMContext, addr: *const u32, count: u32) -> u32
     atomic_notify: OnceCell<FunctionValue<'ctx>>,
@@ -96,6 +96,8 @@ pub enum TrapEnum {
     IntegerOverflow = 8,
     IntegerDivisionByZero = 9,
     BadConversionToInteger = 10,
+    // null reference
+    NullReference = 11,
 }
 
 #[derive(Debug)]
@@ -116,20 +118,11 @@ struct VMContext<'ctx> {
     /// * import: `unsafe extern "C-unwind" fn(*mut VMArrayCallContext, *mut ValRaw)`
     array_call_trampoline_ty: FunctionType<'ctx>,
     array_call_context: StructType<'ctx>,
-    force_linkage: Option<Linkage>,
-    vmctx_mode: VMContextMode,
-    memory_mode: MemoryMode,
-    check_divided_by_zero: bool,
-    pointer_width: PointerWidth,
-    softmmu_pte_size: PointerWidth,
-    fastfp: bool,
-    strictmem: bool,
-    simd_strict_align: bool,
-    drop_is_noop: bool,
+    cgopt: ParsedCodeGenOptions,
 }
 
 impl<'ctx> VMContext<'ctx> {
-    fn new(ctx: &'ctx LLVMContext, opt: ParsedCodeGenOptions) -> Self {
+    fn new(ctx: &'ctx LLVMContext, cgopt: ParsedCodeGenOptions) -> Self {
         let ptr_ty = ctx.ptr_type(AddressSpace::default());
         // TODO: set unwind flag?
         // TODO: set align flag?
@@ -150,16 +143,7 @@ impl<'ctx> VMContext<'ctx> {
             funcref: ctx.opaque_struct_type("VMFuncRef"),
             array_call_trampoline_ty,
             array_call_context: ctx.opaque_struct_type("VMArrayCallContext"),
-            force_linkage: opt.force_linkage,
-            vmctx_mode: opt.vmctx_mode,
-            memory_mode: opt.memory_mode,
-            check_divided_by_zero: opt.check_divided_by_zero,
-            pointer_width: opt.pointer_width,
-            softmmu_pte_size: opt.softmmu_pte_size,
-            fastfp: opt.fastfp,
-            strictmem: true,
-            simd_strict_align: opt.simd_strict_align,
-            drop_is_noop: true,
+            cgopt,
         }
     }
 }
@@ -233,7 +217,7 @@ impl<'ctx> ModuleContext<'ctx> {
     fn new(ctx: &'ctx LLVMContext, opt: ParsedCodeGenOptions, module_name: String) -> Self {
         let module = ctx.create_module(&module_name);
         let builder = ctx.create_builder();
-        if !opt.fastfp {
+        if !opt.enable_fastfp {
             utils::builder_set_fp_constrained(&builder);
         }
         let vmctx = VMContext::new(ctx, opt);
@@ -263,10 +247,10 @@ impl<'ctx> ModuleContext<'ctx> {
 
     fn import_function_linkage(&self, module: &'ctx str) -> Linkage {
         let is_wasi = module == "wasi_snapshot_preview1";
-        if let Some(linkage) = self.vmctx.force_linkage {
+        if let Some(linkage) = self.vmctx.cgopt.force_linkage {
             return linkage;
         }
-        if self.vmctx.vmctx_mode == VMContextMode::FirstParam {
+        if self.vmctx.cgopt.vmctx_mode == VMContextMode::FirstParam {
             if is_wasi {
                 Linkage::Address
             } else {
@@ -290,7 +274,7 @@ impl<'ctx> ModuleContext<'ctx> {
     /// set type field of VMFuncRef to index
     /// set vmctx field of VMFuncRef to the vmctx of instance
     fn create_array_to_wasm_trampoline(&self, index: usize, ty: &FuncType) -> Result<()> {
-        assert_eq!(self.vmctx.vmctx_mode, VMContextMode::FirstParam);
+        assert_eq!(self.vmctx.cgopt.vmctx_mode, VMContextMode::FirstParam);
 
         let func = self.module.add_function(
             &format!("wa2xatow{}", index),
@@ -398,7 +382,7 @@ impl<'ctx> ModuleContext<'ctx> {
     /// set vmctx field of VMArrayCallContext to vmctx of this instance
     /// set type field of VMArrayCallContext to index
     fn create_wasm_to_array_trampoline(&self, index: usize, ty: &FuncType) -> Result<()> {
-        assert_eq!(self.vmctx.vmctx_mode, VMContextMode::FirstParam);
+        assert_eq!(self.vmctx.cgopt.vmctx_mode, VMContextMode::FirstParam);
 
         let func_ty = self.map_func_ty_to_llvm(ty);
         let func = self.module.add_function(
@@ -616,7 +600,7 @@ impl<'ctx> ModuleContext<'ctx> {
                     Val::F64(f64::from_bits(value.bits()))
                 }
                 Operator::V128Const { value } if ty == ValType::V128 => Val::V128(value),
-                Operator::GlobalGet { global_index } => {
+                Operator::GlobalGet { .. } | Operator::RefFunc { .. } => {
                     self.vmctx.globals.push(AOTGlobal::Defined(DefinedGlobal {
                         index: VmctxOffset::undef(), // set in finish_vmctx_setup
                         ty,
@@ -625,8 +609,7 @@ impl<'ctx> ModuleContext<'ctx> {
                     }));
                     return Ok(());
                 }
-                Operator::RefNull { .. } => todo!("funcref"),
-                Operator::RefFunc { .. } => todo!("funcref"),
+                Operator::RefNull { hty } => Val::Null(RefType::new(true, hty).unwrap()),
                 // {i32,i64}.{add,sub,mul} is valid when the extended-const proposal is enabled
                 // but they can't be the first instruction of a global initializer
                 _ => bail!("Invalid const expression"),
@@ -649,7 +632,7 @@ impl<'ctx> ModuleContext<'ctx> {
             "can't change global after setup vmctx"
         );
         ensure!(
-            table.element_type == RefType::FUNCREF,
+            matches!(table.element_type, RefType::FUNCREF | RefType::EXTERNREF),
             "only funcref is supported"
         );
         self.vmctx.tables.push(AOTTable {
@@ -657,6 +640,7 @@ impl<'ctx> ModuleContext<'ctx> {
             len_ptr: VmctxOffset::undef(),
             indirect: true,
             initial: table.initial.try_into().unwrap(),
+            ty: table.element_type,
         });
         Ok(())
     }
@@ -667,7 +651,7 @@ impl<'ctx> ModuleContext<'ctx> {
             "can't change global after setup vmctx"
         );
         ensure!(
-            table.ty.element_type == RefType::FUNCREF,
+            matches!(table.ty.element_type, RefType::FUNCREF | RefType::EXTERNREF),
             "only funcref is supported"
         );
         let resizable = table.ty.maximum != Some(table.ty.initial);
@@ -676,6 +660,7 @@ impl<'ctx> ModuleContext<'ctx> {
             len_ptr: VmctxOffset::undef(),
             indirect: resizable,
             initial: table.ty.initial.try_into().unwrap(),
+            ty: table.ty.element_type,
         });
         Ok(())
     }
@@ -777,7 +762,11 @@ impl<'ctx> ModuleContext<'ctx> {
                 table.index = builder.add(ptr_ty.into());
                 table.len_ptr = builder.add(ptr_ty.into());
             } else {
-                table.index = builder.add(self.vmctx.funcref.array_type(table.initial).into());
+                if table.ty == RefType::FUNCREF {
+                    table.index = builder.add(self.vmctx.funcref.array_type(table.initial).into());
+                } else {
+                    table.index = builder.add(ptr_ty.array_type(table.initial).into());
+                }
                 table.len_ptr = VmctxOffset::undef();
             }
         }
@@ -787,9 +776,9 @@ impl<'ctx> ModuleContext<'ctx> {
         self.vmctx.dropmaps_index =
             builder.add(self.ctx.i8_type().array_type(dropmaps_size).into());
 
-        if self.vmctx.memory_mode == MemoryMode::SoftMMU {
+        if self.vmctx.cgopt.memory_mode == MemoryMode::SoftMMU {
             if let Some(mem) = &mut self.vmctx.memory {
-                let ty = match self.vmctx.softmmu_pte_size {
+                let ty = match self.vmctx.cgopt.softmmu_pte_size {
                     PointerWidth::Bit32 => self.ctx.i16_type(),
                     PointerWidth::Bit64 => i64_ty,
                 };
@@ -812,7 +801,7 @@ impl<'ctx> ModuleContext<'ctx> {
         let basic_block = self.ctx.append_basic_block(impfunc.ptr, "entry");
         self.builder.position_at_end(basic_block);
 
-        let current_vmctx = match self.vmctx.vmctx_mode {
+        let current_vmctx = match self.vmctx.cgopt.vmctx_mode {
             VMContextMode::FirstParam => impfunc
                 .ptr
                 .get_first_param()
@@ -864,7 +853,7 @@ impl<'ctx> ModuleContext<'ctx> {
         let basic_block = self.ctx.append_basic_block(impfunc.ptr, "entry");
         self.builder.position_at_end(basic_block);
 
-        let current_vmctx = match self.vmctx.vmctx_mode {
+        let current_vmctx = match self.vmctx.cgopt.vmctx_mode {
             VMContextMode::FirstParam => impfunc
                 .ptr
                 .get_first_param()
@@ -920,7 +909,7 @@ impl<'ctx> ModuleContext<'ctx> {
             .map(|b| b.into())
             .collect();
 
-        match self.vmctx.vmctx_mode {
+        match self.vmctx.cgopt.vmctx_mode {
             VMContextMode::FirstParam => args[0] = vmctx.into(),
             VMContextMode::GlobalPointer => {
                 todo!("switch gp")
@@ -932,7 +921,7 @@ impl<'ctx> ModuleContext<'ctx> {
         let val =
             self.builder
                 .build_indirect_call(impfunc.ptr.get_type(), native_call, &args, "call")?;
-        match self.vmctx.vmctx_mode {
+        match self.vmctx.cgopt.vmctx_mode {
             VMContextMode::FirstParam => {}
             VMContextMode::GlobalPointer => {
                 todo!("switch back gp")
@@ -951,7 +940,7 @@ impl<'ctx> ModuleContext<'ctx> {
     }
 
     fn get_current_vmctx_ptr(&self) -> Result<PointerValue<'ctx>> {
-        match self.vmctx.vmctx_mode {
+        match self.vmctx.cgopt.vmctx_mode {
             VMContextMode::FirstParam => Ok(self
                 .current()
                 .ptr
@@ -998,7 +987,7 @@ impl<'ctx> ModuleContext<'ctx> {
 
         use wasmparser::ValType::*;
         let mut params = vec![];
-        if self.vmctx.vmctx_mode == VMContextMode::FirstParam {
+        if self.vmctx.cgopt.vmctx_mode == VMContextMode::FirstParam {
             params.push(self.ptr_ty().into())
         }
         params.extend(
@@ -1034,7 +1023,7 @@ impl<'ctx> ModuleContext<'ctx> {
             Some(inkwell::module::Linkage::External),
         );
         utils::set_dso_local(ptr, true);
-        if !self.vmctx.fastfp {
+        if !self.vmctx.cgopt.enable_fastfp {
             let strictfp = Attribute::get_named_enum_kind_id("strictfp");
             let strictfp = self.ctx.create_enum_attribute(strictfp, 0);
             ptr.add_attribute(AttributeLoc::Function, strictfp);
@@ -1091,7 +1080,7 @@ impl<'ctx> ModuleContext<'ctx> {
             .ptr
             .get_params()
             .into_iter()
-            .skip((self.vmctx.vmctx_mode == VMContextMode::FirstParam) as usize)
+            .skip((self.vmctx.cgopt.vmctx_mode == VMContextMode::FirstParam) as usize)
             .enumerate()
             .take(params_len)
         {
@@ -1103,7 +1092,7 @@ impl<'ctx> ModuleContext<'ctx> {
             self.current_mut().locals.push((local_var, ty))
         }
         let mut i = self.current().ptr.count_params() as usize
-            - (self.vmctx.vmctx_mode == VMContextMode::FirstParam) as usize;
+            - (self.vmctx.cgopt.vmctx_mode == VMContextMode::FirstParam) as usize;
         for l in locals.into_iter() {
             let (count, local_ty) = l?;
             for j in 0..(count as usize) {
@@ -1165,7 +1154,7 @@ impl<'ctx> ModuleContext<'ctx> {
 
     fn compile_init_function(&mut self) -> Result<()> {
         let mut params = vec![];
-        if self.vmctx.vmctx_mode == VMContextMode::FirstParam {
+        if self.vmctx.cgopt.vmctx_mode == VMContextMode::FirstParam {
             params.push(self.ptr_ty().into())
         }
         let ty = self.ctx.void_type().fn_type(&params, false);
@@ -1173,7 +1162,7 @@ impl<'ctx> ModuleContext<'ctx> {
             self.module
                 .add_function("__wa2x_init", ty, Some(inkwell::module::Linkage::External));
         utils::set_dso_local(ptr, true);
-        if !self.vmctx.fastfp {
+        if !self.vmctx.cgopt.enable_fastfp {
             let strictfp = Attribute::get_named_enum_kind_id("strictfp");
             let strictfp = self.ctx.create_enum_attribute(strictfp, 0);
             ptr.add_attribute(AttributeLoc::Function, strictfp);
@@ -1207,19 +1196,25 @@ impl<'ctx> ModuleContext<'ctx> {
         }
 
         let mut elem_inits = vec![];
+        let mut elem_declare = vec![];
         for (elem_index, elem) in self.vmctx.elems.iter().enumerate() {
-            if let ElementKind::Active {
-                table_index,
-                offset_expr,
-            } = &elem.kind
-            {
-                let table_index = table_index.unwrap_or(0);
-                elem_inits.push((
-                    elem_index as u32,
+            match &elem.kind {
+                ElementKind::Active {
                     table_index,
-                    offset_expr.clone(),
-                    elem.len,
-                ))
+                    offset_expr,
+                } => {
+                    let table_index = table_index.unwrap_or(0);
+                    elem_inits.push((
+                        elem_index as u32,
+                        table_index,
+                        offset_expr.clone(),
+                        elem.len,
+                    ))
+                }
+                ElementKind::Declared => {
+                    elem_declare.push(elem_index as u32);
+                }
+                ElementKind::Passive => {}
             }
         }
         for (elem_index, table_index, init, len) in &elem_inits {
@@ -1265,6 +1260,9 @@ impl<'ctx> ModuleContext<'ctx> {
             ensure!(self.current().frames.len() == 1)
         }
         for (elem_index, _, _, _) in elem_inits {
+            self.visit_elem_drop(elem_index)?;
+        }
+        for elem_index in elem_declare {
             self.visit_elem_drop(elem_index)?;
         }
         for (data_index, _, _, _) in data_inits {
@@ -1459,9 +1457,9 @@ impl<'ctx> ModuleContext<'ctx> {
         name: &str,
         atomic: bool,
     ) -> Result<PointerValue<'ctx>> {
-        if self.vmctx.memory_mode != MemoryMode::SoftMMU {
+        if self.vmctx.cgopt.memory_mode != MemoryMode::SoftMMU {
             self.get_memory_ptr_direct(memarg, size, name, atomic)
-        } else if self.vmctx.softmmu_pte_size == PointerWidth::Bit32 {
+        } else if self.vmctx.cgopt.softmmu_pte_size == PointerWidth::Bit32 {
             self.get_memory_ptr_softmmu(memarg, size, name, atomic)
         } else {
             self.get_memory_ptr_softmmu64(memarg, size, name, atomic)
@@ -1490,7 +1488,7 @@ impl<'ctx> ModuleContext<'ctx> {
             let rhs = self.ctx.i64_type().const_int(memarg.offset, false);
             offset64 = self.builder.build_int_add(offset64, rhs, "addr_offset")?;
         }
-        if self.vmctx.memory_mode == MemoryMode::Branch {
+        if self.vmctx.cgopt.memory_mode == MemoryMode::Branch {
             let memory_size = self.get_memory_size64()?;
             let access_size = self.ctx.i64_type().const_int(size as u64, false);
             let offset_end =
@@ -2045,6 +2043,57 @@ impl<'ctx> ModuleContext<'ctx> {
         }
         Ok(())
     }
+
+    fn build_get_table_len(&mut self, table_index: u32) -> Result<IntValue<'ctx>> {
+        let table_index = table_index as usize;
+        ensure!(
+            table_index < self.vmctx.tables.len(),
+            "table index out of bound"
+        );
+        let table = self.vmctx.tables[table_index].clone();
+        let len = if table.indirect {
+            let ptr = self.build_get_current_vmctx(
+                table.len_ptr,
+                &format!("table{}_len_ptr_ptr", table_index),
+            )?;
+            let ptr = self
+                .builder
+                .build_load(self.ptr_ty(), ptr, &format!("table{}_len_ptr", table_index))?
+                .into_pointer_value();
+            let val = self.builder.build_load(
+                self.ctx.i32_type(),
+                ptr,
+                &format!("table{}_len", table_index),
+            )?;
+            val.into_int_value()
+        } else {
+            self.ctx.i32_type().const_int(table.initial as _, false)
+        };
+        Ok(len)
+    }
+
+    fn build_get_table_src(&mut self, table_index: u32) -> Result<PointerValue<'ctx>> {
+        let table_index = table_index as usize;
+        ensure!(
+            table_index < self.vmctx.tables.len(),
+            "table index out of bound"
+        );
+        let table = self.vmctx.tables[table_index].clone();
+
+        let mut table_ptr =
+            self.build_get_current_vmctx(table.index, &format!("table{}_ptr", table_index))?;
+        if table.indirect {
+            table_ptr = self
+                .builder
+                .build_load(
+                    self.ptr_ty(),
+                    table_ptr,
+                    &format!("table{}_resizable_ptr", table_index),
+                )?
+                .into_pointer_value();
+        }
+        Ok(table_ptr)
+    }
 }
 
 macro_rules! define_unimplemented {
@@ -2307,11 +2356,13 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                 FrameValue::I64(int) => BasicMetadataValueEnum::IntValue(int),
                 FrameValue::F32(float) => BasicMetadataValueEnum::FloatValue(float),
                 FrameValue::F64(float) => BasicMetadataValueEnum::FloatValue(float),
-                _ => todo!("v128 or ref"),
+                FrameValue::Ref(r) => BasicMetadataValueEnum::PointerValue(r.ptr),
+                FrameValue::V128(v) => BasicMetadataValueEnum::VectorValue(v),
+                FrameValue::Block(_) => unreachable!(),
             };
             args.push(val)
         }
-        if self.vmctx.vmctx_mode == VMContextMode::FirstParam {
+        if self.vmctx.cgopt.vmctx_mode == VMContextMode::FirstParam {
             let vmctx = self.get_current_vmctx_ptr()?.into();
             args.push(vmctx)
         }
@@ -2360,51 +2411,30 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let ty = self.types[type_index].to_owned();
         let type_index = self.types.map_type(type_index).get32();
         let val = self.frame_pop().context("call_indirect")?.get_i32()?;
-        let table_index = table_index as usize;
-        ensure!(
-            table_index < self.vmctx.tables.len(),
-            "table index out of bound"
-        );
-        let table = self.vmctx.tables[table_index].clone();
-        let len = if table.indirect {
-            let ptr = self.build_get_current_vmctx(
-                table.len_ptr,
-                &format!("table{}_len_ptr_ptr", table_index),
-            )?;
-            let ptr = self
-                .builder
-                .build_load(self.ptr_ty(), ptr, &format!("table{}_len_ptr", table_index))?
-                .into_pointer_value();
-            let val = self.builder.build_load(
-                self.ctx.i32_type(),
-                ptr,
-                &format!("table{}_len", table_index),
-            )?;
-            val.into_int_value()
-        } else {
-            self.ctx.i32_type().const_int(table.initial as _, false)
-        };
+
+        let len = self.build_get_table_len(table_index)?;
         let outofbound =
             self.builder
                 .build_int_compare(IntPredicate::UGE, val, len, "table_outofbound")?;
         self.trap_if(outofbound, TrapEnum::TableOutOfBounds)?;
 
-        let mut table_ptr =
-            self.build_get_current_vmctx(table.index, &format!("table{}_ptr", table_index))?;
-        if table.indirect {
-            table_ptr = self
-                .builder
-                .build_load(
-                    self.ptr_ty(),
-                    table_ptr,
-                    &format!("table{}_resizable_ptr", table_index),
-                )?
-                .into_pointer_value();
-        }
+        let table_ptr = self.build_get_table_src(table_index)?;
+        ensure!(
+            self.vmctx.tables[table_index as usize].ty == RefType::FUNCREF,
+            "invalid table type"
+        );
+
+        let val = self.builder.build_int_z_extend(
+            val,
+            self.ctx.i64_type(),
+            "call_indirect.table.index64",
+        )?;
         let table_item_ptr = unsafe {
             self.builder
                 .build_gep(self.vmctx.funcref, table_ptr, &[val], "call_indirect.ptr")?
         };
+
+        let table = self.vmctx.tables[table_index as usize].clone();
         if table.indirect {
             let type_check = self.get_wasm_type_check();
             self.builder.build_call(
@@ -2485,11 +2515,13 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                 FrameValue::I64(int) => BasicMetadataValueEnum::IntValue(int),
                 FrameValue::F32(float) => BasicMetadataValueEnum::FloatValue(float),
                 FrameValue::F64(float) => BasicMetadataValueEnum::FloatValue(float),
+                FrameValue::Ref(r) => BasicMetadataValueEnum::PointerValue(r.ptr),
+                FrameValue::V128(v) => BasicMetadataValueEnum::VectorValue(v),
                 _ => todo!("unimplement: v128 or ref"),
             };
             args.push(val)
         }
-        if self.vmctx.vmctx_mode == VMContextMode::FirstParam {
+        if self.vmctx.cgopt.vmctx_mode == VMContextMode::FirstParam {
             args.push(vmctx.into())
         }
         args.reverse();
@@ -2575,7 +2607,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         Ok(())
     }
 
-    // wasm 2.0: reference-types
+    // wasm 2.0: reference_types
     fn visit_typed_select(&mut self, ty: ValType) -> Self::Output {
         let cond = self.get_i32_to_i1()?;
         let val0 = self.frame_pop().context("select")?;
@@ -2660,7 +2692,10 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                 bail!("Can't set on const global")
             }
             AOTGlobal::Defined(g) => {
-                ensure!(g.mutable || self.current().is_init, "Can't set on const global");
+                ensure!(
+                    g.mutable || self.current().is_init,
+                    "Can't set on const global"
+                );
                 let mut ptr =
                     self.build_get_current_vmctx(g.index, &format!("global{}_ptr", index))?;
                 let ty = g.ty;
@@ -2874,27 +2909,6 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             self.frame_push(FrameValue::F64(val));
         }
         Ok(())
-    }
-
-    // 4.4.2. Reference Instructions
-
-    // wasm 2.0 reference_types
-    // TODO: ref.null
-    fn visit_ref_null(&mut self, hty: HeapType) -> Self::Output {
-        ensure!(matches!(hty, HeapType::Func), "only support Func");
-        todo!("ref")
-    }
-
-    // wasm 2.0 reference_types
-    // TODO: ref.is_null
-    fn visit_ref_is_null(&mut self) -> Self::Output {
-        todo!("ref")
-    }
-
-    // wasm 2.0 reference_types
-    // TODO: ref.func
-    fn visit_ref_func(&mut self, _function_index: u32) -> Self::Output {
-        todo!("ref")
     }
 
     // 2.4.1. Numeric Instructions
@@ -3128,7 +3142,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_i32_div_s(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("i32.div_s")?.get_i32()?;
         let val1 = self.frame_pop().context("i32.div_s")?.get_i32()?;
-        if self.vmctx.check_divided_by_zero {
+        if self.vmctx.cgopt.check_divided_by_zero {
             let devided_by_zero = self.builder.build_int_compare(
                 IntPredicate::EQ,
                 val2,
@@ -3161,7 +3175,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_i32_div_u(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("i32.div_u")?.get_i32()?;
         let val1 = self.frame_pop().context("i32.div_u")?.get_i32()?;
-        if self.vmctx.check_divided_by_zero {
+        if self.vmctx.cgopt.check_divided_by_zero {
             let devided_by_zero = self.builder.build_int_compare(
                 IntPredicate::EQ,
                 val2,
@@ -3180,7 +3194,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_i32_rem_s(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("i32.rem_s")?.get_i32()?;
         let val1 = self.frame_pop().context("i32.rem_s")?.get_i32()?;
-        if self.vmctx.check_divided_by_zero {
+        if self.vmctx.cgopt.check_divided_by_zero {
             let devided_by_zero = self.builder.build_int_compare(
                 IntPredicate::EQ,
                 val2,
@@ -3222,7 +3236,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_i32_rem_u(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("i32.rem_u")?.get_i32()?;
         let val1 = self.frame_pop().context("i32.rem_u")?.get_i32()?;
-        if self.vmctx.check_divided_by_zero {
+        if self.vmctx.cgopt.check_divided_by_zero {
             let devided_by_zero = self.builder.build_int_compare(
                 IntPredicate::EQ,
                 val2,
@@ -3395,7 +3409,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_i64_div_s(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("i64.div_s")?.get_i64()?;
         let val1 = self.frame_pop().context("i64.div_s")?.get_i64()?;
-        if self.vmctx.check_divided_by_zero {
+        if self.vmctx.cgopt.check_divided_by_zero {
             let devided_by_zero = self.builder.build_int_compare(
                 IntPredicate::EQ,
                 val2,
@@ -3428,7 +3442,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_i64_div_u(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("i64.div_u")?.get_i64()?;
         let val1 = self.frame_pop().context("i64.div_u")?.get_i64()?;
-        if self.vmctx.check_divided_by_zero {
+        if self.vmctx.cgopt.check_divided_by_zero {
             let devided_by_zero = self.builder.build_int_compare(
                 IntPredicate::EQ,
                 val2,
@@ -3447,7 +3461,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_i64_rem_s(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("i64.rem_s")?.get_i64()?;
         let val1 = self.frame_pop().context("i64.rem_s")?.get_i64()?;
-        if self.vmctx.check_divided_by_zero {
+        if self.vmctx.cgopt.check_divided_by_zero {
             let devided_by_zero = self.builder.build_int_compare(
                 IntPredicate::EQ,
                 val2,
@@ -3489,7 +3503,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_i64_rem_u(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("i64.rem_u")?.get_i64()?;
         let val1 = self.frame_pop().context("i64.rem_u")?.get_i64()?;
-        if self.vmctx.check_divided_by_zero {
+        if self.vmctx.cgopt.check_divided_by_zero {
             let devided_by_zero = self.builder.build_int_compare(
                 IntPredicate::EQ,
                 val2,
@@ -4513,7 +4527,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let src_offset = self.frame_pop().context("memory.init")?.get_i32()?;
         let dst_offset = self.frame_pop().context("memory.init")?.get_i32()?;
 
-        let data_index = if self.current().is_init {
+        let data_index = if self.current().is_init || self.vmctx.cgopt.disable_dropmaps {
             self.ctx
                 .i32_type()
                 .const_int(data_index as u64, false)
@@ -4580,8 +4594,11 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     // wasm 2.0 bulk-memory-operations. required by LLVM !
-    // can call multiple times on same segments
     fn visit_data_drop(&mut self, data_index: u32) -> Self::Output {
+        if self.vmctx.cgopt.disable_dropmaps {
+            log::warn!("dropmaps is disabled, but data.drop is called");
+            return Ok(());
+        }
         let drop_maps_array =
             self.build_get_current_vmctx(self.vmctx.dropmaps_index, "dropmaps")?;
         let arrayitem = unsafe {
@@ -4602,7 +4619,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             .builder
             .build_or(item_value, mask, "dropmaps_item_new_value")?;
         self.builder.build_store(arrayitem, item_value)?;
-        if !self.vmctx.drop_is_noop {
+        if self.vmctx.cgopt.enable_dropcall {
             let data_drop = *self.builtins.data_drop.get_or_init(|| {
                 let ty = [self.ptr_ty().into(), self.ctx.i32_type().into()];
                 let ty = self.ctx.void_type().fn_type(&ty, false);
@@ -4637,7 +4654,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let dst64 =
             self.builder
                 .build_int_z_extend(dst, self.ctx.i64_type(), "memory.copy.dst64")?;
-        if self.vmctx.memory_mode == MemoryMode::Branch || self.vmctx.strictmem {
+        if self.vmctx.cgopt.memory_mode == MemoryMode::Branch
+            || !self.vmctx.cgopt.enable_fast_memops
+        {
             let memory_size = self.get_memory_size64()?;
             let src_end = self
                 .builder
@@ -4675,27 +4694,32 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // wasm 2.0 bulk-memory-operations. required by LLVM !
     fn visit_memory_fill(&mut self, mem: u32) -> Self::Output {
         ensure!(mem == 0, "multi memory is not supported");
-        let size = self.frame_pop().context("memory.fill")?.get_i32()?;
+        let count = self.frame_pop().context("memory.fill")?.get_i32()?;
         let val = self.frame_pop().context("memory.fill")?.get_i32()?;
         let dest = self.frame_pop().context("memory.fill")?.get_i32()?;
+
         let val = self
             .builder
             .build_int_truncate(val, self.ctx.i8_type(), "memory.fill.val")?;
-        let size64 =
+        let count64 =
             self.builder
-                .build_int_z_extend(size, self.ctx.i64_type(), "memory.copy.size64")?;
+                .build_int_z_extend(count, self.ctx.i64_type(), "memory.fill.count64")?;
         let dst64 =
             self.builder
                 .build_int_z_extend(dest, self.ctx.i64_type(), "memory.fill.dest64")?;
+
         let base = self.get_memory_base()?;
-        if self.vmctx.memory_mode == MemoryMode::Branch || self.vmctx.strictmem {
+
+        if self.vmctx.cgopt.memory_mode == MemoryMode::Branch
+            || !self.vmctx.cgopt.enable_fast_memops
+        {
             let memory_size = self.get_memory_size64()?;
-            let dst_end = self
+            let dst_end64 = self
                 .builder
-                .build_int_add(dst64, size64, "memory.fill.end")?;
+                .build_int_add(dst64, count64, "memory.fill.end")?;
             let outofbound = self.builder.build_int_compare(
                 IntPredicate::UGT,
-                dst_end,
+                dst_end64,
                 memory_size,
                 "memory_outofbound",
             )?;
@@ -4705,7 +4729,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             self.builder
                 .build_gep(self.ctx.i8_type(), base, &[dst64], "memory.fill.dst")?
         };
-        self.builder.build_memset(dest, 1, val, size)?;
+        self.builder.build_memset(dest, 1, val, count64)?;
         Ok(())
     }
 
@@ -4717,7 +4741,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let src_offset = self.frame_pop().context("table.init")?.get_i32()?;
         let dst_offset = self.frame_pop().context("table.init")?.get_i32()?;
 
-        let elem_index = if self.current().is_init {
+        let elem_index = if self.current().is_init || self.vmctx.cgopt.disable_dropmaps {
             self.ctx
                 .i32_type()
                 .const_int(elem_index as u64, false)
@@ -4788,6 +4812,10 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // wasm 2.0 bulk-memory-operations.
     fn visit_elem_drop(&mut self, elem_index: u32) -> Self::Output {
+        if self.vmctx.cgopt.disable_dropmaps {
+            log::warn!("dropmaps is disabled, but elem.drop is called");
+            return Ok(());
+        }
         let data_index = self.vmctx.datas.len() as u32 + elem_index;
         let drop_maps_array =
             self.build_get_current_vmctx(self.vmctx.dropmaps_index, "dropmaps")?;
@@ -4810,7 +4838,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             .build_or(item_value, mask, "dropmaps_item_new_value")?;
         self.builder.build_store(arrayitem, item_value)?;
 
-        if !self.vmctx.drop_is_noop {
+        if self.vmctx.cgopt.enable_dropcall {
             let elem_drop = *self.builtins.elem_drop.get_or_init(|| {
                 let ty = [self.ptr_ty().into(), self.ctx.i32_type().into()];
                 let ty = self.ctx.void_type().fn_type(&ty, false);
@@ -4829,7 +4857,6 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     // wasm 2.0 bulk-memory-operations.
-    // TODO: table.copy
     fn visit_table_copy(&mut self, dst_table: u32, src_table: u32) -> Self::Output {
         let size = self.frame_pop().context("table.copy.size")?.get_i32()?;
         let src = self.frame_pop().context("table.copy.src")?.get_i32()?;
@@ -4845,55 +4872,18 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             self.builder
                 .build_int_z_extend(dst, self.ctx.i64_type(), "table.copy.dst64")?;
 
-        let src_table_ty = self.vmctx.tables[src_table as usize].clone();
-        let dst_table_ty = self.vmctx.tables[dst_table as usize].clone();
-
-        let src_len64 = if src_table_ty.indirect {
-            let ptr = self.build_get_current_vmctx(
-                src_table_ty.len_ptr,
-                &format!("table{}_len_ptr_ptr", src_table),
-            )?;
-            let ptr = self
-                .builder
-                .build_load(self.ptr_ty(), ptr, &format!("table{}_len_ptr", src_table))?
-                .into_pointer_value();
-            let val = self
-                .builder
-                .build_load(self.ctx.i32_type(), ptr, &format!("table{}_len", src_table))?
-                .into_int_value();
-            self.builder.build_int_z_extend(
-                val,
-                self.ctx.i64_type(),
-                &format!("table{}_len64", src_table),
-            )?
-        } else {
-            self.ctx
-                .i64_type()
-                .const_int(src_table_ty.initial as _, false)
-        };
-        let dst_len64 = if dst_table_ty.indirect {
-            let ptr = self.build_get_current_vmctx(
-                dst_table_ty.len_ptr,
-                &format!("table{}_len_ptr_ptr", dst_table),
-            )?;
-            let ptr = self
-                .builder
-                .build_load(self.ptr_ty(), ptr, &format!("table{}_len_ptr", dst_table))?
-                .into_pointer_value();
-            let val = self
-                .builder
-                .build_load(self.ctx.i32_type(), ptr, &format!("table{}_len", dst_table))?
-                .into_int_value();
-            self.builder.build_int_z_extend(
-                val,
-                self.ctx.i64_type(),
-                &format!("table{}_len64", src_table),
-            )?
-        } else {
-            self.ctx
-                .i64_type()
-                .const_int(dst_table_ty.initial as _, false)
-        };
+        let src_len = self.build_get_table_len(src_table)?;
+        let dst_len = self.build_get_table_len(dst_table)?;
+        let src_len64 = self.builder.build_int_z_extend(
+            src_len,
+            self.ctx.i64_type(),
+            &format!("table{}_len64", src_table),
+        )?;
+        let dst_len64 = self.builder.build_int_z_extend(
+            dst_len,
+            self.ctx.i64_type(),
+            &format!("table{}_len64", dst_table),
+        )?;
 
         let src_end64 = self
             .builder
@@ -4916,93 +4906,372 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         )?;
         self.trap_if(outofbound, TrapEnum::TableOutOfBounds)?;
 
-        let mut src_table_ptr =
-            self.build_get_current_vmctx(src_table_ty.index, &format!("table{}_ptr", src_table))?;
-        if src_table_ty.indirect {
-            src_table_ptr = self
-                .builder
-                .build_load(
-                    self.ptr_ty(),
-                    src_table_ptr,
-                    &format!("table{}_resizable_ptr", src_table),
-                )?
-                .into_pointer_value();
-        }
+        let src_table_ptr = self.build_get_table_src(src_table)?;
+        let dst_table_ptr = self.build_get_table_src(dst_table)?;
 
-        let mut dst_table_ptr =
-            self.build_get_current_vmctx(dst_table_ty.index, &format!("table{}_ptr", dst_table))?;
-        if dst_table_ty.indirect {
-            dst_table_ptr = self
-                .builder
-                .build_load(
-                    self.ptr_ty(),
-                    dst_table_ptr,
-                    &format!("table{}_resizable_ptr", dst_table),
-                )?
-                .into_pointer_value();
-        }
-        let src_ptr = unsafe {
-            self.builder.build_gep(
-                self.vmctx.funcref,
-                src_table_ptr,
-                &[src64],
-                "table.copy.src",
-            )?
+        let src_ty = self.vmctx.tables[src_table as usize].ty;
+        let dst_ty = self.vmctx.tables[dst_table as usize].ty;
+        ensure!(
+            src_ty == dst_ty,
+            "table.copy: src and dst table must have the same element type"
+        );
+
+        let (src_ptr, dst_ptr, len) = match src_ty {
+            RefType::FUNCREF => {
+                let src_ptr = unsafe {
+                    self.builder.build_gep(
+                        self.vmctx.funcref,
+                        src_table_ptr,
+                        &[src64],
+                        "table.copy.src",
+                    )?
+                };
+                let dst_ptr = unsafe {
+                    self.builder.build_gep(
+                        self.vmctx.funcref,
+                        dst_table_ptr,
+                        &[dst64],
+                        "table.copy.dst",
+                    )?
+                };
+                let len = self.builder.build_int_mul(
+                    size64,
+                    self.ctx
+                        .i64_type()
+                        .const_int(self.vmctx.cgopt.pointer_width.funcref_size() as u64, false),
+                    "table.copy.len",
+                )?;
+                (src_ptr, dst_ptr, len)
+            }
+            RefType::EXTERNREF => {
+                let src_ptr = unsafe {
+                    self.builder.build_gep(
+                        self.ctx.ptr_type(AddressSpace::default()),
+                        src_table_ptr,
+                        &[src64],
+                        "table.copy.src",
+                    )?
+                };
+                let dst_ptr = unsafe {
+                    self.builder.build_gep(
+                        self.ctx.ptr_type(AddressSpace::default()),
+                        dst_table_ptr,
+                        &[dst64],
+                        "table.copy.dst",
+                    )?
+                };
+                let len = self.builder.build_int_mul(
+                    size64,
+                    self.ctx
+                        .i64_type()
+                        .const_int(self.vmctx.cgopt.pointer_width.size() as u64, false),
+                    "table.copy.len",
+                )?;
+                (src_ptr, dst_ptr, len)
+            }
+            _ => bail!("unsupported table element type: {:?}", src_ty),
         };
-        let dst_ptr = unsafe {
-            self.builder.build_gep(
-                self.vmctx.funcref,
-                dst_table_ptr,
-                &[dst64],
-                "table.copy.dst",
-            )?
-        };
-        let len = self.builder.build_int_mul(
-            size64,
-            self.ctx
-                .i64_type()
-                .const_int(self.vmctx.pointer_width.funcref_size() as u64, false),
-            "table.copy.len",
-        )?;
+
         self.builder.build_memmove(
             dst_ptr,
-            self.vmctx.pointer_width.align(),
+            self.vmctx.cgopt.pointer_width.align(),
             src_ptr,
-            self.vmctx.pointer_width.align(),
+            self.vmctx.cgopt.pointer_width.align(),
             len,
         )?;
         Ok(())
     }
 
-    // wasm 2.0 reference-types
-    // TODO: table.fill
-    fn visit_table_fill(&mut self, _table: u32) -> Self::Output {
-        todo!()
+    // 4.4.2. Reference Instructions
+
+    // wasm 2.0 reference_types
+    fn visit_ref_null(&mut self, hty: HeapType) -> Self::Output {
+        ensure!(
+            matches!(hty, HeapType::Func | HeapType::Extern),
+            "only support Funcref and Externref"
+        );
+        let null = self.ctx.ptr_type(AddressSpace::default()).const_null();
+        let ty = RefType::new(true, hty).expect("wrong heap type");
+        self.frame_push(FrameValue::Ref(RefValue::new(ty, null)));
+        Ok(())
     }
 
-    // wasm 2.0 reference-types
-    // TODO: table.get
-    fn visit_table_get(&mut self, _table: u32) -> Self::Output {
-        todo!()
+    // wasm 2.0 reference_types
+    fn visit_ref_is_null(&mut self) -> Self::Output {
+        let val = self.frame_pop().context("ref.is_null")?.get_ref()?;
+        let null = self.ctx.ptr_type(AddressSpace::default()).const_null();
+        let val = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, val.ptr, null, "ref.is_null")?;
+        let val = self
+            .builder
+            .build_int_z_extend(val, self.ctx.i32_type(), "i1toi32")?;
+        self.frame_push(FrameValue::I32(val));
+        Ok(())
     }
 
-    // wasm 2.0 reference-types
-    // TODO: table.set
-    fn visit_table_set(&mut self, _table: u32) -> Self::Output {
-        todo!()
+    // wasm 2.0 reference_types
+    // TODO: ref.func
+    fn visit_ref_func(&mut self, function_index: u32) -> Self::Output {
+        if (function_index as usize) < self.vmctx.import_funcs.len() {
+            let import_func = self.vmctx.import_funcs[function_index as usize].clone();
+            if import_func.linkage == Linkage::FuncRef {}
+        }
+        // create a new table and elem, then map this op to table.get
+        todo!("ref_func")
     }
 
-    // wasm 2.0 reference-types
+    // wasm 2.0 reference_types
+    fn visit_table_fill(&mut self, table: u32) -> Self::Output {
+        let count = self.frame_pop().context("table.fill")?.get_i32()?;
+        let val = self.frame_pop().context("table.fill")?.get_ref()?;
+        let dest = self.frame_pop().context("table.fill")?.get_i32()?;
+        let count64 =
+            self.builder
+                .build_int_z_extend(count, self.ctx.i64_type(), "table.fill.count64")?;
+        let dst64 =
+            self.builder
+                .build_int_z_extend(dest, self.ctx.i64_type(), "table.fill.dest64")?;
+        let len = self.build_get_table_len(table)?;
+        let table_ptr = self.build_get_table_src(table)?;
+        let len64 = self.builder.build_int_z_extend(
+            len,
+            self.ctx.i64_type(),
+            &format!("table{}_len64", table),
+        )?;
+        let dst_end64 = self
+            .builder
+            .build_int_add(dst64, count64, "table.fill.dstend")?;
+        let inbound = self.builder.build_int_compare(
+            IntPredicate::ULE,
+            dst_end64,
+            len64,
+            "table_outofbound",
+        )?;
+        let end = self
+            .builder
+            .build_select(inbound, dst_end64, len64, "table.fill.end")?
+            .into_int_value();
+        let doloop = self
+            .builder
+            .build_int_compare(IntPredicate::UGT, end, dst64, "doloop")?;
+
+        // a sample code that store i32 instead of table item
+        //begin:
+        //   %dstend = add nsw i64 %dst, %count
+        //   %inbound = icmp ule i64 %dstend, %size
+        //   %end = tail call i64 @llvm.umin.i64(i64 %dstend, i64 %size)
+        //   %doloop = icmp ugt i64 %end, %dst
+        //   br i1 %doloop, label %loop, label %check
+        // loop:                                               ; preds = %begin, %loop
+        //   %idx.now = phi i64 [ %idx.next, %loop ], [ %dst, %begin ]
+        //   %ptr.now = getelementptr inbounds i32, ptr %ptr, i64 %idx.now
+        //   store i32 %val, ptr %ptr.now, align 4, !tbaa !5
+        //   %idx.next = add nsw i64 %idx.now, 1
+        //   %cont = icmp ult i64 %idx.next, %end
+        //   br i1 %cont, label %loop, label %check, !llvm.loop !9
+        // check:                                               ; preds = %loop, %begin
+        //   br i1 %inbound, label %then, label %check_fail
+        // check_fail:                                               ; preds = %check
+        //   tail call void @llvm.trap()
+        //   unreachable
+        // then:                                               ; preds = %check
+        let begin_block = self.last_block();
+        let loop_block = self.ctx.insert_basic_block_after(begin_block, "loop");
+        let check_block = self.ctx.insert_basic_block_after(loop_block, "check");
+        let check_fail_block = self.ctx.insert_basic_block_after(check_block, "check_fail");
+        let this_name = format!("b{}{}", self.block_depth(), self.last_frame_name());
+        let then_block = self
+            .ctx
+            .insert_basic_block_after(check_fail_block, &this_name);
+        self.append_basic_block_to_frame(then_block);
+
+        self.builder.position_at_end(check_fail_block);
+        self.build_trap(TrapEnum::TableOutOfBounds)?;
+        self.builder.position_at_end(begin_block);
+        self.builder
+            .build_conditional_branch(doloop, loop_block, check_block)?;
+        self.builder.position_at_end(check_block);
+        self.builder
+            .build_conditional_branch(inbound, then_block, check_fail_block)?;
+        self.builder.position_at_end(loop_block);
+
+        let idx_now = self.builder.build_phi(self.ctx.i64_type(), "idx_now")?;
+        idx_now.add_incoming(&[(&dst64, begin_block)]);
+        let idx_now_int = idx_now.as_basic_value().into_int_value();
+        match val.ty {
+            RefType::FUNCREF => {
+                let table_item_ptr = unsafe {
+                    self.builder.build_gep(
+                        self.vmctx.funcref,
+                        table_ptr,
+                        &[idx_now_int],
+                        "table.item.ptr",
+                    )?
+                };
+                self.builder.build_memcpy(
+                    table_item_ptr,
+                    self.vmctx.cgopt.pointer_width.align(),
+                    val.ptr,
+                    self.vmctx.cgopt.pointer_width.align(),
+                    self.ctx
+                        .i32_type()
+                        .const_int(self.vmctx.cgopt.pointer_width.funcref_size() as _, false),
+                )?;
+            }
+            RefType::EXTERNREF => {
+                let table_item_ptr = unsafe {
+                    self.builder.build_gep(
+                        self.ctx.ptr_type(AddressSpace::default()),
+                        table_ptr,
+                        &[idx_now_int],
+                        "table.get.ptr",
+                    )?
+                };
+                self.builder.build_store(table_item_ptr, val.ptr)?;
+            }
+            _ => bail!("unsupported ref type: {:?}", val.ty),
+        }
+        let idx_next = self.builder.build_int_add(
+            idx_now_int,
+            self.ctx.i64_type().const_int(1, false),
+            "idx_next",
+        )?;
+        idx_now.add_incoming(&[(&idx_next, loop_block)]);
+        let count = self
+            .builder
+            .build_int_compare(IntPredicate::ULT, idx_next, end, "cont")?;
+        self.builder
+            .build_conditional_branch(count, loop_block, check_block)?;
+
+        self.builder.position_at_end(then_block);
+        Ok(())
+    }
+
+    // wasm 2.0 reference_types
+    // FIXME: the pointer is not volatile. we should use a inmutable pointer like ref.func.
+    fn visit_table_get(&mut self, table: u32) -> Self::Output {
+        let index = self.frame_pop().context("table.get")?.get_i32()?;
+
+        let len = self.build_get_table_len(table)?;
+        let outofbound =
+            self.builder
+                .build_int_compare(IntPredicate::UGE, index, len, "table_outofbound")?;
+        self.trap_if(outofbound, TrapEnum::TableOutOfBounds)?;
+
+        let table_ptr = self.build_get_table_src(table)?;
+
+        let index =
+            self.builder
+                .build_int_z_extend(index, self.ctx.i64_type(), "table.get.index64")?;
+        let table_ty = self.vmctx.tables[table as usize].ty;
+        let val = if table_ty == RefType::FUNCREF {
+            let table_item_ptr = unsafe {
+                self.builder
+                    .build_gep(self.vmctx.funcref, table_ptr, &[index], "table.get.ptr")?
+            };
+            let func_ptr = self.builder.build_struct_gep(
+                self.vmctx.funcref,
+                table_item_ptr,
+                VMFUNCREF_NATIVE_CALL,
+                "table.get.native_call.ptr",
+            )?;
+            let function_pointer = self
+                .builder
+                .build_load(self.ptr_ty(), func_ptr, "table.get.native_call")?
+                .into_pointer_value();
+            let null = self.ctx.ptr_type(AddressSpace::default()).const_null();
+            let func_is_null = self.builder.build_int_compare(
+                IntPredicate::EQ,
+                function_pointer,
+                null,
+                "ref.is_null",
+            )?;
+            self.builder
+                .build_select(func_is_null, null, table_item_ptr, "table.get")?
+                .into_pointer_value()
+        } else {
+            let ptr = unsafe {
+                self.builder.build_gep(
+                    self.ctx.ptr_type(AddressSpace::default()),
+                    table_ptr,
+                    &[index],
+                    "table.get.ptr",
+                )?
+            };
+            self.builder
+                .build_load(self.ctx.ptr_type(AddressSpace::default()), ptr, "table.get")?
+                .into_pointer_value()
+        };
+        self.frame_push(FrameValue::Ref(RefValue::new(table_ty, val)));
+        Ok(())
+    }
+
+    // wasm 2.0 reference_types
+    fn visit_table_set(&mut self, table: u32) -> Self::Output {
+        let val = self.frame_pop().context("table.set")?.get_ref()?;
+        let index = self.frame_pop().context("table.set")?.get_i32()?;
+
+        let len = self.build_get_table_len(table)?;
+        let outofbound =
+            self.builder
+                .build_int_compare(IntPredicate::UGE, index, len, "table_outofbound")?;
+        self.trap_if(outofbound, TrapEnum::TableOutOfBounds)?;
+
+        let table_ptr = self.build_get_table_src(table)?;
+
+        let index =
+            self.builder
+                .build_int_z_extend(index, self.ctx.i64_type(), "table.get.index64")?;
+        match val.ty {
+            RefType::FUNCREF => {
+                let table_item_ptr = unsafe {
+                    self.builder.build_gep(
+                        self.vmctx.funcref,
+                        table_ptr,
+                        &[index],
+                        "table.get.ptr",
+                    )?
+                };
+                self.builder.build_memcpy(
+                    table_item_ptr,
+                    self.vmctx.cgopt.pointer_width.align(),
+                    val.ptr,
+                    self.vmctx.cgopt.pointer_width.align(),
+                    self.ctx
+                        .i32_type()
+                        .const_int(self.vmctx.cgopt.pointer_width.funcref_size() as _, false),
+                )?;
+            }
+            RefType::EXTERNREF => {
+                let table_item_ptr = unsafe {
+                    self.builder.build_gep(
+                        self.ctx.ptr_type(AddressSpace::default()),
+                        table_ptr,
+                        &[index],
+                        "table.get.ptr",
+                    )?
+                };
+                self.builder.build_store(table_item_ptr, val.ptr)?;
+            }
+            _ => bail!("unsupported ref type: {:?}", val.ty),
+        }
+        Ok(())
+    }
+
+    // wasm 2.0 reference_types
     fn visit_table_grow(&mut self, table: u32) -> Self::Output {
         if !self.vmctx.tables[table as usize].indirect {
             log::warn!("call table.grow on non-indirect table");
         }
         let size = self.frame_pop().context("table.grow")?.get_i32()?;
+        let init = self.frame_pop().context("table.grow")?.get_ref()?;
         let table_grow = *self.builtins.table_grow.get_or_init(|| {
             let ty = [
                 self.ptr_ty().into(),
                 self.ctx.i32_type().into(),
                 self.ctx.i32_type().into(),
+                self.ctx.ptr_type(AddressSpace::default()).into(),
             ];
             let ty = self.ctx.i32_type().fn_type(&ty, false);
             self.module.add_function(
@@ -5018,6 +5287,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                 self.get_current_vmctx_ptr()?.into(),
                 table.into(),
                 size.into(),
+                init.ptr.into(),
             ],
             "table.grow.old",
         )?;
@@ -5026,33 +5296,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         Ok(())
     }
 
-    // wasm 2.0 reference-types
-    // TODO: table.size
+    // wasm 2.0 reference_types
     fn visit_table_size(&mut self, table: u32) -> Self::Output {
-        let table_index = table as usize;
-        let table = self.vmctx.tables[table_index].clone();
-        ensure!(
-            table_index < self.vmctx.tables.len(),
-            "table index out of bound"
-        );
-        let len = if table.indirect {
-            let ptr = self.build_get_current_vmctx(
-                table.len_ptr,
-                &format!("table{}_len_ptr_ptr", table_index),
-            )?;
-            let ptr = self
-                .builder
-                .build_load(self.ptr_ty(), ptr, &format!("table{}_len_ptr", table_index))?
-                .into_pointer_value();
-            let val = self.builder.build_load(
-                self.ctx.i32_type(),
-                ptr,
-                &format!("table{}_len", table_index),
-            )?;
-            val.into_int_value()
-        } else {
-            self.ctx.i32_type().const_int(table.initial as _, false)
-        };
+        let len = self.build_get_table_len(table)?;
         self.frame_push(FrameValue::I32(len));
         Ok(())
     }
@@ -5070,20 +5316,45 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     }
 
     // typed function references
-    // TODO: ref.as_non_null
     fn visit_ref_as_non_null(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("ref.as_non_null")?.get_ref()?;
+        let ty = RefType::new(false, val.ty.heap_type()).unwrap();
+        let ptr = val.ptr;
+        ensure!(val.ty.is_nullable());
+        let null = self.ctx.ptr_type(AddressSpace::default()).const_null();
+        let is_null = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, ptr, null, "ref.is_null")?;
+        self.trap_if(is_null, TrapEnum::NullReference)?;
+        self.frame_push(FrameValue::Ref(RefValue::new(ty, ptr)));
+        Ok(())
     }
 
     // typed function references
     // TODO: br_on_null
-    fn visit_br_on_null(&mut self, _relative_depth: u32) -> Self::Output {
+    fn visit_br_on_null(&mut self, relative_depth: u32) -> Self::Output {
+        let val = self.frame_pop().context("ref.as_non_null")?.get_ref()?;
+        let ty = RefType::new(false, val.ty.heap_type()).unwrap();
+        let ptr = val.ptr;
+        ensure!(val.ty.is_nullable());
+        let null = self.ctx.ptr_type(AddressSpace::default()).const_null();
+        let is_null = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, ptr, null, "ref.is_null")?;
         todo!()
     }
 
     // typed function references
     // TODO: br_on_non_null
-    fn visit_br_on_non_null(&mut self, _relative_depth: u32) -> Self::Output {
+    fn visit_br_on_non_null(&mut self, relative_depth: u32) -> Self::Output {
+        let val = self.frame_pop().context("ref.as_non_null")?.get_ref()?;
+        let ty = RefType::new(false, val.ty.heap_type()).unwrap();
+        let ptr = val.ptr;
+        ensure!(val.ty.is_nullable());
+        let null = self.ctx.ptr_type(AddressSpace::default()).const_null();
+        let non_null = self
+            .builder
+            .build_int_compare(IntPredicate::NE, ptr, null, "non_null")?;
         todo!()
     }
 
@@ -5094,7 +5365,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             .context("memory.atomic.notify")?
             .get_i32()?;
         let addr = self.get_memory_ptr(&memarg, 4, "memory.atomic.notify.addr", true)?;
-        if self.vmctx.memory_mode == MemoryMode::Hardware {
+        if self.vmctx.cgopt.memory_mode == MemoryMode::Hardware {
             // do hardware bound check
             let _ = self
                 .builder
@@ -5136,7 +5407,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             .context("memory.atomic.wait32")?
             .get_i32()?;
         let addr = self.get_memory_ptr(&memarg, 4, "memory.atomic.notify.addr", true)?;
-        if self.vmctx.memory_mode == MemoryMode::Hardware {
+        if self.vmctx.cgopt.memory_mode == MemoryMode::Hardware {
             // do hardware bound check
             // FIXME: without this, the outofbound will happend in atomic_wait, then unwind will deallocate the memory
             let _ = self
@@ -5180,7 +5451,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             .context("memory.atomic.wait64")?
             .get_i64()?;
         let addr = self.get_memory_ptr(&memarg, 4, "memory.atomic.notify.addr", true)?;
-        if self.vmctx.memory_mode == MemoryMode::Hardware {
+        if self.vmctx.cgopt.memory_mode == MemoryMode::Hardware {
             // do hardware bound check
             let _ = self
                 .builder

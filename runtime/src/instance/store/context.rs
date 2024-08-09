@@ -45,7 +45,7 @@ pub trait AsContext {
     type Data;
 
     /// Returns the store context that this type provides access to.
-    fn as_context(&self) -> StoreContext<'_, Self::Data>;
+    fn as_context<'a>(&'a self) -> StoreContext<'a, Self::Data>;
 }
 
 /// A trait used to get exclusive mutable access to a [`Store`] in Wasmtime.
@@ -289,7 +289,8 @@ impl<T> Caller<'_, T> {
     }
 
     pub fn get_export(&mut self, name: &str) -> Option<Extern> {
-        let id = self.caller.host_state::<HostState>().unwrap().id.clone();
+        let state: &HostState = self.caller.host_state::<HostState>().unwrap();
+        let id = state.id.clone();
         id.get_export(&mut self.store, name)
     }
 

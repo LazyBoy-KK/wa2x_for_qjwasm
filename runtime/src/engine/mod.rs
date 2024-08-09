@@ -1,12 +1,12 @@
 // Copyright (C) 2023 韩朴宇.  All rights reserved.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::num::NonZeroU32;
 #[cfg(feature = "std")]
 use std::path::PathBuf;
-use alloc::vec::Vec;
-use alloc::string::String;
 
 use crate::{module::ImportFuncLinkage, Result};
 mod memory;

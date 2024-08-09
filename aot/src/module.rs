@@ -4,10 +4,15 @@
 use std::{fmt::Debug, ops::Index};
 
 use indexmap::IndexSet;
-use inkwell::{context::Context as LLVMContext, types::VectorType, values::FunctionValue};
-use wasmparser::{ConstExpr, DataKind, ElementKind, FuncType, ValType, V128};
+use inkwell::{
+    context::Context as LLVMContext, types::VectorType, values::FunctionValue, AddressSpace,
+};
+use wasmparser::{ConstExpr, DataKind, ElementKind, FuncType, RefType, ValType, V128};
 
-use crate::{driver::Linkage, function::FrameValue};
+use crate::{
+    driver::Linkage,
+    function::{FrameValue, RefValue},
+};
 
 pub(crate) const VMFUNCREF_NATIVE_CALL: u32 = 0;
 pub(crate) const VMFUNCREF_VMCTX: u32 = 1;
@@ -147,6 +152,7 @@ pub enum Val {
     F32(f32),
     F64(f64),
     V128(V128),
+    Null(RefType),
 }
 
 impl Val {
@@ -164,6 +170,10 @@ impl Val {
                     .collect::<Vec<_>>();
                 VectorType::const_vector(&vals)
             }),
+            Val::Null(ty) => FrameValue::Ref(RefValue::new(
+                *ty,
+                ctx.ptr_type(AddressSpace::default()).const_null(),
+            )),
         }
     }
 }
@@ -176,7 +186,6 @@ impl ValRawSize for ValType {
     fn size(&self) -> usize {
         match self {
             ValType::V128 => 2,
-            ValType::Ref(_) => 4,
             _ => 1,
         }
     }
@@ -225,9 +234,8 @@ impl<'wasm> DefinedGlobal<'wasm> {
 }
 
 #[derive(Debug, Clone)]
-// TODO: only funcref (nullable function reference) is supported
 pub struct AOTTable {
-    /// index of funcref array in vmctx struct
+    /// index of table item array in vmctx struct
     pub(crate) index: VmctxOffset,
     /// index of pointer to length in vmctx struct
     /// only when indirect
@@ -240,6 +248,8 @@ pub struct AOTTable {
     /// initial size of this table
     /// maximum of this table if !indirect
     pub(crate) initial: u32,
+    /// type of value
+    pub(super) ty: RefType,
 }
 
 #[derive(Clone)]

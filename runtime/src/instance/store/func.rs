@@ -12,8 +12,9 @@ use core::{
 use super::*;
 use crate::{
     instance::inner::{VMArrayCall, VMArrayCallContext},
-    module::{ValRaw, ValRawSize},
-    AsContext, AsContextMut, Error, FuncType, Result, VMContext, VMFuncRef, Val, ValType,
+    module::{ValRaw, ValRawSize, V128},
+    AsContext, AsContextMut, Error, FuncType, Result, SendSyncPtr, VMContext, VMFuncRef, Val,
+    ValType,
 };
 
 pub enum StoredFuncRef {
@@ -23,7 +24,7 @@ pub enum StoredFuncRef {
         ty: FuncType,
     },
     HostNativeCall {
-        native_call: NonNull<c_void>,
+        native_call: SendSyncPtr<c_void>,
         ty: FuncType,
     },
     Wasm(VMFuncRef),
@@ -88,7 +89,7 @@ impl Func {
                         ValType::V128 => {
                             let low = valraws.next().unwrap().v128half;
                             let high = valraws.next().unwrap().v128half;
-                            buf.push(Val::V128((low as u128) | ((high as u128) << 64)));
+                            buf.push(Val::V128(V128::new(low, high)));
                         }
                         ValType::Ref(_) => todo!("ref"),
                         _ => {
@@ -162,6 +163,7 @@ impl Func {
         native_call: NonNull<c_void>,
         ty: FuncType,
     ) -> Func {
+        let native_call = SendSyncPtr::new(native_call);
         let func = StoredFuncRef::HostNativeCall { native_call, ty };
         Self::from_raw(&mut store.as_context_mut().0.arena, func)
     }
@@ -202,7 +204,7 @@ impl Func {
             }
         }
         match &store[self.0] {
-            StoredFuncRef::Wasm(f) => unsafe { f.call_unchecked(&ty, params, results) },
+            StoredFuncRef::Wasm(f) => unsafe { f.call_unchecked(&ty, params, results)? },
             StoredFuncRef::HostArrayCall {
                 array_call,
                 trampoline,
@@ -221,6 +223,7 @@ impl Func {
             }
             _ => todo!("typed func"),
         }
+        Ok(())
     }
 
     // TODO: typed func

@@ -15,11 +15,13 @@ use core::{
 use crate::{InstanceInner, Result, VMFuncRef};
 
 mod context;
+mod externs;
 mod func;
 mod linker;
 mod types;
 
 pub use context::*;
+pub use externs::*;
 pub use func::*;
 pub use linker::*;
 pub use types::*;
@@ -127,9 +129,13 @@ pub struct StoreArena {
     memories: Vec<VMMemoryInstance>,
     tables: Vec<VMTableInstance>,
     funcs: Vec<StoredFuncRef>,
+    externrefs: Vec<StoredExternRef>,
     instances: Vec<InstanceHandle>,
     externs: Vec<ExternDefinedItem>,
 }
+
+unsafe impl Send for StoreArena {}
+unsafe impl Sync for StoreArena {}
 
 enum ExternDefinedItem {
     Global(ArenaIdx),
@@ -138,6 +144,7 @@ enum ExternDefinedItem {
     Func(ArenaIdx),
 }
 
+#[repr(C)]
 pub struct Stored<T> {
     arena_id: ArenaID,
     index: ArenaIdx,
@@ -217,6 +224,7 @@ impl_stored_in_arena! {
     memories => VMMemoryInstance,
     tables => VMTableInstance,
     funcs => StoredFuncRef,
+    externrefs => StoredExternRef,
     instances => InstanceHandle
 }
 
@@ -228,6 +236,7 @@ impl StoreArena {
             memories: Vec::new(),
             tables: Vec::new(),
             funcs: Vec::new(),
+            externrefs: Vec::new(),
             instances: Vec::new(),
             externs: Vec::new(),
         }
@@ -276,14 +285,15 @@ impl<T: StoredInArena> IndexMut<Stored<T>> for StoreArena {
     }
 }
 
-impl<I, T> Index<I> for StoreContext<'_, T>
+impl<'a, I, T> Index<I> for StoreContext<'a, T>
 where
     StoreArena: Index<I>,
+    <StoreArena as Index<I>>::Output: 'a,
 {
     type Output = <StoreArena as Index<I>>::Output;
 
     #[inline]
-    fn index(&self, index: I) -> &Self::Output {
+    fn index<'b>(&'b self, index: I) -> &'a Self::Output {
         self.0.arena.index(index)
     }
 }

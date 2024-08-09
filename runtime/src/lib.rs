@@ -30,7 +30,7 @@ pub use engine::{Config, Engine};
 pub use instance::*;
 pub use module::{
     ExportType, ExternType, GlobalType, ImportFuncLinkage, ImportType, MemoryType, Module,
-    Mutability, TableType, VMGlobal, Val, ValRaw,
+    Mutability, TableType, VMGlobal, Val, ValRaw, V128,
 };
 use snafu::prelude::*;
 pub use unwind::{catch_unwind, panic_any};

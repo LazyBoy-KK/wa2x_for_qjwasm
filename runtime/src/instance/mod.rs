@@ -7,12 +7,12 @@ mod simple;
 mod store;
 
 pub use inner::{
-    InstanceInner, MemPtr, VMArrayCall, VMArrayCallContext, VMContext, VMFuncRef, VMGlobalInstance,
-    VMMemoryInstance, VMRawMemoryInstance, VMRawTableInstance, VMSharedMemoryInstance,
-    VMStoreMemoryInstance, VMTableInstance, WaitResult,
+    InstanceInner, MemPtr, Ref, VMArrayCall, VMArrayCallContext, VMContext, VMFuncRef,
+    VMGlobalInstance, VMMemoryInstance, VMRawMemoryInstance, VMRawTableInstance,
+    VMSharedMemoryInstance, VMStoreMemoryInstance, VMTableInstance, WaitResult,
 };
 pub use send_sync_ptr::SendSyncPtr;
 pub use store::{
-    AsContext, AsContextMut, Caller, Export, Extern, Func, Global, Instance, InstanceHandle,
-    Linker, Memory, SharedMemory, Store, StoreContext, StoreContextMut, Table,
+    AsContext, AsContextMut, Caller, Export, Extern, ExternRef, Func, Global, Instance,
+    InstanceHandle, Linker, Memory, SharedMemory, Store, StoreContext, StoreContextMut, Table,
 };

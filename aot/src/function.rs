@@ -26,8 +26,17 @@ pub enum FrameValue<'ctx> {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct RefValue<'ctx> {
+    // a thin pointer
     pub ptr: PointerValue<'ctx>,
+    // funcref: Option<NonNull<VMFuncRef>> (*mut VMFuncRef)
+    // extenref: Option<Stored<T>> (Option<(NonZero<u32>, u32)>)
     pub ty: RefType,
+}
+
+impl<'ctx> RefValue<'ctx> {
+    pub fn new(ty: RefType, ptr: PointerValue<'ctx>) -> RefValue<'ctx> {
+        Self { ptr, ty }
+    }
 }
 
 impl<'ctx> std::fmt::Debug for FrameValue<'ctx> {
@@ -107,6 +116,13 @@ impl<'ctx> FrameValue<'ctx> {
     pub(crate) fn get_v128(self) -> Result<VectorValue<'ctx>> {
         match self {
             FrameValue::V128(vector) => Ok(vector),
+            _ => bail!("mismatch frame type"),
+        }
+    }
+
+    pub(crate) fn get_ref(self) -> Result<RefValue<'ctx>> {
+        match self {
+            FrameValue::Ref(r) => Ok(r),
             _ => bail!("mismatch frame type"),
         }
     }

@@ -513,15 +513,24 @@ pub struct Table(Stored<VMTableInstance>);
 impl Table {
     pub fn new(mut store: impl AsContextMut, ty: TableType, init: Val) -> Result<Self> {
         let store = store.as_context_mut();
-        let init = init
-            .funcref()
-            .ok_or_else(|| Box::new(Error::TypeMismatch))?;
-        let func = match init {
-            Some(init) => VMFuncRef::from_func(&mut store.0.arena, init)?,
-            None => VMFuncRef::null(),
+        let table = match ty.element_type {
+            RefType::FUNCREF => {
+                let init = init
+                    .funcref()
+                    .ok_or_else(|| Box::new(Error::TypeMismatch))?;
+                let func = unsafe { Ref::to_func(init) };
+                let engine = store.engine();
+                VMTableInstance::new_func(engine, ty, func)?
+            }
+            RefType::EXTERNREF => {
+                let init = init
+                    .externref()
+                    .ok_or_else(|| Box::new(Error::TypeMismatch))?;
+                let engine = store.engine();
+                VMTableInstance::new_extern(engine, ty, init.into())?
+            }
+            _ => return Err(Box::new(Error::TypeMismatch)),
         };
-        let engine = store.engine();
-        let table = VMTableInstance::new(engine, ty, func)?;
         let id = Self::from_raw(&mut store.0.arena, table);
         store
             .0
@@ -545,22 +554,45 @@ impl Table {
     #[inline]
     pub fn get(&self, mut store: impl AsContextMut, index: u32) -> Option<Val> {
         let store = store.as_context_mut();
-        let funcref = store[self.0].get(index)?;
-        Some(Val::FuncRef(Some(Func::from_raw(
-            &mut store.0.arena,
-            StoredFuncRef::Wasm(funcref),
-        ))))
+        match store[self.0].get(index)? {
+            Ref::FuncRef(func) => Some(Val::FuncRef(func)),
+            Ref::ExternRef(externref) => Some(Val::ExternRef(externref.0)),
+        }
     }
 
     #[inline]
     pub fn set(&self, mut store: impl AsContextMut, index: u32, val: Val) -> Result<()> {
         let mut store = store.as_context_mut();
-        let val = val.funcref().ok_or_else(|| Box::new(Error::TypeMismatch))?;
-        let func = match val {
-            Some(val) => VMFuncRef::from_func(&mut store.0.arena, val)?,
-            None => VMFuncRef::null(),
+        match self.ty(&store).element_type {
+            RefType::FUNCREF => {
+                let val = val.funcref().ok_or_else(|| Box::new(Error::TypeMismatch))?;
+                let func = unsafe { Ref::to_func(val) };
+                let table = &mut store[self.0];
+                if index >= table.size() {
+                    return Err(Box::new(Error::Trap {
+                        reason: TrapEnum::TableOutOfBounds,
+                    }));
+                }
+                unsafe { table.set_func(index, func) }
+            }
+            RefType::EXTERNREF => {
+                let val = val
+                    .externref()
+                    .ok_or_else(|| Box::new(Error::TypeMismatch))?;
+                let table = &mut store[self.0];
+                if index >= table.size() {
+                    return Err(Box::new(Error::Trap {
+                        reason: TrapEnum::TableOutOfBounds,
+                    }));
+                }
+                unsafe { table.set_externref(index, val.into()) }
+            }
+            _ => todo!(
+                "unsupported element type: {:?}",
+                self.ty(store).element_type
+            ),
         };
-        store[self.0].set(index, func)
+        Ok(())
     }
 
     #[inline]
@@ -573,13 +605,9 @@ impl Table {
     pub fn grow(&self, mut store: impl AsContextMut, delta: u32, init: Val) -> Result<u32> {
         let mut store = store.as_context_mut();
         let init = init
-            .funcref()
+            .into_ref()
             .ok_or_else(|| Box::new(Error::TypeMismatch))?;
-        let func = match init {
-            Some(init) => VMFuncRef::from_func(&mut store.0.arena, init)?,
-            None => VMFuncRef::null(),
-        };
-        store[self.0].grow(delta, func)
+        store[self.0].grow(delta, init)
     }
 
     #[inline]
@@ -608,12 +636,36 @@ impl Table {
     #[inline]
     pub fn fill(&self, mut store: impl AsContextMut, dst: u32, val: Val, len: u32) -> Result<()> {
         let mut store = store.as_context_mut();
-        let val = val.funcref().ok_or_else(|| Box::new(Error::TypeMismatch))?;
-        let func = match val {
-            Some(val) => VMFuncRef::from_func(&mut store.0.arena, val)?,
-            None => VMFuncRef::null(),
+        match self.ty(&store).element_type {
+            RefType::FUNCREF => {
+                let val = val.funcref().ok_or_else(|| Box::new(Error::TypeMismatch))?;
+                let func = unsafe { Ref::to_func(val) };
+                let table = &mut store[self.0];
+                if (table.size() as usize) < dst as usize + len as usize {
+                    return Err(Box::new(Error::Trap {
+                        reason: TrapEnum::TableOutOfBounds,
+                    }));
+                }
+                unsafe { table.fill_func(dst, func, len) }
+            }
+            RefType::EXTERNREF => {
+                let val = val
+                    .externref()
+                    .ok_or_else(|| Box::new(Error::TypeMismatch))?;
+                let table = &mut store[self.0];
+                if (table.size() as usize) < dst as usize + len as usize {
+                    return Err(Box::new(Error::Trap {
+                        reason: TrapEnum::TableOutOfBounds,
+                    }));
+                }
+                unsafe { table.fill_externref(dst, val.into(), len) }
+            }
+            _ => todo!(
+                "unsupported element type: {:?}",
+                self.ty(store).element_type
+            ),
         };
-        store[self.0].fill(dst, func, len)
+        Ok(())
     }
 }
 
@@ -719,7 +771,7 @@ impl Instance {
                                 module.type_check(ty, import_ty.type_index)?;
                             }
                             VMFuncRef {
-                                native_call: *native_call,
+                                native_call: native_call.as_ptr(),
                                 vmctx: inst.vmctx(),
                                 type_index: import_ty.type_index,
                                 caller: inst.vmctx(),
@@ -748,7 +800,7 @@ impl Instance {
                                 [import_ty.type_index as usize]
                                 .unwrap();
                             let funcref = VMFuncRef {
-                                native_call: trampoline,
+                                native_call: trampoline.as_ptr(),
                                 vmctx,
                                 type_index: import_ty.type_index,
                                 caller: inst.vmctx(),
@@ -773,11 +825,11 @@ impl Instance {
                     if type_check {
                         table.type_check(ty)?;
                     }
-                    let table = match &table.raw {
-                        VMRawTableInstance::FuncRefIndirect(t) => t,
+                    match &table.raw {
+                        VMRawTableInstance::FuncRefIndirect(t) => inst.init_import_table(ty, t),
+                        VMRawTableInstance::ExternRefIndirect(t) => inst.init_import_table(ty, t),
                         _ => unreachable!(),
                     };
-                    inst.init_import_table(ty, table)
                 }
                 ExternalKind::Tag => todo!("wasm exception"),
             }

@@ -54,8 +54,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 | F::RELAXED_SIMD
                 | F::SHARED_EVERYTHING_THREADS
                 | F::EXTENDED_CONST
-                | F::FUNCTION_REFERENCES
-            // TODO: MULTI_MEMORY | EXCEPTIONS | MEMORY64 | MEMORY_CONTROL | GC | CUSTOM_PAGE_SIZES
+            // TODO: FUNCTION_REFERENCES | MULTI_MEMORY | EXCEPTIONS | MEMORY64 | MEMORY_CONTROL | GC | CUSTOM_PAGE_SIZES
         };
         let mut validator = wasmparser::Validator::new_with_features(features);
         validator.validate_all(bytes)?;
@@ -153,6 +152,10 @@ impl<'wasm> CoreWasmContext<'wasm> {
                     self.table_count += 1;
                     if let TableInit::Expr(constexpr) = table.init {
                         todo!("function references is not yet supported");
+                        // function-references:
+                        // Add an optional initializer expression to table definitions,
+                        // for element types that do not have an implicit default value.
+
                         // encoding_tables
                         // .table_with_init(table.ty.try_into().unwrap(), &constexpr.try_into()?);
                     } else {
@@ -343,7 +346,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
         }
         self.llvm.finish_vmctx_setup()?;
         // TODO: currently array call trampline will be generated only if vmctx mode is first param
-        if self.llvm.vmctx.vmctx_mode == VMContextMode::FirstParam {
+        if self.llvm.vmctx.cgopt.vmctx_mode == VMContextMode::FirstParam {
             let mut have_wtoa = vec![false; self.llvm.types.len()];
             for (i, fty) in self.llvm.types.iter().enumerate() {
                 // wasm to array trampoline will be generated for all type

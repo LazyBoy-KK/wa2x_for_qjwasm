@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 use core::{
+    ffi::c_void,
     fmt::Display,
     sync::atomic::{AtomicU32, AtomicU64, Ordering},
     time::Duration,
@@ -9,7 +10,7 @@ use core::{
 
 use crate::{
     instance::{InstanceInner, VMContext},
-    VMFuncRef,
+    VMFuncRef, ValRaw,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -170,20 +171,27 @@ pub unsafe extern "C-unwind" fn wa2x_table_init(
 #[no_mangle]
 pub unsafe extern "C-unwind" fn wa2x_elem_drop(vmctx: *mut VMContext, elem_index: u32) {}
 
-// TODO: table.grow
 #[no_mangle]
 pub unsafe extern "C-unwind" fn wa2x_table_grow(
     vmctx: *mut VMContext,
     table: u32,
     size: u32,
-    init: *const VMFuncRef,
-) -> i32 {
-    let err = InstanceInner::from_vmctx(vmctx, |inst| {
+    init: i64,
+) -> u32 {
+    let res = InstanceInner::from_vmctx(vmctx, |inst| {
         let table = &inst.offsets().tables[table as usize];
         let mut table_inst = inst.get_table(table);
-        table_inst.grow(size, *init)
+        let init = ValRaw::i64(init);
+        let init = init
+            .get_val(wasmparser::ValType::Ref(table.ty))
+            .into_ref()
+            .unwrap();
+        table_inst.grow(size, init)
     });
-    todo!()
+    match res {
+        Ok(res) => res as u32,
+        Err(e) => crate::panic_any(e),
+    }
 }
 
 #[cfg(feature = "threads")]

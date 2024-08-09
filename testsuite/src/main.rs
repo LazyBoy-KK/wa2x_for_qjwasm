@@ -11,9 +11,9 @@ fn run_test(interpreter: &mut interpreter::WastInterpreter, file: &Path) -> Resu
     let pass_info = if pass == total { "pass" } else { "" };
     println!("{filename}: {pass}/{total} {pass_info}");
     println!("{err_info}");
-//     println!(
-//         "## {filename}\n
-// **test pass: {pass}/{total}**");
+    //     println!(
+    //         "## {filename}\n
+    // **test pass: {pass}/{total}**");
     Ok(())
 }
 

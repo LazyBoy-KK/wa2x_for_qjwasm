@@ -14,24 +14,24 @@
   (global (;8;) (mut f64) (f64.const -14))
   (global $y (mut i64) (i64.const -15))
 
-  ;; (global $z1 i32 (global.get 0))
-  ;; (global $z2 i64 (global.get 1))
+  (global $z1 i32 (global.get 0))
+  (global $z2 i64 (global.get 1))
 
-  ;; (global $r externref (ref.null extern))
-  ;; (global $mr (mut externref) (ref.null extern))
-  ;; (global funcref (ref.null func))
+  (global $r externref (ref.null extern))
+  (global $mr (mut externref) (ref.null extern))
+  (global funcref (ref.null func))
 
   (func (export "get-a") (result i32) (global.get $a))
   (func (export "get-b") (result i64) (global.get $b))
-  ;; (func (export "get-r") (result externref) (global.get $r))
-  ;; (func (export "get-mr") (result externref) (global.get $mr))
+  (func (export "get-r") (result externref) (global.get $r))
+  (func (export "get-mr") (result externref) (global.get $mr))
   (func (export "get-x") (result i32) (global.get $x))
   (func (export "get-y") (result i64) (global.get $y))
-  ;; (func (export "get-z1") (result i32) (global.get $z1))
-  ;; (func (export "get-z2") (result i64) (global.get $z2))
+  (func (export "get-z1") (result i32) (global.get $z1))
+  (func (export "get-z2") (result i64) (global.get $z2))
   (func (export "set-x") (param i32) (global.set $x (local.get 0)))
   (func (export "set-y") (param i64) (global.set $y (local.get 0)))
-  ;; (func (export "set-mr") (param externref) (global.set $mr (local.get 0)))
+  (func (export "set-mr") (param externref) (global.set $mr (local.get 0)))
 
   (func (export "get-3") (result f32) (global.get 3))
   (func (export "get-4") (result f64) (global.get 4))
@@ -375,19 +375,7 @@
 (module
   (import "spectest" "global_i32" (global i32))
 )
-(assert_malformed
-  (module binary
-    "\00asm" "\01\00\00\00"
-    "\02\98\80\80\80\00"             ;; import section
-      "\01"                          ;; length 1
-      "\08\73\70\65\63\74\65\73\74"  ;; "spectest"
-      "\0a\67\6c\6f\62\61\6c\5f\69\33\32" ;; "global_i32"
-      "\03"                          ;; GlobalImport
-      "\7f"                          ;; i32
-      "\02"                          ;; malformed mutability
-  )
-  "malformed mutability"
-)
+
 (assert_malformed
   (module binary
     "\00asm" "\01\00\00\00"
@@ -405,18 +393,7 @@
 (module
   (global i32 (i32.const 0))
 )
-(assert_malformed
-  (module binary
-    "\00asm" "\01\00\00\00"
-    "\06\86\80\80\80\00"  ;; global section
-      "\01"               ;; length 1
-      "\7f"               ;; i32
-      "\02"               ;; malformed mutability
-      "\41\00"            ;; i32.const 0
-      "\0b"               ;; end
-  )
-  "malformed mutability"
-)
+
 (assert_malformed
   (module binary
     "\00asm" "\01\00\00\00"

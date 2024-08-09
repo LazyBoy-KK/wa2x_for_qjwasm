@@ -3,9 +3,11 @@
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
+    any::Any,
     ffi::c_void,
     mem::{align_of, size_of},
     num::NonZeroU32,
+    panic::RefUnwindSafe,
     ptr::NonNull,
 };
 
@@ -250,7 +252,11 @@ impl VMOffsets {
                 table.index = size.add_size::<usize>();
                 table.len_ptr = size.add_size::<usize>();
             } else {
-                table.index = size.add_array::<VMFuncRef>(table.initial);
+                table.index = if table.ty == RefType::FUNCREF {
+                    size.add_array::<VMFuncRef>(table.initial)
+                } else {
+                    size.add_array::<usize>(table.initial)
+                };
                 table.len_ptr = 0;
             }
         }
@@ -556,6 +562,28 @@ pub struct VMConstGlobal {
     pub val: Val,
 }
 
+#[derive(Debug, PartialEq, Clone, Copy)]
+#[repr(transparent)]
+pub struct VMExternRef(pub Option<ExternRef>);
+
+#[test]
+fn test_externref_size() {
+    assert_eq!(core::mem::size_of::<VMExternRef>(), core::mem::size_of::<usize>());
+    assert!(core::mem::align_of::<VMExternRef>() <= core::mem::align_of::<usize>());
+}
+
+impl From<Option<ExternRef>> for VMExternRef {
+    fn from(val: Option<ExternRef>) -> Self {
+        Self(val)
+    }
+}
+
+impl From<VMExternRef> for Option<ExternRef> {
+    fn from(val: VMExternRef) -> Self {
+        val.0
+    }
+}
+
 #[repr(C)]
 pub union ValRaw {
     pub i32: i32,
@@ -563,8 +591,8 @@ pub union ValRaw {
     pub f32: f32,
     pub f64: f64,
     pub v128half: u64,
-    pub funcref: NonNull<VMFuncRef>,
-    pub externref: u32,
+    pub funcref: Option<NonNull<VMFuncRef>>,
+    pub externref: VMExternRef,
 }
 
 macro_rules! val_raw_enum_impl {
@@ -587,8 +615,8 @@ impl ValRaw {
         {i64, i64, get_i64_unchecked},
         {f32, f32, get_f32_unchecked},
         {f64, f64, get_f64_unchecked},
-        {funcref, NonNull<VMFuncRef>, get_funcref_unchecked},
-        {externref, u32, get_externref_unchecked}
+        {funcref, Option<NonNull<VMFuncRef>>, get_funcref_unchecked},
+        {externref, VMExternRef, get_externref_unchecked}
     }
 
     pub unsafe fn get_val(&self, ty: ValType) -> Val {
@@ -599,9 +627,9 @@ impl ValRaw {
             ValType::F64 => Val::F64(self.f64),
             ValType::Ref(r) => {
                 if r.is_extern_ref() {
-                    Val::ExternRef(self.externref)
+                    Val::ExternRef(self.externref.0)
                 } else {
-                    todo!("funcref")
+                    Val::FuncRef(self.funcref)
                 }
             }
             ValType::V128 => unreachable!(),
@@ -615,9 +643,36 @@ pub enum Val {
     I64(i64),
     F32(f32),
     F64(f64),
-    V128(u128),
-    FuncRef(Option<Func>),
-    ExternRef(u32),
+    V128(V128),
+    FuncRef(Option<NonNull<VMFuncRef>>),
+    ExternRef(Option<ExternRef>),
+}
+
+#[derive(Debug, PartialEq, Clone, Copy, Default)]
+#[repr(C)]
+pub struct V128([u64; 2]);
+
+impl V128 {
+    pub fn low(&self) -> u64 {
+        self.0[0]
+    }
+    pub fn high(&self) -> u64 {
+        self.0[1]
+    }
+
+    pub fn new(low: u64, high: u64) -> Self {
+        Self([low, high])
+    }
+
+    pub fn from_le_bytes(bytes: [u8; 16]) -> Self {
+        let low = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let high = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        Self([low, high])
+    }
+
+    pub fn u128(&self) -> u128 {
+        (self.low() as u128) | ((self.high() as u128) << 64)
+    }
 }
 
 macro_rules! val_enum_impl {
@@ -649,9 +704,9 @@ impl Val {
         {I64, i64, i64, unwrap_i64, get_i64_unchecked},
         {F32, f32, f32, unwrap_f32, get_f32_unchecked},
         {F64, f64, f64, unwrap_f64, get_f64_unchecked},
-        {V128, u128, v128, unwrap_v128, get_v128_unchecked},
-        {FuncRef, Option<Func>, funcref, unwrap_func, get_func_unchecked},
-        {ExternRef, u32, externref, unwrap_externref, get_externref_unchecked}
+        {V128, V128, v128, unwrap_v128, get_v128_unchecked},
+        {FuncRef, Option<NonNull<VMFuncRef>>, funcref, unwrap_func, get_func_unchecked},
+        {ExternRef, Option<ExternRef>, externref, unwrap_externref, get_externref_unchecked}
     }
 
     pub fn zero(ty: ValType) -> Val {
@@ -660,13 +715,17 @@ impl Val {
             ValType::I64 => Val::I64(0),
             ValType::F32 => Val::F32(0.),
             ValType::F64 => Val::F64(0.),
-            ValType::V128 => Val::V128(0),
-            _ => todo!("ref"),
+            ValType::V128 => Val::V128(V128([0, 0])),
+            ValType::Ref(r) => Val::null(r),
         }
     }
 
-    pub fn null() -> Val {
-        todo!("ref")
+    pub fn null(r: RefType) -> Val {
+        if r.is_extern_ref() {
+            Val::ExternRef(None)
+        } else {
+            Val::FuncRef(None)
+        }
     }
 
     pub fn ty(&self) -> ValType {
@@ -687,27 +746,21 @@ impl Val {
             Val::I64(v) => ValRaw::i64(v),
             Val::F32(v) => ValRaw::f32(v),
             Val::F64(v) => ValRaw::f64(v),
-            Val::ExternRef(r) => ValRaw::externref(r),
             Val::V128(v) => unreachable!(),
-            _ => todo!("funcref"),
+            Val::ExternRef(r) => ValRaw::externref(VMExternRef(r)),
+            Val::FuncRef(r) => ValRaw::funcref(r),
         }
     }
 
     pub fn v128_into_raw(self) -> [ValRaw; 2] {
         match self {
             Val::V128(v) => {
-                let high = ValRaw {
-                    v128half: (v >> 64) as u64,
-                };
-                let low = ValRaw { v128half: v as u64 };
+                let high = ValRaw { v128half: v.high() };
+                let low = ValRaw { v128half: v.low() };
                 [low, high]
             }
             _ => unreachable!(),
         }
-    }
-
-    pub fn funcref_into_raw(self) -> [ValRaw; 4] {
-        todo!("ref")
     }
 
     pub fn into_raw_boxed(self) -> *mut u8 {
@@ -717,7 +770,16 @@ impl Val {
             Val::F32(v) => Box::leak(Box::new(v)) as *mut _ as *mut u8,
             Val::F64(v) => Box::leak(Box::new(v)) as *mut _ as *mut u8,
             Val::V128(v) => Box::leak(Box::new(v)) as *mut _ as *mut u8,
-            _ => todo!("funcref"),
+            Val::ExternRef(r) => Box::leak(Box::new(r)) as *mut _ as *mut u8,
+            Val::FuncRef(r) => Box::leak(Box::new(r)) as *mut _ as *mut u8,
+        }
+    }
+
+    pub fn into_ref(self) -> Option<Ref> {
+        match self {
+            Val::ExternRef(r) => Some(Ref::ExternRef(r.into())),
+            Val::FuncRef(r) => Some(Ref::FuncRef(r)),
+            _ => None,
         }
     }
 }
@@ -730,7 +792,6 @@ impl ValRawSize for ValType {
     fn size(&self) -> usize {
         match self {
             ValType::V128 => 2,
-            ValType::Ref(_) => 4,
             _ => 1,
         }
     }
@@ -740,7 +801,6 @@ impl ValRawSize for Val {
     fn size(&self) -> usize {
         match self {
             Val::V128(_) => 2,
-            Val::FuncRef(_) => 4,
             _ => 1,
         }
     }
@@ -783,8 +843,8 @@ pub struct InternalFunc {
 
 #[derive(Debug, Clone)]
 pub struct VMTable {
-    /// offset of type array in vmctx
-    /// type: [len x {ptr, ptr, u32}] when !indirect
+    /// offset of item array in vmctx
+    /// type: [len x item] when !indirect
     /// type: ptr when indirect
     pub index: u32,
     /// type: ptr when indirect
@@ -795,10 +855,12 @@ pub struct VMTable {
     /// initial length
     pub initial: u32,
     pub maximum: Option<NonZeroU32>,
+    pub ty: RefType,
 }
 
 #[derive(Debug)]
 pub struct ElementItem {
+    pub ty: RefType,
     pub kind: ElementKind,
     /// index of function.
     /// u32::MAX is null

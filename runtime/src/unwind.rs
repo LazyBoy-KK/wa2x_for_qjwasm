@@ -163,6 +163,7 @@ pub fn init() {
     #[cfg(all(
         unix,
         feature = "std",
+        not(miri),
         any(target_pointer_width = "64", feature = "softmmu")
     ))]
     {

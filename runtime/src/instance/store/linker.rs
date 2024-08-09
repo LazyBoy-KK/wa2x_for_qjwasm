@@ -61,11 +61,13 @@ impl<T> Linker<T> {
     }
 
     // TODO: unknown import
+    // use array call trampline
     pub fn define_unknown_imports_as_traps(&mut self, module: &Module) -> Result<()> {
         todo!()
     }
 
     // TODO: unknown import
+    // use array call trampline
     pub fn define_unknown_imports_as_default_values(&mut self, module: &Module) -> Result<()> {
         todo!()
     }

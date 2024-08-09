@@ -1,0 +1,50 @@
+use core::ffi::c_void;
+use core::ptr::NonNull;
+use core::{any::Any, panic::RefUnwindSafe};
+
+use alloc::boxed::Box;
+
+use crate::{AsContext, AsContextMut, StoreContext};
+
+use super::{ArenaID, Stored};
+
+pub struct StoredExternRef {
+    inner: Box<dyn Any + Send + Sync + RefUnwindSafe + 'static>,
+}
+
+impl StoredExternRef {
+    pub fn data(&self) -> &dyn Any {
+        self.inner.as_ref()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct ExternRef(Stored<StoredExternRef>);
+
+#[test]
+fn test_externref_size() {
+    assert_eq!(core::mem::size_of::<ExternRef>(), core::mem::size_of::<usize>());
+    assert!(core::mem::align_of::<ExternRef>() <= core::mem::align_of::<usize>());
+}
+
+impl ExternRef {
+    pub fn new<T>(mut store: impl AsContextMut, val: T) -> Self
+    where
+        T: Any + Send + Sync + RefUnwindSafe + 'static,
+    {
+        let store = store.as_context_mut();
+        let inner: Box<dyn Any + Send + Sync + RefUnwindSafe> = Box::new(val);
+        let id = store.0.arena.insert(StoredExternRef { inner });
+        Self(id)
+    }
+
+    pub fn data<'a, T: 'a>(&self, store: impl Into<StoreContext<'a, T>>) -> &'a dyn Any {
+        let store = store.into();
+        // workaround for lifetime issue
+        unsafe {
+            let r: *const StoredExternRef = &store[self.0];
+            (&*r).data()
+        }
+    }
+}

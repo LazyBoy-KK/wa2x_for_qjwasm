@@ -10,28 +10,30 @@ use alloc::{
     sync::Arc,
     vec::{self, Vec},
 };
-use builtin::TrapCode;
 use core::{
     any::Any,
     ffi::c_void,
     fmt::Debug,
+    hint::unreachable_unchecked,
     marker::PhantomData,
     mem::{align_of, offset_of, size_of},
     num::NonZeroU32,
     panic::RefUnwindSafe,
-    ptr::{null_mut, NonNull},
+    ptr::{null, null_mut, NonNull},
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
-use module::ValRawSize;
+#[cfg(feature = "threads")]
 use std::thread::Thread;
 
 use super::send_sync_ptr::SendSyncPtr;
 use crate::{
+    builtin::TrapCode,
     engine::PAGE_SIZE,
     module::{
         DataKind, ElementKind, ImportFunc, ImportFuncLinkage, Module, Mutability, VMConstGlobal,
         VMGlobal, VMMemory, VMMemoryVisibility, VMOffsets, VMStoredGlobal, VMTable, Val, ValRaw,
+        ValRawSize, V128, VMExternRef
     },
     *,
 };
@@ -325,18 +327,40 @@ impl InstanceInner {
     }
 
     pub unsafe fn get_table(&self, table: &VMTable) -> VMTableInstance {
-        let raw = if table.indirect {
-            let ptr_ptr: *const *mut VMFuncRef = self.vmctx_plus_offset(table.index);
-            let len_ptr: *const *mut VMIndirectTableVec = self.vmctx_plus_offset(table.len_ptr);
-            let ptr = ptr_ptr.read();
-            let len_cap = len_ptr.read();
-            VMRawTableInstance::FuncRefIndirect(VMIndirectTableInstance { ptr, len_cap })
-        } else {
-            let ptr: *const VMFuncRef = self.vmctx_plus_offset(table.index);
-            VMRawTableInstance::FuncRefDirect(VMDirectTableInstance {
-                ptr: ptr.cast_mut(),
-                len: table.initial,
-            })
+        let raw = match table.ty {
+            RefType::FUNCREF => {
+                if table.indirect {
+                    let ptr_ptr: *const *mut VMFuncRef = self.vmctx_plus_offset(table.index);
+                    let len_ptr: *const *mut VMIndirectTableVec =
+                        self.vmctx_plus_offset(table.len_ptr);
+                    let ptr = ptr_ptr.read();
+                    let len_cap = len_ptr.read();
+                    VMRawTableInstance::FuncRefIndirect(VMIndirectTableInstance { ptr, len_cap })
+                } else {
+                    let ptr: *const VMFuncRef = self.vmctx_plus_offset(table.index);
+                    VMRawTableInstance::FuncRefDirect(VMDirectTableInstance {
+                        ptr: ptr.cast_mut(),
+                        len: table.initial,
+                    })
+                }
+            }
+            RefType::EXTERNREF => {
+                if table.indirect {
+                    let ptr_ptr: *const *mut VMExternRef = self.vmctx_plus_offset(table.index);
+                    let len_ptr: *const *mut VMIndirectTableVec =
+                        self.vmctx_plus_offset(table.len_ptr);
+                    let ptr = ptr_ptr.read();
+                    let len_cap = len_ptr.read();
+                    VMRawTableInstance::ExternRefIndirect(VMIndirectTableInstance { ptr, len_cap })
+                } else {
+                    let ptr: *const VMExternRef = self.vmctx_plus_offset(table.index);
+                    VMRawTableInstance::ExternRefDirect(VMDirectTableInstance {
+                        ptr: ptr.cast_mut(),
+                        len: table.initial,
+                    })
+                }
+            }
+            r @ _ => todo!("unsupported table type: {:?}", r),
         };
         VMTableInstance {
             raw,
@@ -352,8 +376,7 @@ impl InstanceInner {
             unsafe {
                 match import_func.linkage {
                     ImportFuncLinkage::Address => {
-                        let addr: *const NonNull<c_void> =
-                            self.vmctx_plus_offset(import_func.offset);
+                        let addr: *const *const c_void = self.vmctx_plus_offset(import_func.offset);
                         let addr = addr.read();
                         VMFuncRef {
                             native_call: addr,
@@ -372,7 +395,7 @@ impl InstanceInner {
             let defined_index = index as usize - import_func_count;
             let func = &self.module.metadata().funcs[defined_index];
             VMFuncRef {
-                native_call: func.addr,
+                native_call: func.addr.as_ptr(),
                 vmctx: self.vmctx(),
                 type_index: func.type_index,
                 caller: self.vmctx(),
@@ -448,9 +471,13 @@ impl InstanceInner {
     /// possible source:
     /// 1. exported and defined in vmctx
     /// 2. external managed
-    pub unsafe fn init_import_table(&mut self, ty: &VMTable, table: &VMIndirectTableInstance) {
+    pub unsafe fn init_import_table<T: TableItem>(
+        &mut self,
+        ty: &VMTable,
+        table: &VMIndirectTableInstance<T>,
+    ) {
         debug_assert!(ty.indirect);
-        let ptr_ptr: *mut *mut VMFuncRef = self.vmctx_plus_offset_mut(ty.index);
+        let ptr_ptr: *mut *mut T = self.vmctx_plus_offset_mut(ty.index);
         let len_ptr: *mut *mut VMIndirectTableVec = self.vmctx_plus_offset_mut(ty.len_ptr);
         ptr_ptr.write(table.ptr);
         len_ptr.write(table.len_cap);
@@ -465,7 +492,7 @@ impl InstanceInner {
             ImportFuncLinkage::Address => {
                 debug_assert_eq!(self.vmctx(), func.vmctx);
                 debug_assert_eq!(self.vmctx(), func.caller);
-                let addr: *mut NonNull<c_void> = self.vmctx_plus_offset_mut(ty.offset);
+                let addr: *mut *const c_void = self.vmctx_plus_offset_mut(ty.offset);
                 addr.write(func.native_call)
             }
             ImportFuncLinkage::FuncRef => {
@@ -514,23 +541,42 @@ impl InstanceInner {
             .iter()
             .skip(module.offsets().import_table_count as usize)
         {
-            if table.indirect {
-                let raw = VMIndirectTableInstance::from_vec(vec![
-                    VMFuncRef::null();
-                    table.initial as usize
-                ]);
-                let ptr_ptr: *mut *mut VMFuncRef = self.vmctx_plus_offset_mut(table.index);
-                let len_ptr: *mut *mut VMIndirectTableVec =
-                    self.vmctx_plus_offset_mut(table.len_ptr);
-                ptr_ptr.write(raw.ptr);
-                len_ptr.write(raw.len_cap);
-            } else {
-                let ptr: *mut VMFuncRef = self.vmctx_plus_offset_mut(table.index);
-                let len = table.initial as usize;
-                let array = core::slice::from_raw_parts_mut(ptr, len);
-                for func in array {
-                    func.type_index = u32::MAX;
+            match table.ty {
+                RefType::FUNCREF => {
+                    if table.indirect {
+                        let raw = VMIndirectTableInstance::from_vec(vec![
+                            VMFuncRef::null();
+                            table.initial as usize
+                        ]);
+                        let ptr_ptr: *mut *mut VMFuncRef = self.vmctx_plus_offset_mut(table.index);
+                        let len_ptr: *mut *mut VMIndirectTableVec =
+                            self.vmctx_plus_offset_mut(table.len_ptr);
+                        ptr_ptr.write(raw.ptr);
+                        len_ptr.write(raw.len_cap);
+                    } else {
+                        let ptr: *mut VMFuncRef = self.vmctx_plus_offset_mut(table.index);
+                        let len = table.initial as usize;
+                        let array = core::slice::from_raw_parts_mut(ptr, len);
+                        for func in array {
+                            func.type_index = u32::MAX;
+                        }
+                    }
                 }
+                RefType::EXTERNREF => {
+                    if table.indirect {
+                        let raw = VMIndirectTableInstance::from_vec(vec![
+                            VMExternRef(None);
+                            table.initial as usize
+                        ]);
+                        let ptr_ptr: *mut *mut VMExternRef =
+                            self.vmctx_plus_offset_mut(table.index);
+                        let len_ptr: *mut *mut VMIndirectTableVec =
+                            self.vmctx_plus_offset_mut(table.len_ptr);
+                        ptr_ptr.write(raw.ptr);
+                        len_ptr.write(raw.len_cap);
+                    }
+                }
+                r @ _ => todo!("unsupported table type: {:?}", r),
             }
         }
         #[cfg(feature = "softmmu")]
@@ -688,27 +734,33 @@ impl InstanceInner {
         let len = len as usize;
         let src_offset = src_offset as usize;
         let dst_offset = dst_offset as usize;
-        let mut table_inst = self.get_table(table);
+        let table_inst = self.get_table(table);
         if src_offset + len > elem.items.len() || dst_offset + len > table_inst.size() as usize {
             return Err(Box::new(Error::Trap {
                 reason: TrapEnum::TableOutOfBounds,
             }));
         }
-        let src = &elem.items[src_offset..src_offset + len];
-        let dst = &mut table_inst.raw.get_mut()[dst_offset..dst_offset + len];
-        let import_func_len = module.offsets().import_funcs.len();
-        let defined_func_len = module.metadata().funcs.len();
-        for idx in 0..len {
-            let funcidx = src[idx];
-            if funcidx == u32::MAX {
-                dst[idx] = VMFuncRef::null();
-            } else if (funcidx as usize) < import_func_len + defined_func_len {
-                dst[idx] = self.get_func(funcidx);
-            } else {
-                return Err(Box::new(Error::Trap {
-                    reason: TrapEnum::TableOutOfBounds,
-                }));
+        if table_inst.raw.is_funcref() {
+            let src = &elem.items[src_offset..src_offset + len];
+            let dst_ptr = table_inst.raw.func_ptr().add(dst_offset);
+            let dst = core::slice::from_raw_parts_mut(dst_ptr, len);
+            let import_func_len = module.offsets().import_funcs.len();
+            let defined_func_len = module.metadata().funcs.len();
+            for idx in 0..len {
+                let funcidx = src[idx];
+                if funcidx == u32::MAX {
+                    dst[idx] = VMFuncRef::null();
+                } else if (funcidx as usize) < import_func_len + defined_func_len {
+                    dst[idx] = self.get_func(funcidx);
+                } else {
+                    return Err(Box::new(Error::Trap {
+                        reason: TrapEnum::TableOutOfBounds,
+                    }));
+                }
             }
+        } else {
+            // todo!("init externref elem")
+            // TODO: extenref init elem
         }
         Ok(())
     }
@@ -795,7 +847,7 @@ impl VMGlobalInstance {
                 ValType::I64 => Val::I64(self.ptr.cast::<i64>().read()),
                 ValType::F32 => Val::F32(self.ptr.cast::<f32>().read()),
                 ValType::F64 => Val::F64(self.ptr.cast::<f64>().read()),
-                ValType::V128 => Val::V128(self.ptr.cast::<u128>().read()),
+                ValType::V128 => Val::V128(self.ptr.cast::<V128>().read()),
                 ValType::Ref(_) => todo!("ref"),
             }
         }
@@ -814,7 +866,7 @@ impl VMGlobalInstance {
             ValType::I64 => ptr.cast::<i64>().write(val.get_i64_unchecked()),
             ValType::F32 => ptr.cast::<f32>().write(val.get_f32_unchecked()),
             ValType::F64 => ptr.cast::<f64>().write(val.get_f64_unchecked()),
-            ValType::V128 => ptr.cast::<u128>().write(val.get_v128_unchecked()),
+            ValType::V128 => ptr.cast::<V128>().write(val.get_v128_unchecked()),
             ValType::Ref(_) => todo!("ref"),
         }
     }
@@ -1095,6 +1147,7 @@ pub struct VMSharedMemoryInner {
     pub wait: spin::Mutex<BTreeMap<usize, VecDeque<Task>>>,
 }
 
+#[cfg(feature = "threads")]
 pub struct Task {
     thread: Thread,
     /// whether woken up by other threads or timeout
@@ -1119,6 +1172,7 @@ impl VMSharedMemoryInner {
 }
 
 impl VMSharedMemoryInner {
+    #[cfg(feature = "threads")]
     pub fn atomic_notify(&self, addr: &AtomicU32, count: u32) -> u32 {
         if count == 0 {
             return 0;
@@ -1171,6 +1225,7 @@ impl VMSharedMemoryInner {
         )
     }
 
+    #[cfg(feature = "threads")]
     fn atomic_wait<F: Fn() -> bool>(
         &self,
         addr: usize,
@@ -1242,7 +1297,11 @@ pub enum WaitResult {
 pub struct VMFuncRef {
     // ABI: pointer
     /// Pointer to function
-    pub native_call: NonNull<c_void>,
+    ///
+    /// wasm function: Pointer to native aot code
+    /// native call host function: ?
+    /// array call host function: w2a trampoline
+    pub native_call: *const c_void,
     // ABI: pointer
     /// Pointer to VMContext/VMArrayCallContext/VMNativeCallContext
     pub vmctx: *mut VMContext,
@@ -1278,7 +1337,7 @@ impl VMFuncRef {
 
     pub const fn null() -> Self {
         VMFuncRef {
-            native_call: NonNull::dangling(),
+            native_call: null(),
             vmctx: null_mut(),
             type_index: u32::MAX,
             caller: null_mut(),
@@ -1336,13 +1395,6 @@ impl VMFuncRef {
                     buf.push(low);
                     buf.push(high)
                 }
-                ValType::Ref(r) => {
-                    if r.is_extern_ref() {
-                        buf.push(val.into_raw())
-                    } else {
-                        todo!("unsupport ref: {r:?}")
-                    }
-                }
                 _ => buf.push(val.into_raw()),
             }
         }
@@ -1364,16 +1416,7 @@ impl VMFuncRef {
                 ValType::V128 => {
                     let low = buf.next().unwrap_unchecked().v128half;
                     let high = buf.next().unwrap_unchecked().v128half;
-                    *result.next().unwrap_unchecked() =
-                        Val::V128((low as u128) | ((high as u128) << 64));
-                }
-                ValType::Ref(r) => {
-                    if r.is_extern_ref() {
-                        *result.next().unwrap_unchecked() =
-                            buf.next().unwrap_unchecked().get_val(*ty);
-                    } else {
-                        todo!("unsupport ref: {r:?}")
-                    }
+                    *result.next().unwrap_unchecked() = Val::V128(V128::new(low, high));
                 }
                 _ => {
                     *result.next().unwrap_unchecked() = buf.next().unwrap_unchecked().get_val(*ty);
@@ -1480,12 +1523,31 @@ pub struct VMTableInstance {
     pub maximum: Option<NonZeroU32>,
 }
 
+pub enum Ref {
+    FuncRef(Option<NonNull<VMFuncRef>>),
+    ExternRef(VMExternRef),
+}
+
+impl Ref {
+    pub unsafe fn to_func(r: Option<NonNull<VMFuncRef>>) -> VMFuncRef {
+        match r {
+            Some(f) => f.read(),
+            None => VMFuncRef::null(),
+        }
+    }
+}
+
 impl VMTableInstance {
-    pub fn new(engine: &Engine, ty: TableType, init: VMFuncRef) -> Result<Self> {
+    pub fn new(engine: &Engine, ty: TableType, init: Ref) -> Result<Self> {
+        match init {
+            Ref::FuncRef(init) => Self::new_func(engine, ty, unsafe { Ref::to_func(init) }),
+            Ref::ExternRef(init) => Self::new_extern(engine, ty, init),
+        }
+    }
+
+    pub fn new_func(engine: &Engine, ty: TableType, init: VMFuncRef) -> Result<Self> {
         if ty.element_type != RefType::FUNCREF {
-            return Err(Box::new(Error::WIP {
-                proposal: "only funcref table is support",
-            }));
+            return Err(Box::new(Error::TypeMismatch));
         }
         let raw = vec![init; ty.initial as usize];
         Ok(VMTableInstance {
@@ -1495,16 +1557,35 @@ impl VMTableInstance {
         })
     }
 
+    pub fn new_extern(engine: &Engine, ty: TableType, init: VMExternRef) -> Result<Self> {
+        if ty.element_type != RefType::EXTERNREF {
+            return Err(Box::new(Error::TypeMismatch));
+        }
+        let raw = vec![init; ty.initial as usize];
+        Ok(VMTableInstance {
+            raw: VMRawTableInstance::ExternRefIndirect(VMIndirectTableInstance::from_vec(raw)),
+            initial: ty.initial,
+            maximum: ty.maximum,
+        })
+    }
+
     pub fn ty(&self) -> TableType {
         TableType {
-            element_type: RefType::FUNCREF,
+            element_type: self.raw.ty(),
             initial: self.initial,
             maximum: self.maximum,
         }
     }
 
     pub fn type_check(&self, ty: &VMTable) -> Result<()> {
-        if matches!(self.raw, VMRawTableInstance::FuncRefIndirect(_)) != ty.indirect {
+        if self.raw.ty() != ty.ty {
+            return Err(Box::new(Error::IncompatibleImport));
+        }
+        if matches!(
+            self.raw,
+            VMRawTableInstance::FuncRefIndirect(_) | VMRawTableInstance::ExternRefIndirect(_)
+        ) != ty.indirect
+        {
             return Err(Box::new(Error::IncompatibleImport));
         }
         if self.initial < ty.initial {
@@ -1522,66 +1603,171 @@ impl VMTableInstance {
         Ok(())
     }
 
-    pub fn get(&self, index: u32) -> Option<VMFuncRef> {
-        self.raw.get().get(index as usize).map(|v| *v)
+    pub fn get(&self, index: u32) -> Option<Ref> {
+        if index < self.size() {
+            let i = index as usize;
+            let val = unsafe {
+                if self.raw.is_funcref() {
+                    // FIXME: the value is not stable after table.init/table.set
+                    Ref::FuncRef(NonNull::new(self.raw.func_ptr().add(i)))
+                } else {
+                    Ref::ExternRef(self.raw.externref_ptr().add(i).read())
+                }
+            };
+            Some(val)
+        } else {
+            None
+        }
     }
 
-    pub fn set(&mut self, index: u32, val: VMFuncRef) -> Result<()> {
-        if let Some(item) = self.raw.get_mut().get_mut(index as usize) {
-            *item = val;
-            Ok(())
-        } else {
-            Err(Box::new(Error::Trap {
+    pub fn set(&mut self, index: u32, val: Ref) -> Result<()> {
+        if index >= self.size() {
+            return Err(Box::new(Error::Trap {
                 reason: TrapEnum::TableOutOfBounds,
-            }))
+            }));
         }
+        unsafe {
+            match val {
+                Ref::FuncRef(val) => {
+                    if self.raw.is_funcref() {
+                        let func = Ref::to_func(val);
+                        self.set_func(index, func)
+                    } else {
+                        return Err(Box::new(Error::TypeMismatch));
+                    }
+                }
+                Ref::ExternRef(val) => {
+                    if self.raw.is_funcref() {
+                        return Err(Box::new(Error::TypeMismatch));
+                    } else {
+                        self.set_externref(index, val);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Safty: the caller must ensure the index is valid and the table is FuncRef table
+    pub unsafe fn set_func(&mut self, index: u32, val: VMFuncRef) {
+        self.raw.func_ptr().add(index as usize).write(val)
+    }
+
+    /// Safty: the caller must ensure the index is valid and the table is ExternRef table
+    pub unsafe fn set_externref(&mut self, index: u32, val: VMExternRef) {
+        self.raw.externref_ptr().add(index as usize).write(val)
     }
 
     pub fn size(&self) -> u32 {
         self.raw.len()
     }
 
-    pub fn grow(&mut self, delta: u32, init: VMFuncRef) -> Result<u32> {
+    pub fn grow(&mut self, delta: u32, init: Ref) -> Result<u32> {
         if let Some(max) = self.maximum {
             if self.size() as usize + delta as usize > max.get() as usize {
                 return Error::table_overflow();
             }
         }
         match &mut self.raw {
-            VMRawTableInstance::FuncRefIndirect(ref mut i) => i.grow(delta, init),
+            VMRawTableInstance::FuncRefIndirect(ref mut i) => {
+                let init = match init {
+                    Ref::FuncRef(val) => val,
+                    Ref::ExternRef(_) => return Error::type_mismatch(),
+                };
+                let init = unsafe { Ref::to_func(init) };
+                Ok(i.grow(delta, init))
+            }
+            VMRawTableInstance::ExternRefIndirect(ref mut i) => {
+                let init = match init {
+                    Ref::FuncRef(_) => return Error::type_mismatch(),
+                    Ref::ExternRef(val) => val,
+                };
+                Ok(i.grow(delta, init))
+            }
             _ => Error::table_overflow(),
         }
     }
 
+    pub unsafe fn grow_func(&mut self, delta: u32, init: VMFuncRef) -> Result<u32> {
+        match &mut self.raw {
+            VMRawTableInstance::FuncRefIndirect(i) => Ok(i.grow(delta, init)),
+            _ => unreachable_unchecked(),
+        }
+    }
+
+    pub unsafe fn grow_externref(&mut self, delta: u32, init: VMExternRef) -> Result<u32> {
+        match &mut self.raw {
+            VMRawTableInstance::ExternRefIndirect(i) => Ok(i.grow(delta, init)),
+            _ => unreachable_unchecked(),
+        }
+    }
+
     pub fn copy(&mut self, dst_index: u32, src: &Self, src_index: u32, len: u32) -> Result<()> {
+        if self.raw.ty() != src.raw.ty() {
+            return Err(Box::new(Error::TypeMismatch));
+        }
         if self.raw.ptr() == src.raw.ptr() {
             return Err(Box::new(Error::InvalidValue));
         }
-        let dst = self.raw.get_mut();
-        let src = &src.raw.get();
-        if dst.len() < dst_index as usize + len as usize
-            || src.len() < src_index as usize + len as usize
+        if (self.size() as usize) < dst_index as usize + len as usize
+            || (src.size() as usize) < src_index as usize + len as usize
         {
             return Err(Box::new(Error::Trap {
                 reason: TrapEnum::TableOutOfBounds,
             }));
         }
-        let dst = &mut dst[dst_index as usize..dst_index as usize + len as usize];
-        let src = &src[src_index as usize..src_index as usize + len as usize];
-        dst.copy_from_slice(src);
+        unsafe {
+            if self.raw.is_funcref() {
+                let dst = self.raw.func_ptr().add(dst_index as usize);
+                let src = src.raw.func_ptr().add(src_index as usize);
+                core::ptr::copy(src, dst, len as usize);
+            } else {
+                let dst = self.raw.externref_ptr().add(dst_index as usize);
+                let src = src.raw.externref_ptr().add(src_index as usize);
+                core::ptr::copy(src, dst, len as usize);
+            }
+        }
         Ok(())
     }
 
-    pub fn fill(&mut self, dst: u32, val: VMFuncRef, len: u32) -> Result<()> {
-        let raw = self.raw.get_mut();
-        if raw.len() < dst as usize + len as usize {
+    pub fn fill(&mut self, dst: u32, val: Ref, len: u32) -> Result<()> {
+        if (self.size() as usize) < dst as usize + len as usize {
             return Err(Box::new(Error::Trap {
                 reason: TrapEnum::TableOutOfBounds,
             }));
         }
-        let dst = &mut raw[dst as usize..dst as usize + len as usize];
-        dst.fill(val);
+        match val {
+            Ref::FuncRef(val) => {
+                if self.raw.is_funcref() {
+                    let func = unsafe { Ref::to_func(val) };
+                    unsafe { self.fill_func(dst, func, len) }
+                } else {
+                    return Err(Box::new(Error::TypeMismatch));
+                }
+            }
+            Ref::ExternRef(val) => {
+                if self.raw.is_funcref() {
+                    return Err(Box::new(Error::TypeMismatch));
+                } else {
+                    unsafe { self.fill_externref(dst, val, len) }
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Safty: the caller must ensure the dst and len is valid and the table is FuncRef table
+    pub unsafe fn fill_func(&self, dst: u32, val: VMFuncRef, len: u32) {
+        let dst = self.raw.func_ptr().add(dst as usize);
+        let slice = core::slice::from_raw_parts_mut(dst, len as usize);
+        slice.fill(val);
+    }
+
+    /// Safty: the caller must ensure the dst and len is valid and the table is ExternRef table
+    pub unsafe fn fill_externref(&self, dst: u32, val: VMExternRef, len: u32) {
+        let dst = self.raw.externref_ptr().add(dst as usize);
+        let slice = core::slice::from_raw_parts_mut(dst, len as usize);
+        slice.fill(val);
     }
 
     pub unsafe fn drop_manually(&mut self) {
@@ -1591,54 +1777,108 @@ impl VMTableInstance {
 
 #[derive(Debug)]
 pub enum VMRawTableInstance {
-    /// Table Instance for defined non growable table
+    /// Func Table Instance for defined non growable table
     ///
     /// the lifetime is associated to instance's vmctx
-    FuncRefDirect(VMDirectTableInstance),
-    /// Table Instance for import or growable table
+    FuncRefDirect(VMDirectTableInstance<VMFuncRef>),
+    /// Func Table Instance for import or growable table
     ///
     /// the lifetime is associated to the Store it belong to.
-    FuncRefIndirect(VMIndirectTableInstance),
+    FuncRefIndirect(VMIndirectTableInstance<VMFuncRef>),
+    /// ExternRef Table Instance for defined non growable table
+    ///
+    /// the lifetime is associated to instance's vmctx
+    ExternRefDirect(VMDirectTableInstance<VMExternRef>),
+    /// Func Table Instance for import or growable table
+    ///
+    /// the lifetime is associated to the Store it belong to.
+    ExternRefIndirect(VMIndirectTableInstance<VMExternRef>),
 }
 
 impl VMRawTableInstance {
+    pub fn is_funcref(&self) -> bool {
+        matches!(self, Self::FuncRefDirect(_) | Self::FuncRefIndirect(_))
+    }
+    pub(crate) fn ptr(&self) -> *mut u8 {
+        match self {
+            Self::FuncRefDirect(d) => d.ptr.cast(),
+            Self::FuncRefIndirect(i) => i.ptr.cast(),
+            Self::ExternRefDirect(d) => d.ptr.cast(),
+            Self::ExternRefIndirect(i) => i.ptr.cast(),
+        }
+    }
+    pub(crate) fn func_ptr(&self) -> *mut VMFuncRef {
+        match self {
+            Self::FuncRefDirect(d) => d.ptr,
+            Self::FuncRefIndirect(i) => i.ptr,
+            Self::ExternRefDirect(_) | Self::ExternRefIndirect(_) => unreachable!(),
+        }
+    }
+    pub(crate) fn externref_ptr(&self) -> *mut VMExternRef {
+        match self {
+            Self::ExternRefDirect(d) => d.ptr,
+            Self::ExternRefIndirect(i) => i.ptr,
+            Self::FuncRefDirect(_) | Self::FuncRefIndirect(_) => unreachable!(),
+        }
+    }
     pub fn len(&self) -> u32 {
         match self {
-            VMRawTableInstance::FuncRefDirect(d) => d.len,
-            VMRawTableInstance::FuncRefIndirect(i) => i.len(),
+            Self::FuncRefDirect(d) => d.len,
+            Self::ExternRefDirect(d) => d.len,
+            Self::FuncRefIndirect(i) => i.len(),
+            Self::ExternRefIndirect(i) => i.len(),
         }
-    }
-
-    pub fn ptr(&self) -> *mut VMFuncRef {
-        match self {
-            VMRawTableInstance::FuncRefDirect(d) => d.ptr,
-            VMRawTableInstance::FuncRefIndirect(i) => i.ptr,
-        }
-    }
-
-    pub fn get(&self) -> &[VMFuncRef] {
-        unsafe { core::slice::from_raw_parts(self.ptr(), self.len() as usize) }
-    }
-
-    pub fn get_mut(&mut self) -> &mut [VMFuncRef] {
-        unsafe { core::slice::from_raw_parts_mut(self.ptr(), self.len() as usize) }
     }
 
     pub unsafe fn drop_manually(&mut self) {
         match self {
             Self::FuncRefIndirect(table) => table.drop_manually(),
+            Self::ExternRefIndirect(table) => table.drop_manually(),
             Self::FuncRefDirect(_) => {}
+            Self::ExternRefDirect(_) => {}
+        }
+    }
+
+    fn ty(&self) -> RefType {
+        match self {
+            Self::FuncRefDirect(_) | Self::FuncRefIndirect(_) => RefType::FUNCREF,
+            Self::ExternRefDirect(_) | Self::ExternRefIndirect(_) => RefType::EXTERNREF,
         }
     }
 }
 
+pub trait TableItem: Clone {}
+
+impl TableItem for VMFuncRef {}
+
+impl TableItem for VMExternRef {}
 /// Table Instance for defined non growable table
 ///
 /// the lifetime is associated to instance's vmctx
 #[derive(Debug, Clone)]
-pub struct VMDirectTableInstance {
-    pub ptr: *mut VMFuncRef,
+pub struct VMDirectTableInstance<T: TableItem> {
+    pub ptr: *mut T,
     pub len: u32,
+}
+
+impl<T: TableItem> VMDirectTableInstance<T> {
+    pub fn get(&self, index: u32) -> Option<T> {
+        if index < self.len {
+            Some(unsafe { self.ptr.add(index as usize).read() })
+        } else {
+            None
+        }
+    }
+    pub fn set(&mut self, index: u32, val: T) -> Result<()> {
+        if index < self.len {
+            unsafe { self.ptr.add(index as usize).write(val) }
+            Ok(())
+        } else {
+            Err(Box::new(Error::Trap {
+                reason: TrapEnum::TableOutOfBounds,
+            }))
+        }
+    }
 }
 
 // Ensure it's repr(C) and `len`` is first field, as it's read from AOT code
@@ -1653,13 +1893,13 @@ pub struct VMIndirectTableVec {
 /// Table Instance for import or growable table
 ///
 /// the lifetime is associated to the Store it belong to.
-pub struct VMIndirectTableInstance {
-    pub ptr: *mut VMFuncRef,
+pub struct VMIndirectTableInstance<T: TableItem> {
+    pub ptr: *mut T,
     pub len_cap: *mut VMIndirectTableVec,
 }
 
-impl VMIndirectTableInstance {
-    pub fn from_vec(table: Vec<VMFuncRef>) -> Self {
+impl<T: TableItem> VMIndirectTableInstance<T> {
+    pub fn from_vec(table: Vec<T>) -> Self {
         let (ptr, len, cap) = table.into_raw_parts();
         let len_cap = Box::leak(Box::new(VMIndirectTableVec {
             len: len.try_into().unwrap(),
@@ -1668,7 +1908,7 @@ impl VMIndirectTableInstance {
         VMIndirectTableInstance { ptr, len_cap }
     }
 
-    pub fn grow(&mut self, delta: u32, init: VMFuncRef) -> Result<u32> {
+    pub fn grow(&mut self, delta: u32, init: T) -> u32 {
         unsafe {
             let mut len_cap = Box::from_raw(self.len_cap);
             let mut vec = Vec::from_raw_parts(self.ptr, len_cap.len as usize, len_cap.cap as usize);
@@ -1679,12 +1919,12 @@ impl VMIndirectTableInstance {
             len_cap.cap = cap as u32;
             self.ptr = ptr;
             self.len_cap = Box::leak(len_cap);
-            Ok(old_len)
+            old_len
         }
     }
 
     #[inline(always)]
-    pub fn into_vec(self) -> Vec<VMFuncRef> {
+    pub fn into_vec(self) -> Vec<T> {
         unsafe {
             let len_cap = Box::from_raw(self.len_cap);
             Vec::from_raw_parts(self.ptr, len_cap.len as usize, len_cap.cap as usize)

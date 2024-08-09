@@ -4,8 +4,8 @@ use color_eyre::{
     Result,
 };
 use runtime::{
-    Config, Engine, FuncType, Global, GlobalType, Instance, Linker, Memory, MemoryType, Module,
-    Mutability, RefType, Store, Table, TableType, Val, ValType,
+    Config, Engine, ExternRef, FuncType, Global, GlobalType, Instance, Linker, Memory, MemoryType,
+    Module, Mutability, RefType, Store, Table, TableType, Val, ValType, V128,
 };
 use std::{fs, path::Path};
 use wast::{
@@ -25,7 +25,12 @@ impl WastInterpreter {
     pub fn new() -> Result<Self> {
         let mut config = Config::default();
         config.aot_compiler = std::path::PathBuf::from("/var/tmp/rust/debug/wasm-llvm");
-        // config.aot_compiler_args = vec!["--bound-check".into(), "branch".into(), "--check-divided-by-zero".into(), "true".into()];
+        config.aot_compiler_args = vec![
+            "--bound-check".into(),
+            "branch".into(),
+            "--check-divided-by-zero".into(),
+            "--enable-funcref".into(),
+        ];
         config.force_linkage = Some(runtime::ImportFuncLinkage::FuncRef);
         let engine = Engine::new(config)?;
         let store = Store::new(&engine, ());
@@ -132,7 +137,9 @@ impl WastInterpreter {
         let mut params = Vec::new();
         for arg in invoke.args {
             match arg {
-                WastArg::Core(arg) => params.push(map_wast_arg_core_to_runtime_val(arg)),
+                WastArg::Core(arg) => {
+                    params.push(map_wast_arg_core_to_runtime_val(arg, &mut self.store))
+                }
                 WastArg::Component(_) => todo!(),
             }
         }
@@ -145,9 +152,9 @@ impl WastInterpreter {
                 ValType::F64 => results.push(Val::F64(Default::default())),
                 ValType::Ref(refty) => {
                     if refty.is_func_ref() {
-                        todo!("ref")
+                        results.push(Val::FuncRef(None))
                     } else if refty.is_extern_ref() {
-                        results.push(Val::ExternRef(Default::default()))
+                        results.push(Val::ExternRef(None))
                     } else {
                         todo!("ref")
                     }
@@ -155,9 +162,9 @@ impl WastInterpreter {
                 ValType::V128 => results.push(Val::V128(Default::default())),
             }
         }
-        println!("> call {name}: {params:?}");
+        // println!("> call {name}: {params:?}");
         func.call(&mut self.store, &params, &mut results)?;
-        println!("call {name}: {params:?} finished: {results:?}");
+        // println!("call {name}: {params:?} finished: {results:?}");
         Ok(results)
     }
 
@@ -193,7 +200,7 @@ impl WastInterpreter {
                 }
                 for (result, ret) in expected.into_iter().zip(rets) {
                     match result {
-                        WastRet::Core(res_core) => check_result(&ret, &res_core)?,
+                        WastRet::Core(res_core) => check_result(&self.store, &ret, &res_core)?,
                         WastRet::Component(_) => todo!(),
                     }
                 }
@@ -202,7 +209,10 @@ impl WastInterpreter {
                 let g = self.get_handler(module.map(|id| id.name()), global)?;
                 assert!(expected.len() == 1);
                 match &expected[0] {
-                    WastRet::Core(answer) => check_result(&g.get(&mut self.store), answer)?,
+                    WastRet::Core(answer) => {
+                        let global = g.get(&mut self.store);
+                        check_result(&self.store, &global, answer)?
+                    }
                     WastRet::Component(_) => todo!(),
                 }
             }
@@ -439,27 +449,27 @@ fn record_err(
 
 fn convert_heap_ty(ty: HeapType) -> Val {
     match ty {
-        // HeapType::Extern => Val::ExternRef(None),
+        HeapType::Extern => Val::ExternRef(None),
         HeapType::Func => Val::FuncRef(None),
         _ => unreachable!(),
     }
 }
 
 // map wast arg in core module to runtime value
-fn map_wast_arg_core_to_runtime_val(arg: WastArgCore) -> Val {
+fn map_wast_arg_core_to_runtime_val(arg: WastArgCore, store: &mut Store<()>) -> Val {
     match arg {
         WastArgCore::I32(x) => Val::I32(x),
         WastArgCore::I64(x) => Val::I64(x),
         WastArgCore::F32(x) => Val::F32(f32::from_bits(x.bits)),
         WastArgCore::F64(x) => Val::F64(f64::from_bits(x.bits)),
-        WastArgCore::V128(x) => Val::V128(u128::from_le_bytes(x.to_le_bytes())),
+        WastArgCore::V128(x) => Val::V128(V128::from_le_bytes(x.to_le_bytes())),
         WastArgCore::RefNull(ty) => convert_heap_ty(ty),
-        WastArgCore::RefExtern(x) => Val::ExternRef(x),
+        WastArgCore::RefExtern(x) => Val::ExternRef(Some(ExternRef::new(store, x))),
         WastArgCore::RefHost(x) => todo!("ref"),
     }
 }
 
-fn check_result(result: &Val, answer: &WastRetCore) -> Result<()> {
+fn check_result(store: &Store<()>, result: &Val, answer: &WastRetCore) -> Result<()> {
     match answer {
         WastRetCore::I32(x) => {
             if result.ty() != ValType::I32 {
@@ -509,7 +519,7 @@ fn check_result(result: &Val, answer: &WastRetCore) -> Result<()> {
                     result.ty()
                 );
             }
-            let mut res = result.v128().unwrap();
+            let mut res = result.v128().unwrap().u128();
             match x {
                 V128Pattern::I8x16(arr) => {
                     for num in arr {
@@ -573,11 +583,10 @@ fn check_result(result: &Val, answer: &WastRetCore) -> Result<()> {
                 if result.ty() != ValType::Ref(RefType::EXTERNREF) {
                     bail!("expected ExternRef, found {}", result.ty());
                 }
-                todo!()
-                // let val = result.externref().unwrap();
-                // if val.is_some() {
-                //     bail!("expected null extern reference");
-                // }
+                let val = result.externref().unwrap();
+                if val.is_some() {
+                    bail!("expected null extern reference, found: {:?}", val);
+                }
             }
             _ => todo!(),
         },
@@ -585,19 +594,19 @@ fn check_result(result: &Val, answer: &WastRetCore) -> Result<()> {
             if result.ty() != ValType::Ref(RefType::EXTERNREF) {
                 bail!("expected ExternRef, found {}", result.ty());
             }
-            let val = result.externref().unwrap();
-            if let Some(extern_ref) = x {
-                if val != *extern_ref {
-                    bail!("expected externref {:?}, found {:?}", extern_ref, val);
+            let externref: Option<ExternRef> = result.externref().unwrap();
+            if let Some(val) = x {
+                let externref = match externref {
+                    Some(e) => e.data(store).downcast_ref::<u32>(),
+                    None => bail!("expected non-null externref, found null reference"),
+                };
+                let inner = match externref {
+                    Some(inner) => inner,
+                    None => bail!("expected data type u32 in externref"),
+                };
+                if val != inner {
+                    bail!("expected externref {:?}, found {:?}", inner, val);
                 }
-            //     let data = extern_ref.data().downcast_ref::<u32>();
-            //     if let Some(inner) = data {
-            //         if *inner != *x {
-            //             bail!("expected externref {}, found {}", x, inner);
-            //         }
-            //     } else {
-            //         bail!("expected data type u32 in externref");
-            //     }
             } else {
                 bail!("expected non-null externref, found null reference");
             }

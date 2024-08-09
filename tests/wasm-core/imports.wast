@@ -498,9 +498,9 @@
   "multiple memories"
 )
 
-;; (module (import "test" "memory-2-inf" (memory 2)))
-;; (module (import "test" "memory-2-inf" (memory 1)))
-;; (module (import "test" "memory-2-inf" (memory 0)))
+(module (import "test" "memory-2-inf" (memory 2)))
+(module (import "test" "memory-2-inf" (memory 1)))
+(module (import "test" "memory-2-inf" (memory 0)))
 (module (import "spectest" "memory" (memory 1)))
 (module (import "spectest" "memory" (memory 0)))
 (module (import "spectest" "memory" (memory 1 2)))

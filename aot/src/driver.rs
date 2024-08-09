@@ -59,21 +59,37 @@ pub struct CodeGenOptions {
     pub force_linkage: Option<Linkage>,
     /// which register is used as vmctx
     #[arg(long, value_enum, default_value_t)]
-    pub vmctx: VMContextMode,
+    pub vmctx_mode: VMContextMode,
     /// mode of bound check
     #[arg(long, value_enum, default_value_t)]
     pub bound_check: MemoryMode,
+    /// check divided by zero,
+    /// force to enable on non-x86 arch, as they don't have hardware interger exception
     #[arg(long)]
-    pub check_divided_by_zero: Option<bool>,
+    pub check_divided_by_zero: bool,
     /// use 32bit softmmu PTE on 64bit cpu
     #[arg(long)]
-    pub softmmu_use_32bit_pte: Option<bool>,
+    pub softmmu_use_32bit_pte: bool,
     /// Don't follow IEEE float semantics to generate faster code
     #[arg(long)]
-    pub fastfp: Option<bool>,
+    pub enable_fastfp: bool,
     /// v128 type is needed align to 16 bytes
     #[arg(long)]
-    pub simd_strict_align: Option<bool>,
+    pub enable_simd_strict_align: bool,
+    /// when bound_check is Hardware, don't do branch bound check
+    /// on memory.fill and memory.copy
+    #[arg(long)]
+    pub enable_fast_memops: bool,
+    /// call wa2x_{data,elem}_drop on {data,elem}.drop
+    #[arg(long)]
+    pub enable_dropcall: bool,
+    /// vmctx don't have dropmaps
+    #[arg(long)]
+    pub disable_dropmaps: bool,
+    /// enable reference types support
+    /// include ref.func, table.get
+    #[arg(long)]
+    pub enable_funcref: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -84,20 +100,28 @@ pub struct ParsedCodeGenOptions {
     pub pointer_width: PointerWidth,
     pub check_divided_by_zero: bool,
     pub softmmu_pte_size: PointerWidth,
-    pub fastfp: bool,
-    pub simd_strict_align: bool,
+    pub enable_fastfp: bool,
+    pub enable_simd_strict_align: bool,
+    pub enable_fast_memops: bool,
+    pub enable_dropcall: bool,
+    pub disable_dropmaps: bool,
+    pub enable_funcref: bool,
 }
 
 impl From<ParsedCodeGenOptions> for CodeGenOptions {
     fn from(value: ParsedCodeGenOptions) -> Self {
         Self {
             force_linkage: value.force_linkage,
-            vmctx: value.vmctx_mode,
+            vmctx_mode: value.vmctx_mode,
             bound_check: value.memory_mode,
-            check_divided_by_zero: Some(value.check_divided_by_zero),
-            softmmu_use_32bit_pte: Some(value.softmmu_pte_size == PointerWidth::Bit32),
-            fastfp: Some(value.fastfp),
-            simd_strict_align: Some(value.simd_strict_align),
+            check_divided_by_zero: value.check_divided_by_zero,
+            softmmu_use_32bit_pte: value.softmmu_pte_size == PointerWidth::Bit32,
+            enable_fastfp: value.enable_fastfp,
+            enable_simd_strict_align: value.enable_simd_strict_align,
+            enable_fast_memops: value.enable_fast_memops,
+            enable_dropcall: value.enable_dropcall,
+            disable_dropmaps: value.disable_dropmaps,
+            enable_funcref: value.enable_funcref,
         }
     }
 }
@@ -199,6 +223,9 @@ pub enum PointerWidth {
 }
 
 impl PointerWidth {
+    pub fn size(self) -> u32 {
+        self.align()
+    }
     pub fn align(self) -> u32 {
         match self {
             Self::Bit32 => 4,
@@ -350,21 +377,30 @@ impl CodeGenContext {
             Vec::new()
         };
         let pointer_width = PointerWidth::from(&triple);
-        let opt = ParsedCodeGenOptions {
-            force_linkage: codegen_opt.force_linkage,
-            vmctx_mode: codegen_opt.vmctx,
-            memory_mode: codegen_opt.bound_check,
-            pointer_width,
-            check_divided_by_zero: codegen_opt
-                .check_divided_by_zero
-                .unwrap_or_else(|| !triple_string.contains("x86")),
-            softmmu_pte_size: if codegen_opt.softmmu_use_32bit_pte == Some(true) {
+        let check_divided_by_zero = if triple_string.contains("x86") {
+            codegen_opt.check_divided_by_zero
+        } else {
+            true
+        };
+        let softmmu_pte_size =
+            if pointer_width == PointerWidth::Bit32 || codegen_opt.softmmu_use_32bit_pte {
                 PointerWidth::Bit32
             } else {
-                pointer_width
-            },
-            fastfp: codegen_opt.fastfp.unwrap_or(false),
-            simd_strict_align: codegen_opt.simd_strict_align.unwrap_or(false),
+                PointerWidth::Bit64
+            };
+        let opt = ParsedCodeGenOptions {
+            force_linkage: codegen_opt.force_linkage,
+            vmctx_mode: codegen_opt.vmctx_mode,
+            memory_mode: codegen_opt.bound_check,
+            pointer_width,
+            check_divided_by_zero,
+            softmmu_pte_size,
+            enable_fastfp: codegen_opt.enable_fastfp,
+            enable_simd_strict_align: codegen_opt.enable_simd_strict_align,
+            enable_fast_memops: codegen_opt.enable_fast_memops,
+            enable_dropcall: codegen_opt.enable_dropcall,
+            disable_dropmaps: codegen_opt.disable_dropmaps,
+            enable_funcref: codegen_opt.enable_funcref,
         };
         if opt.pointer_width == PointerWidth::Bit32 {
             if opt.memory_mode == MemoryMode::Hardware {
@@ -444,7 +480,9 @@ impl CodeGenContext {
             }
         }
         let (module, metadata) = Self::parse_raw(&ctx, self.opt.clone(), filename, &buf)?;
-        self.run_on(&module)?;
+        if !(self.opt_level == OptimizationOption::O0 && self.format == Format::LL) {
+            self.run_on(&module)?;
+        }
         self.output_module(&module, &metadata, &output)?;
         Ok(())
     }
@@ -538,9 +576,9 @@ impl CodeGenContext {
     }
 
     fn sanitize(&self, module: &Module<'_>) -> Result<()> {
-        let noreturn = Attribute::get_named_enum_kind_id("nounwind");
+        let nounwind = Attribute::get_named_enum_kind_id("nounwind");
         for func in module.get_functions() {
-            func.remove_enum_attribute(AttributeLoc::Function, noreturn)
+            func.remove_enum_attribute(AttributeLoc::Function, nounwind)
         }
         Ok(())
     }
