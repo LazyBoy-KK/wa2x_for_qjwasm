@@ -3,12 +3,7 @@
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
-    any::Any,
-    ffi::c_void,
-    mem::{align_of, size_of},
-    num::NonZeroU32,
-    panic::RefUnwindSafe,
-    ptr::NonNull,
+    any::Any, ffi::c_void, fmt::Debug, mem::{align_of, size_of}, num::NonZeroU32, panic::RefUnwindSafe, ptr::NonNull
 };
 
 use hashbrown::HashMap;
@@ -562,29 +557,8 @@ pub struct VMConstGlobal {
     pub val: Val,
 }
 
-#[derive(Debug, PartialEq, Clone, Copy)]
-#[repr(transparent)]
-pub struct VMExternRef(pub Option<ExternRef>);
-
-#[test]
-fn test_externref_size() {
-    assert_eq!(core::mem::size_of::<VMExternRef>(), core::mem::size_of::<usize>());
-    assert!(core::mem::align_of::<VMExternRef>() <= core::mem::align_of::<usize>());
-}
-
-impl From<Option<ExternRef>> for VMExternRef {
-    fn from(val: Option<ExternRef>) -> Self {
-        Self(val)
-    }
-}
-
-impl From<VMExternRef> for Option<ExternRef> {
-    fn from(val: VMExternRef) -> Self {
-        val.0
-    }
-}
-
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub union ValRaw {
     pub i32: i32,
     pub i64: i64,
@@ -593,6 +567,18 @@ pub union ValRaw {
     pub v128half: u64,
     pub funcref: Option<NonNull<VMFuncRef>>,
     pub externref: VMExternRef,
+}
+
+impl PartialEq for ValRaw {
+    fn eq(&self, other: &Self) -> bool {
+        unsafe { self.i64 == other.i64 }
+    }
+}
+
+impl Debug for ValRaw {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        unsafe { write!(f, "{:0x?}", self.i64) }
+    }
 }
 
 macro_rules! val_raw_enum_impl {
@@ -627,7 +613,7 @@ impl ValRaw {
             ValType::F64 => Val::F64(self.f64),
             ValType::Ref(r) => {
                 if r.is_extern_ref() {
-                    Val::ExternRef(self.externref.0)
+                    Val::ExternRef(self.externref.into())
                 } else {
                     Val::FuncRef(self.funcref)
                 }
@@ -747,7 +733,7 @@ impl Val {
             Val::F32(v) => ValRaw::f32(v),
             Val::F64(v) => ValRaw::f64(v),
             Val::V128(v) => unreachable!(),
-            Val::ExternRef(r) => ValRaw::externref(VMExternRef(r)),
+            Val::ExternRef(r) => ValRaw::externref(r.into()),
             Val::FuncRef(r) => ValRaw::funcref(r),
         }
     }

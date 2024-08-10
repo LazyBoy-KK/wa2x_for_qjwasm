@@ -7,7 +7,7 @@ use core::{
     fmt::Debug,
     marker::PhantomData,
     mem::{forget, ManuallyDrop},
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroU64},
     ops::{Index, IndexMut},
     sync::atomic::AtomicU32,
 };
@@ -200,6 +200,24 @@ impl<T> Stored<T> {
     #[inline]
     fn assert_belong_to(&self, arena: &StoreArena) {
         assert_eq!(self.id(), arena.id(), "Store ID mismatch")
+    }
+
+    pub(self) fn as_nonzero(&self) -> NonZeroU64 {
+        unsafe {
+            NonZeroU64::new(self.arena_id.0.get() as u64 | (self.index.0 as u64) << 32)
+                .unwrap_unchecked()
+        }
+    }
+
+    pub(self) fn from_nonzero(val: NonZeroU64) -> Self {
+        let val = val.get();
+        let arena_id = ArenaID(unsafe { NonZeroU32::new(val as u32).unwrap_unchecked() });
+        let index = (val >> 32) as u32;
+        Stored {
+            arena_id,
+            index: ArenaIdx(index),
+            _maker: PhantomData,
+        }
     }
 }
 

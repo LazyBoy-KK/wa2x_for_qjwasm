@@ -556,7 +556,7 @@ impl Table {
         let store = store.as_context_mut();
         match store[self.0].get(index)? {
             Ref::FuncRef(func) => Some(Val::FuncRef(func)),
-            Ref::ExternRef(externref) => Some(Val::ExternRef(externref.0)),
+            Ref::ExternRef(externref) => Some(Val::ExternRef(externref.into())),
         }
     }
 

@@ -14,5 +14,5 @@ pub use inner::{
 pub use send_sync_ptr::SendSyncPtr;
 pub use store::{
     AsContext, AsContextMut, Caller, Export, Extern, ExternRef, Func, Global, Instance,
-    InstanceHandle, Linker, Memory, SharedMemory, Store, StoreContext, StoreContextMut, Table,
+    InstanceHandle, Linker, Memory, SharedMemory, Store, StoreContext, StoreContextMut, Table, VMExternRef
 };

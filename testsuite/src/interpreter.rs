@@ -605,7 +605,7 @@ fn check_result(store: &Store<()>, result: &Val, answer: &WastRetCore) -> Result
                     None => bail!("expected data type u32 in externref"),
                 };
                 if val != inner {
-                    bail!("expected externref {:?}, found {:?}", inner, val);
+                    bail!("expected externref {:?}, found {:?}", val, inner);
                 }
             } else {
                 bail!("expected non-null externref, found null reference");

@@ -33,7 +33,7 @@ use crate::{
     module::{
         DataKind, ElementKind, ImportFunc, ImportFuncLinkage, Module, Mutability, VMConstGlobal,
         VMGlobal, VMMemory, VMMemoryVisibility, VMOffsets, VMStoredGlobal, VMTable, Val, ValRaw,
-        ValRawSize, V128, VMExternRef
+        ValRawSize, V128
     },
     *,
 };
@@ -1523,6 +1523,7 @@ pub struct VMTableInstance {
     pub maximum: Option<NonZeroU32>,
 }
 
+#[derive(Debug)]
 pub enum Ref {
     FuncRef(Option<NonNull<VMFuncRef>>),
     ExternRef(VMExternRef),

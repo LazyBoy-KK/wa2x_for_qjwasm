@@ -176,21 +176,38 @@ pub unsafe extern "C-unwind" fn wa2x_table_grow(
     vmctx: *mut VMContext,
     table: u32,
     size: u32,
-    init: i64,
+    init: usize,
 ) -> u32 {
     let res = InstanceInner::from_vmctx(vmctx, |inst| {
-        let table = &inst.offsets().tables[table as usize];
-        let mut table_inst = inst.get_table(table);
-        let init = ValRaw::i64(init);
+        let table = inst.offsets().tables[table as usize].clone();
+        let mut table_inst = inst.get_table(&table);
+        let init = ValRaw::i64(init as i64);
         let init = init
             .get_val(wasmparser::ValType::Ref(table.ty))
             .into_ref()
             .unwrap();
-        table_inst.grow(size, init)
+        let res = table_inst.grow(size, init);
+        // FIXME: use stable address in indirect table
+        let ptr_ptr: *mut *mut usize = inst.vmctx_plus_offset_mut(table.index);
+        let len_ptr: *mut *mut u32 = inst.vmctx_plus_offset_mut(table.len_ptr);
+        let (ptr, len) = match table_inst.raw {
+            crate::VMRawTableInstance::ExternRefIndirect(t) => (t.ptr.cast(), t.len_cap.cast()),
+            crate::VMRawTableInstance::FuncRefIndirect(t) => (t.ptr.cast(), t.len_cap.cast()),
+            _ => unreachable!(),
+        };
+        ptr_ptr.write(ptr);
+        len_ptr.write(len);
+        res
     });
     match res {
         Ok(res) => res as u32,
-        Err(e) => crate::panic_any(e),
+        Err(e) => {
+            if matches!(e.as_ref(), crate::Error::TableOverflow) {
+                u32::MAX
+            } else {
+                crate::panic_any(e)
+            }
+        }
     }
 }
 

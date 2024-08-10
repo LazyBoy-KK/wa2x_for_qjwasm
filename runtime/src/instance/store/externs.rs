@@ -1,10 +1,11 @@
 use core::ffi::c_void;
+use core::num::NonZeroU64;
 use core::ptr::NonNull;
 use core::{any::Any, panic::RefUnwindSafe};
 
 use alloc::boxed::Box;
 
-use crate::{AsContext, AsContextMut, StoreContext};
+use crate::{AsContext, AsContextMut, StoreContext, ValRaw};
 
 use super::{ArenaID, Stored};
 
@@ -24,8 +25,40 @@ pub struct ExternRef(Stored<StoredExternRef>);
 
 #[test]
 fn test_externref_size() {
-    assert_eq!(core::mem::size_of::<ExternRef>(), core::mem::size_of::<usize>());
+    assert_eq!(
+        core::mem::size_of::<ExternRef>(),
+        core::mem::size_of::<usize>()
+    );
     assert!(core::mem::align_of::<ExternRef>() <= core::mem::align_of::<usize>());
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+#[repr(transparent)]
+pub struct VMExternRef(pub Option<NonZeroU64>);
+
+#[test]
+fn test_vmexternref_size() {
+    assert_eq!(
+        core::mem::size_of::<VMExternRef>(),
+        core::mem::size_of::<usize>()
+    );
+    assert!(core::mem::align_of::<VMExternRef>() <= core::mem::align_of::<usize>());
+    assert_eq!(
+        ValRaw::externref(VMExternRef(Some(1.try_into().unwrap()))),
+        ValRaw::i64(1)
+    )
+}
+
+impl From<Option<ExternRef>> for VMExternRef {
+    fn from(val: Option<ExternRef>) -> Self {
+        Self(val.map(|val| val.0.as_nonzero()))
+    }
+}
+
+impl From<VMExternRef> for Option<ExternRef> {
+    fn from(val: VMExternRef) -> Self {
+        val.0.map(|val| ExternRef(Stored::from_nonzero(val)))
+    }
 }
 
 impl ExternRef {
