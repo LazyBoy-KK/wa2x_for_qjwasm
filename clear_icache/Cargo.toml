@@ -22,4 +22,4 @@ features = [
 ]
 
 [build-dependencies]
-cc = "1.0"
+cc = "1.1"

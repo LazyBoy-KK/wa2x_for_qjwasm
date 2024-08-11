@@ -24,8 +24,9 @@ impl Metadata {
                 for ty in tys {
                     let ty = ty.context(BinarySnafu)?;
                     ensure!(!ty.is_explicit_rec_group(), WIPSnafu { proposal: "GC" });
-                    let functy = match ty.into_types().next().unwrap().composite_type {
-                        wasmparser::CompositeType::Func(ty) => ty,
+                    let ty = ty.into_types().next().unwrap().composite_type;
+                    let functy = match ty.inner {
+                        wasmparser::CompositeInnerType::Func(ty) => ty,
                         _ => return Err(Box::new(Error::WIP { proposal: "GC" })),
                     };
                     self.func_types.push(functy)
@@ -222,8 +223,11 @@ impl Metadata {
                                 Val::V128(V128::from_le_bytes(*value.bytes()))
                             }
                             Operator::RefNull { hty } => match hty {
-                                HeapType::Func => Val::FuncRef(None),
-                                HeapType::Extern => Val::ExternRef(None),
+                                HeapType::Abstract { shared, ty } => match ty {
+                                    wasmparser::AbstractHeapType::Func => Val::FuncRef(None),
+                                    wasmparser::AbstractHeapType::Extern => Val::ExternRef(None),
+                                    _ => todo!("unsupportd heap type: {:?}", hty),
+                                },
                                 _ => todo!("unsupportd heap type: {:?}", hty),
                             },
                             Operator::RefFunc { .. } => todo!("ref"),

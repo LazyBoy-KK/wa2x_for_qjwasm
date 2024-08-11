@@ -2,7 +2,7 @@
 
 ## pass ratio of testsuite
 
-total pass tatio: 27628/28247 = 97.8%
+total pass tatio: 27825/28248 = 98.5%
 
 | item                        | pass | total | status                    |
 | --------------------------- | ---- | ----- | ------------------------- |
@@ -19,7 +19,7 @@ total pass tatio: 27628/28247 = 97.8%
 | bulk.wast                   | 117  | 117   | pass                      |
 | call.wast                   | 89   | 91    | todo: stackoverflow check |
 | call_indirect.wast          | 168  | 170   | todo: stackoverflow check |
-| comments.wast               | 7    | 8     | parser error              |
+| comments.wast               | 8    | 8     | pass                      |
 | const.wast                  | 778  | 778   | pass                      |
 | conversions.wast            | 619  | 619   | pass                      |
 | custom.wast                 | 11   | 11    | pass                      |
@@ -47,7 +47,7 @@ total pass tatio: 27628/28247 = 97.8%
 | if.wast                     | 241  | 241   | pass                      |
 | imports.wast                | 180  | 186   | runtime check             |
 | inline-module.wast          | 1    | 1     | pass                      |
-| int_exprs.wast              | 96   | 108   | const fold?               |
+| int_exprs.wast              | 108  | 108   | pass                      |
 | int_literals.wast           | 51   | 51    | pass                      |
 | labels.wast                 | 29   | 29    | pass                      |
 | left-to-right.wast          | 96   | 96    | pass                      |
@@ -101,74 +101,6 @@ total pass tatio: 27628/28247 = 97.8%
 
 ## issue found by testsuite
 
-### rewrite init_vmctx
-
-performance regression: 99e2755c1ace1ecd1edf6d2c36a9f8e52e2a1e39
-
-zen4: **-11.37%**
-
-zen4 old:
-
-```
-2K performance run parameters for coremark.
-CoreMark Size    : 666
-Total ticks      : 13593
-Total time (secs): 13.593000
-Iterations/Sec   : 44140.366365
-Iterations       : 600000
-Compiler version : Clang 15.0.3 (https://github.com/llvm/llvm-project.git 4a2c05b05ed07f1f620e94f6524a8b4b2760a0b1)
-Compiler flags   : -Os -g -ftlo
-Memory location  : Please put data memory location here
-                        (e.g. code in flash, data on heap etc)
-seedcrc          : 0xe9f5
-[0]crclist       : 0xe714
-[0]crcmatrix     : 0x1fd7
-[0]crcstate      : 0x8e3a
-[0]crcfinal      : 0xa14c
-Correct operation validated. See README.md for run and reporting rules.
-CoreMark 1.0 : 44140.366365 / Clang 15.0.3 (https://github.com/llvm/llvm-project.git 4a2c05b05ed07f1f620e94f6524a8b4b2760a0b1) -Os -g -ftlo / Heap
-```
-
-zen4 new:
-
-```
-2K performance run parameters for coremark.
-CoreMark Size    : 666
-Total ticks      : 15336
-Total time (secs): 15.336000
-Iterations/Sec   : 39123.630673
-Iterations       : 600000
-Compiler version : Clang 15.0.3 (https://github.com/llvm/llvm-project.git 4a2c05b05ed07f1f620e94f6524a8b4b2760a0b1)
-Compiler flags   : -Os -g -ftlo
-Memory location  : Please put data memory location here
-                        (e.g. code in flash, data on heap etc)
-seedcrc          : 0xe9f5
-[0]crclist       : 0xe714
-[0]crcmatrix     : 0x1fd7
-[0]crcstate      : 0x8e3a
-[0]crcfinal      : 0xa14c
-Correct operation validated. See README.md for run and reporting rules.
-CoreMark 1.0 : 39123.630673 / Clang 15.0.3 (https://github.com/llvm/llvm-project.git 4a2c05b05ed07f1f620e94f6524a8b4b2760a0b1) -Os -g -ftlo / Heap
-```
-
-m1 old:
-
-```
-Total ticks      : 14500
-Total time (secs): 14.500000
-Iterations/Sec   : 27586.206897
-Iterations       : 400000
-```
-
-m1 new:
-
-```
-Total ticks      : 14554
-Total time (secs): 14.554000
-Iterations/Sec   : 27483.853236
-Iterations       : 400000
-```
-
 ### DCE: address.wast traps.wast
 
 traps in dead code removed by optimization
@@ -215,32 +147,9 @@ Recursive function call
 
 * skip-stack-guard-page.wast
 
-### comments.wast
-
-parser error: Newline recognition. need report to wasmparser? 
-
-### obsolete-keywords.wast
-
-```wat
-(assert_malformed
-  (module quote
-    "(global $g anyfunc (ref.null func))"
-  )
-  "unknown operator anyfunc"
-)
-```
-
 ### f32.wast/f64.wast
 
 nan canonical in {f32, f64}.{min ,max}
-
-### int_exprs.wast
-
-pass with `--check-divided-by-zero` or non x86 cpu
-
-* x/x is not folded to 1. (x = 0)
-* x%x is not folded to 0. (x = 0)
-* x/0 works
 
 ### Ref as value
 
@@ -301,7 +210,7 @@ pass with `--check-divided-by-zero` or non x86 cpu
 * table_get.wast: need stable address 
 * table_grow.wast: indirect table is broken after grow
 
-### imports.wast leak memory and memory maximum limit error
+### imports.wast memory maximum limit error
 
 ```
 (module
@@ -335,8 +244,6 @@ pass with `--check-divided-by-zero` or non x86 cpu
 (assert_return (invoke $Mgim2 "size") (i32.const 3))
 ```
 
-     Running `/var/tmp/rust/x86_64-unknown-linux-musl/debug/testsuite tests/wasm-core/imports.wast`
-imports.wast: 177/183 
 ```
 assert_return failed in imports.wast 578:2
 
@@ -397,41 +304,9 @@ Location:
     testsuite/src/interpreter.rs:116:32
 ```
 
-```
-=================================================================
-==3490501==ERROR: LeakSanitizer: detected memory leaks
-
-Direct leak of 8 byte(s) in 2 object(s) allocated from:
-    #0 0x55ef456c8f0f in malloc /checkout/src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:68:3
-    #1 0x55ef45c2370f in alloc::alloc::alloc::h388e4d09938039b6 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/alloc/src/alloc.rs:100:9
-    #2 0x55ef45c239ee in alloc::alloc::Global::alloc_impl::ha3bd803313cabe4e /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/alloc/src/alloc.rs:183:73
-    #3 0x55ef45c2354a in _$LT$alloc..alloc..Global$u20$as$u20$core..alloc..Allocator$GT$::allocate::hd460ec57c6864362 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/alloc/src/alloc.rs:243:9
-    #4 0x55ef45c2354a in alloc::alloc::exchange_malloc::hc56a3120ae845657 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/alloc/src/alloc.rs:332:18
-    #5 0x55ef45b7cdd3 in runtime::instance::inner::VMGlobalInstance::new::h9942fd7b72e2de92 /home/han/Project/runtime/runtime/src/instance/inner.rs:848:19
-    #6 0x55ef45be3ef4 in runtime::instance::store::types::Instance::_get_export::hed66a75eeb91189e /home/han/Project/runtime/runtime/src/instance/store/types.rs:860:29
-    #7 0x55ef45be2714 in runtime::instance::store::types::Instance::_exports::hfe9c2368b5147dc6 /home/han/Project/runtime/runtime/src/instance/store/types.rs:810:29
-    #8 0x55ef45752d3d in runtime::instance::store::types::Instance::exports::hdc6f011cc715bdef /home/han/Project/runtime/runtime/src/instance/store/types.rs:798:9
-    #9 0x55ef4570d1ca in testsuite::interpreter::WastInterpreter::register_handler::h04a99edb06ef94a1 /home/han/Project/runtime/testsuite/src/interpreter.rs:63:17
-    #10 0x55ef4575a7cc in testsuite::interpreter::WastInterpreter::run::h8a5ce4cfe876b281 /home/han/Project/runtime/testsuite/src/interpreter.rs:298:31
-    #11 0x55ef456fd8de in testsuite::run_test::h3db1a06805796486 /home/han/Project/runtime/testsuite/src/main.rs:10:45
-    #12 0x55ef456ff1e6 in testsuite::main::hb560914b653c877e /home/han/Project/runtime/testsuite/src/main.rs:27:9
-    #13 0x55ef4574a5ca in core::ops::function::FnOnce::call_once::hb8f59705c3e4236d /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/core/src/ops/function.rs:250:5
-    #14 0x55ef45d450c6 in core::ops::function::impls::_$LT$impl$u20$core..ops..function..FnOnce$LT$A$GT$$u20$for$u20$$RF$F$GT$::call_once::h0c633869f535598f /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/core/src/ops/function.rs:284:13
-    #15 0x55ef45d450c6 in std::panicking::try::do_call::h9b1eb85772834adc /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panicking.rs:557:40
-    #16 0x55ef45d450c6 in std::panicking::try::he9aae974e8bbf2fa /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panicking.rs:521:19
-    #17 0x55ef45d450c6 in std::panic::catch_unwind::h718ce26a1b296680 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panic.rs:350:14
-    #18 0x55ef45d450c6 in std::rt::lang_start_internal::_$u7b$$u7b$closure$u7d$$u7d$::h8749a3b3440528ab /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/rt.rs:141:48
-    #19 0x55ef45d450c6 in std::panicking::try::do_call::h0ed8002c38a5a9f0 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panicking.rs:557:40
-    #20 0x55ef45d450c6 in std::panicking::try::h25a0ea1f78153742 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panicking.rs:521:19
-    #21 0x55ef45d450c6 in std::panic::catch_unwind::h30c14427b055df76 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/panic.rs:350:14
-    #22 0x55ef45d450c6 in std::rt::lang_start_internal::h0520a7d82352a371 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/rt.rs:141:20
-    #23 0x55ef45742b38 in std::rt::lang_start::h7659ab62126dfe40 /rustc/cefe1dcef0e21f4d0c8ea856ad61c1936dfb7913/library/std/src/rt.rs:161:17
-    #24 0x55ef456ff4bd in main (/var/tmp/rust/x86_64-unknown-linux-musl/debug/testsuite+0x39f4bd)
-
-SUMMARY: AddressSanitizer: 8 byte(s) leaked in 2 allocation(s).
-```
-
 ### linking.wast use-after-free
+
+UAF in wa2x_type_check
 
      Running `/var/tmp/rust/x86_64-unknown-linux-musl/debug/testsuite tests/wasm-core/linking.wast`
 ```
@@ -651,11 +526,38 @@ Shadow byte legend (one shadow byte represents 8 application bytes):
 ==3579998==ABORTING
 ```
 
-# wasm runtime
+### rewrite init_vmctx
 
-* implement ExternRef Table
-  * Val::ExternRef implement
-  * VMRawTableInstance::ExternRef(VMExternTableInstance) implement
+performance regression: 99e2755c1ace1ecd1edf6d2c36a9f8e52e2a1e39
+
+m1 old:
+
+```
+Total ticks      : 14500
+Total time (secs): 14.500000
+Iterations/Sec   : 27586.206897
+Iterations       : 400000
+```
+
+m1 new:
+
+```
+Total ticks      : 14554
+Total time (secs): 14.554000
+Iterations/Sec   : 27483.853236
+Iterations       : 400000
+```
+
+m1 on 577f33d62c7c9823e82b08c7be902a2cf15a44e6
+
+```
+Total ticks      : 15022
+Total time (secs): 15.022000
+Iterations/Sec   : 26627.612835
+Iterations       : 400000
+```
+
+# wasm runtime
 
 * Fix import Table
   * type_index map and check

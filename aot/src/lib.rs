@@ -46,9 +46,9 @@ use inkwell::{
 pub use llvm_sys;
 use module::*;
 use wasmparser::{
-    BlockType, BrTable, DataKind, ElementKind, Export, ExternalKind, FuncType, Global, GlobalType,
-    HeapType, Ieee32, Ieee64, LocalsReader, MemArg, MemoryType, Operator, OperatorsReader,
-    Ordering, RefType, Table, TableType, ValType, VisitOperator,
+    BlockType, BrTable, DataKind, ElementKind, Export, ExternalKind, FuncType,
+    Global, GlobalType, HeapType, Ieee32, Ieee64, LocalsReader, MemArg, MemoryType, Operator,
+    OperatorsReader, Ordering, RefType, Table, TableType, ValType, VisitOperator,
 };
 
 #[derive(Debug, Default)]
@@ -1189,9 +1189,7 @@ impl<'ctx> ModuleContext<'ctx> {
         for (idx, init, ty) in global_inits {
             let mut ops = init.get_operators_reader();
             match ty {
-                ValType::Ref(r) => {
-                    
-                }
+                ValType::Ref(r) => {}
                 _ => {
                     while !ops.eof() {
                         ops.visit_operator(self)??;
@@ -2103,6 +2101,27 @@ impl<'ctx> ModuleContext<'ctx> {
     }
 }
 
+macro_rules! nogc_atomic {
+    (GlobalAtomicGet $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
+    (GlobalAtomicSet $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
+    (GlobalAtomicRmwAdd $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
+    (GlobalAtomicRmwSub $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
+    (GlobalAtomicRmwAnd $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
+    (GlobalAtomicRmwOr $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
+    (GlobalAtomicRmwXor $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
+    (GlobalAtomicRmwXchg $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
+    (GlobalAtomicRmwCmpxchg $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
+    (TableAtomicGet $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
+    (TableAtomicSet $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
+    (TableAtomicRmwXchg $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
+    (TableAtomicRmwCmpxchg $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
+    ($op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
+        fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
+            bail!("unimplemented phase 1 proposal: shared everything threads + GC, op: {}", stringify!($op))
+        }
+    };
+}
+
 macro_rules! define_unimplemented {
     (@mvp $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
     (@reference_types $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
@@ -2112,7 +2131,6 @@ macro_rules! define_unimplemented {
     (@tail_call $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
     (@function_references $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
     (@threads $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
-    (@shared_everything_threads $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
     (@simd $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
     (@relaxed_simd $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {};
     (@gc $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
@@ -2125,10 +2143,18 @@ macro_rules! define_unimplemented {
             bail!("unimplemented phase 3 proposal: exception-handling, op: {}", stringify!($op))
         }
     };
+    (@legacy_exceptions $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
+        fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
+            bail!("unimplemented phase 3 proposal: (legacy) exception-handling, op: {}", stringify!($op))
+        }
+    };
     (@memory_control $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
         fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
             bail!("unimplemented phase 1 proposal: memory control, op: {}", stringify!($op))
         }
+    };
+    (@shared_everything_threads $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident) => {
+        nogc_atomic!($op $({ $($arg: $argty),* })? => $visit);
     };
 }
 
@@ -4994,7 +5020,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // wasm 2.0 reference_types
     fn visit_ref_null(&mut self, hty: HeapType) -> Self::Output {
         ensure!(
-            matches!(hty, HeapType::Func | HeapType::Extern),
+            matches!(hty, HeapType::FUNC | HeapType::EXTERN),
             "only support Funcref and Externref"
         );
         let null = self.ctx.ptr_type(AddressSpace::default()).const_null();
@@ -5076,8 +5102,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         //   br i1 %cont, label %loop, label %then, !llvm.loop !9
         // then:                                               ; preds = %check
         let begin_block = self.last_block();
-        let check_sucess_block = self.ctx.insert_basic_block_after(begin_block, "check_sucess");
-        let check_fail_block = self.ctx.insert_basic_block_after(check_sucess_block, "check_fail");
+        let check_sucess_block = self
+            .ctx
+            .insert_basic_block_after(begin_block, "check_sucess");
+        let check_fail_block = self
+            .ctx
+            .insert_basic_block_after(check_sucess_block, "check_fail");
         let loop_block = self.ctx.insert_basic_block_after(check_fail_block, "loop");
         let this_name = format!("b{}{}", self.block_depth(), self.last_frame_name());
         let then_block = self
@@ -5090,7 +5120,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         self.builder.position_at_end(check_fail_block);
         self.build_trap(TrapEnum::TableOutOfBounds)?;
         self.builder.position_at_end(check_sucess_block);
-        let doloop = self.builder.build_int_compare(IntPredicate::UGT, dst_end64, dst64, "doloop")?;
+        let doloop =
+            self.builder
+                .build_int_compare(IntPredicate::UGT, dst_end64, dst64, "doloop")?;
         self.builder
             .build_conditional_branch(doloop, loop_block, then_block)?;
         self.builder.position_at_end(loop_block);
@@ -5186,9 +5218,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             "idx_next",
         )?;
         idx_now.add_incoming(&[(&idx_next, idx_next_block)]);
-        let count = self
-            .builder
-            .build_int_compare(IntPredicate::ULT, idx_next, dst_end64, "cont")?;
+        let count =
+            self.builder
+                .build_int_compare(IntPredicate::ULT, idx_next, dst_end64, "cont")?;
         self.builder
             .build_conditional_branch(count, loop_block, then_block)?;
 
@@ -5976,6 +6008,38 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             }
         }
         Ok(())
+    }
+
+    fn visit_table_atomic_get(
+        &mut self,
+        ordering: wasmparser::Ordering,
+        table_index: u32,
+    ) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_table_atomic_set(
+        &mut self,
+        ordering: wasmparser::Ordering,
+        table_index: u32,
+    ) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_table_atomic_rmw_xchg(
+        &mut self,
+        ordering: wasmparser::Ordering,
+        table_index: u32,
+    ) -> Self::Output {
+        todo!()
+    }
+
+    fn visit_table_atomic_rmw_cmpxchg(
+        &mut self,
+        ordering: wasmparser::Ordering,
+        table_index: u32,
+    ) -> Self::Output {
+        todo!()
     }
 
     // SIMD

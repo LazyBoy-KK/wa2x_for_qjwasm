@@ -18,7 +18,7 @@ impl Parse for Input {
             ident: input.parse()?,
             _equal: input.parse()?,
             _bracket_token: bracketed!(content in input),
-            inner: content.parse_terminated(Ident::parse)?,
+            inner: content.parse_terminated(Ident::parse, Token![,])?,
         })
     }
 }

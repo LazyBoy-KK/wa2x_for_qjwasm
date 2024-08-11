@@ -80,8 +80,12 @@ impl<'wasm> CoreWasmContext<'wasm> {
                         !ty.is_explicit_rec_group(),
                         "unimplemented phase 3 proposal: GC"
                     );
-                    let functy = match &ty.types().next().unwrap().composite_type {
-                        wasmparser::CompositeType::Func(ty) => ty,
+                    let ty = ty.into_types().next().unwrap().composite_type;
+                    if ty.shared {
+                        bail!("unimplemented phase 1 proposal: shared-everything-threads");
+                    }
+                    let functy = match ty.inner {
+                        wasmparser::CompositeInnerType::Func(ty) => ty,
                         _ => todo!("unimplemented phase 3 proposal: GC"),
                     };
                     let mut params = vec![];
