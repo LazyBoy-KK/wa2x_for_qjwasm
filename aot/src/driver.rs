@@ -63,10 +63,10 @@ pub struct CodeGenOptions {
     /// mode of bound check
     #[arg(long, value_enum, default_value_t)]
     pub bound_check: MemoryMode,
-    /// check divided by zero,
+    /// disable check divided by zero,
     /// force to enable on non-x86 arch, as they don't have hardware interger exception
     #[arg(long)]
-    pub check_divided_by_zero: bool,
+    pub disable_check_divided_by_zero: bool,
     /// use 32bit softmmu PTE on 64bit cpu
     #[arg(long)]
     pub softmmu_use_32bit_pte: bool,
@@ -98,7 +98,7 @@ pub struct ParsedCodeGenOptions {
     pub vmctx_mode: VMContextMode,
     pub memory_mode: MemoryMode,
     pub pointer_width: PointerWidth,
-    pub check_divided_by_zero: bool,
+    pub disable_check_divided_by_zero: bool,
     pub softmmu_pte_size: PointerWidth,
     pub enable_fastfp: bool,
     pub enable_simd_strict_align: bool,
@@ -114,7 +114,7 @@ impl From<ParsedCodeGenOptions> for CodeGenOptions {
             force_linkage: value.force_linkage,
             vmctx_mode: value.vmctx_mode,
             bound_check: value.memory_mode,
-            check_divided_by_zero: value.check_divided_by_zero,
+            disable_check_divided_by_zero: value.disable_check_divided_by_zero,
             softmmu_use_32bit_pte: value.softmmu_pte_size == PointerWidth::Bit32,
             enable_fastfp: value.enable_fastfp,
             enable_simd_strict_align: value.enable_simd_strict_align,
@@ -377,8 +377,8 @@ impl CodeGenContext {
             Vec::new()
         };
         let pointer_width = PointerWidth::from(&triple);
-        let check_divided_by_zero = if triple_string.contains("x86") {
-            codegen_opt.check_divided_by_zero
+        let disable_check_divided_by_zero = if triple_string.contains("x86") {
+            codegen_opt.disable_check_divided_by_zero
         } else {
             true
         };
@@ -393,7 +393,7 @@ impl CodeGenContext {
             vmctx_mode: codegen_opt.vmctx_mode,
             memory_mode: codegen_opt.bound_check,
             pointer_width,
-            check_divided_by_zero,
+            disable_check_divided_by_zero,
             softmmu_pte_size,
             enable_fastfp: codegen_opt.enable_fastfp,
             enable_simd_strict_align: codegen_opt.enable_simd_strict_align,

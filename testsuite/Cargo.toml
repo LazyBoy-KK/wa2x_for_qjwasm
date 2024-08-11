@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 color-eyre = "0.6"
-wast = "67"
+wast = "215"
 
 [dependencies.runtime]
 path = "../runtime"

@@ -906,14 +906,20 @@ impl Instance {
                     ext.unwrap().to_owned()
                 } else {
                     let ty = &inner.offsets().globals[item.index as usize];
-                    let inst = match ty {
-                        VMGlobal::Mut(g) => unsafe { inner.get_global(g) },
+                    let global = match ty {
+                        VMGlobal::Mut(g) => Global::from_raw(store, unsafe { inner.get_global(g) }),
                         VMGlobal::Const(g) => {
-                            VMGlobalInstance::new(GlobalType::new(g.val.ty(), false.into()), g.val)
-                                .unwrap()
+                            let g = VMGlobalInstance::new(
+                                GlobalType::new(g.val.ty(), false.into()),
+                                g.val,
+                            )
+                            .unwrap();
+                            let id = Global::from_raw(store, g);
+                            store.externs.push(ExternDefinedItem::Global(id.0.index));
+                            id
                         }
                     };
-                    Extern::Global(Global::from_raw(store, inst))
+                    Extern::Global(global)
                 }
             }
             ExternalKind::Memory => {

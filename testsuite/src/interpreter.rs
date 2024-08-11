@@ -9,8 +9,8 @@ use runtime::{
 };
 use std::{fs, path::Path};
 use wast::{
-    core::{HeapType, NanPattern, V128Pattern, WastArgCore, WastRetCore},
-    token::{Float32, Float64, Id, Span},
+    core::{AbstractHeapType, HeapType, NanPattern, V128Pattern, WastArgCore, WastRetCore},
+    token::{Id, Span, F32, F64},
     QuoteWat, Wast, WastArg, WastDirective, WastExecute, WastInvoke, WastRet, Wat,
 };
 
@@ -28,7 +28,6 @@ impl WastInterpreter {
         config.aot_compiler_args = vec![
             "--bound-check".into(),
             "branch".into(),
-            "--check-divided-by-zero".into(),
             "--enable-funcref".into(),
         ];
         config.force_linkage = Some(runtime::ImportFuncLinkage::FuncRef);
@@ -88,7 +87,7 @@ impl WastInterpreter {
     fn assert_trap(&mut self, exec: WastExecute, expected: &str) -> Result<()> {
         let res = match exec {
             WastExecute::Invoke(invoke) => self.invoke_handler(invoke).map(|_| {}),
-            WastExecute::Get { module, global } => self
+            WastExecute::Get { module, global, .. } => self
                 .get_handler(module.map(|id| id.name()), global)
                 .map(|_| {}),
             WastExecute::Wat(wat) => self.module_handler(None, QuoteWat::Wat(wat)),
@@ -205,7 +204,7 @@ impl WastInterpreter {
                     }
                 }
             }
-            WastExecute::Get { module, global } => {
+            WastExecute::Get { module, global, .. } => {
                 let g = self.get_handler(module.map(|id| id.name()), global)?;
                 assert!(expected.len() == 1);
                 match &expected[0] {
@@ -448,9 +447,19 @@ fn record_err(
 }
 
 fn convert_heap_ty(ty: HeapType) -> Val {
+    let ty = match ty {
+        HeapType::Abstract { shared, ty } => {
+            if shared {
+                todo!("shared heap type")
+            } else {
+                ty
+            }
+        }
+        HeapType::Concrete(_) => todo!("function-references/GC"),
+    };
     match ty {
-        HeapType::Extern => Val::ExternRef(None),
-        HeapType::Func => Val::FuncRef(None),
+        AbstractHeapType::Extern => Val::ExternRef(None),
+        AbstractHeapType::Func => Val::FuncRef(None),
         _ => unreachable!(),
     }
 }
@@ -570,25 +579,33 @@ fn check_result(store: &Store<()>, result: &Val, answer: &WastRetCore) -> Result
             }
         }
         WastRetCore::RefNull(heap_type) => match heap_type {
-            Some(HeapType::Func) => {
-                if result.ty() != ValType::Ref(RefType::FUNCREF) {
-                    bail!("expected Funcref, found {}", result.ty());
+            Some(HeapType::Abstract { shared, ty }) => {
+                if *shared {
+                    todo!("shared heap type")
                 }
-                let val = result.funcref().unwrap();
-                if val.is_some() {
-                    bail!("expected null func reference");
+                match *ty {
+                    AbstractHeapType::Func => {
+                        if result.ty() != ValType::Ref(RefType::FUNCREF) {
+                            bail!("expected Funcref, found {}", result.ty());
+                        }
+                        let val = result.funcref().unwrap();
+                        if val.is_some() {
+                            bail!("expected null func reference");
+                        }
+                    }
+                    AbstractHeapType::Extern => {
+                        if result.ty() != ValType::Ref(RefType::EXTERNREF) {
+                            bail!("expected ExternRef, found {}", result.ty());
+                        }
+                        let val = result.externref().unwrap();
+                        if val.is_some() {
+                            bail!("expected null extern reference, found: {:?}", val);
+                        }
+                    }
+                    _ => todo!("GC"),
                 }
             }
-            Some(HeapType::Extern) => {
-                if result.ty() != ValType::Ref(RefType::EXTERNREF) {
-                    bail!("expected ExternRef, found {}", result.ty());
-                }
-                let val = result.externref().unwrap();
-                if val.is_some() {
-                    bail!("expected null extern reference, found: {:?}", val);
-                }
-            }
-            _ => todo!(),
+            _ => todo!("function-references/GC"),
         },
         WastRetCore::RefExtern(x) => {
             if result.ty() != ValType::Ref(RefType::EXTERNREF) {
@@ -616,7 +633,7 @@ fn check_result(store: &Store<()>, result: &Val, answer: &WastRetCore) -> Result
     Ok(())
 }
 
-fn check_f32(val: &Val, answer: &NanPattern<Float32>) -> Result<()> {
+fn check_f32(val: &Val, answer: &NanPattern<F32>) -> Result<()> {
     if val.ty() != ValType::F32 {
         bail!("expected value type {}, found {}", ValType::F32, val.ty());
     }
@@ -651,7 +668,7 @@ fn check_f32(val: &Val, answer: &NanPattern<Float32>) -> Result<()> {
     Ok(())
 }
 
-fn check_f64(val: &Val, answer: &NanPattern<Float64>) -> Result<()> {
+fn check_f64(val: &Val, answer: &NanPattern<F64>) -> Result<()> {
     if val.ty() != ValType::F64 {
         bail!("expected value type {}, found {}", ValType::F64, val.ty());
     }

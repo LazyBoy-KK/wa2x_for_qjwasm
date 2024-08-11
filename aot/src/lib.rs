@@ -3149,7 +3149,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_i32_div_s(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("i32.div_s")?.get_i32()?;
         let val1 = self.frame_pop().context("i32.div_s")?.get_i32()?;
-        if self.vmctx.cgopt.check_divided_by_zero {
+        if !self.vmctx.cgopt.disable_check_divided_by_zero {
             let devided_by_zero = self.builder.build_int_compare(
                 IntPredicate::EQ,
                 val2,
@@ -3182,7 +3182,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_i32_div_u(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("i32.div_u")?.get_i32()?;
         let val1 = self.frame_pop().context("i32.div_u")?.get_i32()?;
-        if self.vmctx.cgopt.check_divided_by_zero {
+        if !self.vmctx.cgopt.disable_check_divided_by_zero {
             let devided_by_zero = self.builder.build_int_compare(
                 IntPredicate::EQ,
                 val2,
@@ -3201,7 +3201,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_i32_rem_s(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("i32.rem_s")?.get_i32()?;
         let val1 = self.frame_pop().context("i32.rem_s")?.get_i32()?;
-        if self.vmctx.cgopt.check_divided_by_zero {
+        if !self.vmctx.cgopt.disable_check_divided_by_zero {
             let devided_by_zero = self.builder.build_int_compare(
                 IntPredicate::EQ,
                 val2,
@@ -3243,7 +3243,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_i32_rem_u(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("i32.rem_u")?.get_i32()?;
         let val1 = self.frame_pop().context("i32.rem_u")?.get_i32()?;
-        if self.vmctx.cgopt.check_divided_by_zero {
+        if !self.vmctx.cgopt.disable_check_divided_by_zero {
             let devided_by_zero = self.builder.build_int_compare(
                 IntPredicate::EQ,
                 val2,
@@ -3416,7 +3416,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_i64_div_s(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("i64.div_s")?.get_i64()?;
         let val1 = self.frame_pop().context("i64.div_s")?.get_i64()?;
-        if self.vmctx.cgopt.check_divided_by_zero {
+        if !self.vmctx.cgopt.disable_check_divided_by_zero {
             let devided_by_zero = self.builder.build_int_compare(
                 IntPredicate::EQ,
                 val2,
@@ -3449,7 +3449,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_i64_div_u(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("i64.div_u")?.get_i64()?;
         let val1 = self.frame_pop().context("i64.div_u")?.get_i64()?;
-        if self.vmctx.cgopt.check_divided_by_zero {
+        if !self.vmctx.cgopt.disable_check_divided_by_zero {
             let devided_by_zero = self.builder.build_int_compare(
                 IntPredicate::EQ,
                 val2,
@@ -3468,7 +3468,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_i64_rem_s(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("i64.rem_s")?.get_i64()?;
         let val1 = self.frame_pop().context("i64.rem_s")?.get_i64()?;
-        if self.vmctx.cgopt.check_divided_by_zero {
+        if !self.vmctx.cgopt.disable_check_divided_by_zero {
             let devided_by_zero = self.builder.build_int_compare(
                 IntPredicate::EQ,
                 val2,
@@ -3510,7 +3510,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_i64_rem_u(&mut self) -> Self::Output {
         let val2 = self.frame_pop().context("i64.rem_u")?.get_i64()?;
         let val1 = self.frame_pop().context("i64.rem_u")?.get_i64()?;
-        if self.vmctx.cgopt.check_divided_by_zero {
+        if !self.vmctx.cgopt.disable_check_divided_by_zero {
             let devided_by_zero = self.builder.build_int_compare(
                 IntPredicate::EQ,
                 val2,
