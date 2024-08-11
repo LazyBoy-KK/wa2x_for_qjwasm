@@ -778,7 +778,7 @@ impl Val {
             Val::F32(v) => Box::leak(Box::new(v)) as *mut _ as *mut u8,
             Val::F64(v) => Box::leak(Box::new(v)) as *mut _ as *mut u8,
             Val::V128(v) => Box::leak(Box::new(v)) as *mut _ as *mut u8,
-            Val::ExternRef(r) => Box::leak(Box::new(r)) as *mut _ as *mut u8,
+            Val::ExternRef(r) => Box::leak(Box::new(VMExternRef::from(r))) as *mut _ as *mut u8,
             Val::FuncRef(r) => Box::leak(Box::new(r)) as *mut _ as *mut u8,
         }
     }

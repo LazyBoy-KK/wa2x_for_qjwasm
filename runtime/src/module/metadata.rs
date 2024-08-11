@@ -232,6 +232,7 @@ impl Metadata {
                                 },
                                 _ => todo!("unsupportd heap type: {:?}", hty),
                             },
+                            // TODO: ref.func
                             Operator::RefFunc { .. } => todo!("ref"),
                             _ => {
                                 self.offsets.globals.push(VMGlobal::Mut(VMStoredGlobal {

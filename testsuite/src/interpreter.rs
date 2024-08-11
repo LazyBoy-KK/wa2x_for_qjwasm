@@ -26,8 +26,8 @@ impl WastInterpreter {
         let mut config = Config::default();
         config.aot_compiler = std::path::PathBuf::from("/var/tmp/rust/debug/wasm-llvm");
         config.aot_compiler_args = vec![
-            "--bound-check".into(),
-            "branch".into(),
+            // "--bound-check".into(),
+            // "branch".into(),
             "--enable-funcref".into(),
         ];
         config.force_linkage = Some(runtime::ImportFuncLinkage::FuncRef);
@@ -155,15 +155,15 @@ impl WastInterpreter {
                     } else if refty.is_extern_ref() {
                         results.push(Val::ExternRef(None))
                     } else {
-                        todo!("ref")
+                        todo!("unsupported ref type: {:?}", refty)
                     }
                 }
                 ValType::V128 => results.push(Val::V128(Default::default())),
             }
         }
-        // println!("> call {name}: {params:?}");
+        println!("> call {name}: {params:?}");
         func.call(&mut self.store, &params, &mut results)?;
-        // println!("call {name}: {params:?} finished: {results:?}");
+        println!("call {name}: {params:?} finished: {results:?}");
         Ok(results)
     }
 
@@ -412,8 +412,8 @@ impl WastInterpreter {
                     &mut err_info,
                     &mut pass,
                 )?,
-                WastDirective::Thread(thread) => todo!("native thread spawn is WIP"),
-                WastDirective::Wait { span, thread } => todo!("native thread spawn is WIP"),
+                WastDirective::Thread(..) => todo!("native thread spawn is WIP"),
+                WastDirective::Wait { .. } => todo!("native thread spawn is WIP"),
             }
         }
         Ok((err_info, filename, pass, total))
@@ -474,7 +474,7 @@ fn map_wast_arg_core_to_runtime_val(arg: WastArgCore, store: &mut Store<()>) -> 
         WastArgCore::V128(x) => Val::V128(V128::from_le_bytes(x.to_le_bytes())),
         WastArgCore::RefNull(ty) => convert_heap_ty(ty),
         WastArgCore::RefExtern(x) => Val::ExternRef(Some(ExternRef::new(store, x))),
-        WastArgCore::RefHost(x) => todo!("ref"),
+        WastArgCore::RefHost(x) => todo!("anyref is obsolete"),
     }
 }
 
@@ -628,7 +628,14 @@ fn check_result(store: &Store<()>, result: &Val, answer: &WastRetCore) -> Result
                 bail!("expected non-null externref, found null reference");
             }
         }
-        _ => todo!(),
+        WastRetCore::RefHost(_) => todo!("anyref is obsolete"),
+        WastRetCore::RefFunc(_) => todo!("no test return funcref"),
+        WastRetCore::RefAny
+        | WastRetCore::RefEq
+        | WastRetCore::RefArray
+        | WastRetCore::RefStruct
+        | WastRetCore::RefI31 => todo!("GC"),
+        WastRetCore::Either(_) => todo!("relaxed SIMD"),
     }
     Ok(())
 }

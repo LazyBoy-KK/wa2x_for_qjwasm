@@ -846,8 +846,14 @@ impl VMGlobalInstance {
             ValType::I64 => drop(Box::from_raw(ptr as *mut i64)),
             ValType::F32 => drop(Box::from_raw(ptr as *mut f32)),
             ValType::F64 => drop(Box::from_raw(ptr as *mut f64)),
-            ValType::V128 => drop(Box::from_raw(ptr as *mut u128)),
-            ValType::Ref(_) => todo!("ref"),
+            ValType::V128 => drop(Box::from_raw(ptr as *mut V128)),
+            ValType::Ref(ty) => {
+                if ty == RefType::FUNCREF {
+                    drop(Box::from_raw(ptr as *mut Option<NonNull<VMFuncRef>>))
+                } else {
+                    drop(Box::from_raw(ptr as *mut VMExternRef))
+                }
+            }
         }
     }
 
@@ -859,7 +865,13 @@ impl VMGlobalInstance {
                 ValType::F32 => Val::F32(self.ptr.cast::<f32>().read()),
                 ValType::F64 => Val::F64(self.ptr.cast::<f64>().read()),
                 ValType::V128 => Val::V128(self.ptr.cast::<V128>().read()),
-                ValType::Ref(_) => todo!("ref"),
+                ValType::Ref(ty) => {
+                    if ty == RefType::FUNCREF {
+                        Val::FuncRef(self.ptr.cast::<Option<NonNull<VMFuncRef>>>().read())
+                    } else {
+                        Val::ExternRef(self.ptr.cast::<VMExternRef>().read().into())
+                    }
+                }
             }
         }
     }
@@ -878,7 +890,15 @@ impl VMGlobalInstance {
             ValType::F32 => ptr.cast::<f32>().write(val.get_f32_unchecked()),
             ValType::F64 => ptr.cast::<f64>().write(val.get_f64_unchecked()),
             ValType::V128 => ptr.cast::<V128>().write(val.get_v128_unchecked()),
-            ValType::Ref(_) => todo!("ref"),
+            ValType::Ref(ty) => {
+                if ty == RefType::FUNCREF {
+                    ptr.cast::<Option<NonNull<VMFuncRef>>>()
+                        .write(val.get_func_unchecked())
+                } else {
+                    ptr.cast::<VMExternRef>()
+                        .write(val.get_externref_unchecked().into())
+                }
+            }
         }
     }
 }

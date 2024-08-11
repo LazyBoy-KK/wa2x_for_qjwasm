@@ -91,7 +91,6 @@ impl Func {
                             let high = valraws.next().unwrap().v128half;
                             buf.push(Val::V128(V128::new(low, high)));
                         }
-                        ValType::Ref(_) => todo!("ref"),
                         _ => {
                             buf.push(valraws.next().unwrap().get_val(*ty));
                         }
@@ -113,7 +112,6 @@ impl Func {
                             *valraws.next().unwrap() = low;
                             *valraws.next().unwrap() = high;
                         }
-                        ValType::Ref(_) => todo!("ref"),
                         _ => {
                             *valraws.next().unwrap() = res.into_raw();
                         }
