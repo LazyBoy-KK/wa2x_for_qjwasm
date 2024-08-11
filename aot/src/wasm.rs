@@ -6,7 +6,7 @@ use color_eyre::{
     Result,
 };
 use inkwell::context::Context as LLVMContext;
-use wasmparser::{Encoding, Parser, Payload, TableInit, TypeRef};
+use wasmparser::{Encoding, FunctionBody, Parser, Payload, TableInit, TypeRef};
 
 use crate::{
     driver::{Linkage, ParsedCodeGenOptions},
@@ -17,6 +17,7 @@ pub struct CoreWasmContext<'wasm> {
     llvm: ModuleContext<'wasm>,
     encoding: wasm_encoder::Module,
     vmctx_finished: bool,
+    functions: Vec<FunctionBody<'wasm>>,
     func_count: u32,
     global_count: u32,
     table_count: u32,
@@ -32,6 +33,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
             llvm: ModuleContext::new(llvm_ctx, opt, module_name),
             encoding: wasm_encoder::Module::new(),
             vmctx_finished: false,
+            functions: vec![],
             func_count: 0,
             global_count: 0,
             table_count: 0,
@@ -269,20 +271,11 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 self.llvm.vmctx.datas_count = count;
                 log::debug!("Data sections parsed");
             }
-            Payload::CodeSectionStart { .. } => {
-                self.finish_vmctx()?;
-                log::debug!("CodeSection start parsed");
+            Payload::CodeSectionStart { count, size, .. } => {
+                log::debug!("CodeSection: {} functions, {} bytes", count, size);
             }
             Payload::CodeSectionEntry(code) => {
-                let locals = code.get_locals_reader()?;
-                let ops = code.get_operators_reader()?;
-                self.llvm.compile_function(locals, ops)?;
-                log::debug!(
-                    "CodeSection parsed: func{} {:?}",
-                    self.func_count,
-                    &self.llvm.funcs[self.llvm.current - 1].ty
-                );
-                self.func_count += 1;
+                self.functions.push(code.clone());
             }
             Payload::DataSection(datas) => {
                 let mut encoding_datas = wasm_encoder::DataSection::new();
@@ -315,15 +308,16 @@ impl<'wasm> CoreWasmContext<'wasm> {
             }
             Payload::CustomSection(custom) => {
                 let name = custom.name();
-                log::info!("CustomSection: {}", name);
                 if name.starts_with(".debug_") {
-                    log::info!(" ignored") // convert to ELF dwarf?
+                    log::info!("CustomSection: {name} ignored") // convert to ELF dwarf?
                 } else if name == "producers" {
-                    log::info!(" ignored") // print it? check SDK?
+                    log::info!("CustomSection: {name} ignored") // print it? check SDK?
                 } else if name == "target_features" {
-                    log::info!(" ignored") // check feature not implemented
+                    log::info!("CustomSection: {name} ignored") // check feature not implemented
+                } else if name == "name" {
+                    log::info!("CustomSection: {name} ignored") // check feature not implemented
                 } else {
-                    log::info!(" encoded");
+                    log::info!("CustomSection: {name} encoded");
                     self.encoding.section(&wasm_encoder::CustomSection {
                         name: custom.name().into(),
                         data: custom.data().into(),
@@ -331,9 +325,22 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 }
             }
             Payload::End(..) => {
+                log::info!("Parsing WebAssembly core module completed");
                 self.finish_vmctx()?;
                 self.llvm.compile_init_function()?;
-                log::info!("Parsing WebAssembly core module completed")
+                log::info!("Compile init function completed");
+                for func in &self.functions {
+                    let locals = func.get_locals_reader()?;
+                    let ops = func.get_operators_reader()?;
+                    self.llvm.compile_function(locals, ops)?;
+                    log::debug!(
+                        "Function compiled: func{} {:?}",
+                        self.func_count,
+                        &self.llvm.funcs[self.llvm.current - 1].ty
+                    );
+                    self.func_count += 1;
+                }
+                log::info!("Compile functions completed");
             }
             p @ _ => todo!("unknown section: {:?}", p),
         }
@@ -379,5 +386,21 @@ impl<'wasm> CoreWasmContext<'wasm> {
         let module = self.llvm.module;
         let encoded = self.encoding.finish();
         (module, encoded)
+    }
+}
+
+struct PreCheckContext {
+    // table.grow $t
+    tables_growable: Vec<u32>,
+    // have ref.func or table.get
+    need_ref_func: bool,
+}
+
+impl PreCheckContext {
+    pub fn new() -> Self {
+        Self {
+            tables_growable: vec![],
+            need_ref_func: false,
+        }
     }
 }

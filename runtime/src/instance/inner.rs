@@ -33,7 +33,7 @@ use crate::{
     module::{
         DataKind, ElementKind, ImportFunc, ImportFuncLinkage, Module, Mutability, VMConstGlobal,
         VMGlobal, VMMemory, VMMemoryVisibility, VMOffsets, VMStoredGlobal, VMTable, Val, ValRaw,
-        ValRawSize, V128
+        ValRawSize, V128,
     },
     *,
 };
@@ -290,7 +290,9 @@ impl InstanceInner {
                     unsafe { self.vmctx_plus_offset(mem.page_num) };
                 let inner = unsafe { inner.read() };
                 let inner = unsafe { Arc::from_raw(inner) };
-                VMRawMemoryInstance::Shared(VMSharedMemoryInstance { base, inner })
+                let inner_clone = Arc::clone(&inner);
+                let _ = Arc::into_raw(inner);
+                VMRawMemoryInstance::Shared(VMSharedMemoryInstance { base, inner: inner_clone })
             }
         };
         Some(VMMemoryInstance {
@@ -1182,7 +1184,7 @@ impl VMSharedMemoryInner {
         let (count, empty) = if let Some(queue) = wait.get_mut(&key) {
             let mut n = 0;
             while let Some(task) = queue.pop_front() {
-                unsafe { task.notified.as_ref().unwrap() }.store(true, Ordering::Release);
+                unsafe { &*task.notified }.store(true, Ordering::Release);
                 task.thread.unpark();
                 n += 1;
                 if n == count {

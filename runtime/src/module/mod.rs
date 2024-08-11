@@ -3,7 +3,13 @@
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
-    any::Any, ffi::c_void, fmt::Debug, mem::{align_of, size_of}, num::NonZeroU32, panic::RefUnwindSafe, ptr::NonNull
+    any::Any,
+    ffi::c_void,
+    fmt::Debug,
+    mem::{align_of, size_of},
+    num::NonZeroU32,
+    panic::RefUnwindSafe,
+    ptr::NonNull,
 };
 
 use hashbrown::HashMap;
@@ -186,9 +192,9 @@ impl VMOffset {
     }
 
     #[inline]
-    fn add_offset(&mut self, width: u32) -> u32 {
-        debug_assert!(width.is_power_of_two());
-        let val = (self.0 + (width - 1)) / width * width;
+    fn add_offset(&mut self, width: u32, align: u32) -> u32 {
+        debug_assert!(align.is_power_of_two());
+        let val = (self.0 + (align - 1)) / align * align;
         self.0 = val + width;
         val
     }
@@ -201,10 +207,8 @@ impl VMOffset {
     #[inline]
     fn add_array<T>(&mut self, len: u32) -> u32 {
         let align = align_of::<T>() as u32;
-        debug_assert!(align.is_power_of_two());
-        let val = (self.0 + (align - 1)) / align * align;
-        self.0 = val + size_of::<T>() as u32 * len;
-        val
+        let width = size_of::<T>() as u32 * len;
+        self.add_offset(width, align)
     }
 
     pub fn get(&self) -> usize {
@@ -230,7 +234,7 @@ impl VMOffsets {
                     if global.indirect {
                         global.offset = size.add_size::<usize>();
                     } else {
-                        global.offset = size.add_offset(global.size());
+                        global.offset = size.add_offset(global.size(), global.align());
                     }
                 }
                 VMGlobal::Const(_) => {}
@@ -546,8 +550,17 @@ impl VMStoredGlobal {
         match self.ty {
             ValType::I32 | ValType::F32 => size_of::<u32>() as u32,
             ValType::I64 | ValType::F64 => size_of::<u64>() as u32,
-            ValType::V128 => size_of::<u128>() as u32,
-            ValType::Ref(_) => size_of::<u64>() as u32,
+            ValType::V128 => size_of::<V128>() as u32,
+            ValType::Ref(_) => size_of::<usize>() as u32,
+        }
+    }
+
+    fn align(&self) -> u32 {
+        match self.ty {
+            ValType::I32 | ValType::F32 => align_of::<u32>() as u32,
+            ValType::I64 | ValType::F64 => align_of::<u64>() as u32,
+            ValType::V128 => align_of::<V128>() as u32,
+            ValType::Ref(_) => align_of::<usize>() as u32,
         }
     }
 }

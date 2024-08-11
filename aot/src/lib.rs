@@ -1184,15 +1184,22 @@ impl<'ctx> ModuleContext<'ctx> {
             let Some(init) = &g.init else {
                 continue;
             };
-            global_inits.push((idx, init.clone()))
+            global_inits.push((idx, init.clone(), g.ty));
         }
-        for (idx, init) in global_inits {
+        for (idx, init, ty) in global_inits {
             let mut ops = init.get_operators_reader();
-            while !ops.eof() {
-                ops.visit_operator(self)??;
+            match ty {
+                ValType::Ref(r) => {
+                    
+                }
+                _ => {
+                    while !ops.eof() {
+                        ops.visit_operator(self)??;
+                    }
+                    self.visit_global_set(idx as u32)?;
+                    ensure!(self.current().frames.len() == 1)
+                }
             }
-            self.visit_global_set(idx as u32)?;
-            ensure!(self.current().frames.len() == 1)
         }
 
         let mut elem_inits = vec![];
@@ -5048,56 +5055,49 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             len64,
             "table_outofbound",
         )?;
-        let end = self
-            .builder
-            .build_select(inbound, dst_end64, len64, "table.fill.end")?
-            .into_int_value();
-        let doloop = self
-            .builder
-            .build_int_compare(IntPredicate::UGT, end, dst64, "doloop")?;
 
         // a sample code that store i32 instead of table item
         //begin:
         //   %dstend = add nsw i64 %dst, %count
         //   %inbound = icmp ule i64 %dstend, %size
-        //   %end = tail call i64 @llvm.umin.i64(i64 %dstend, i64 %size)
-        //   %doloop = icmp ugt i64 %end, %dst
-        //   br i1 %doloop, label %loop, label %check
-        // loop:                                               ; preds = %begin, %loop
-        //   %idx.now = phi i64 [ %idx.next, %loop ], [ %dst, %begin ]
+        //   br i1 %inbound, label %check_sucess, label %check_fail
+        // check_sucess:                                        ; preds = %begin
+        //   %doloop = icmp ugt i64 %dstend, %dst
+        //   br i1 %doloop, label %doloop, label %then
+        // check_fail:                                         ; preds = %begin
+        //   tail call void @llvm.trap()
+        //   unreachable
+        // loop:                                               ; preds = %check_sucess, %loop
+        //   %idx.now = phi i64 [ %idx.next, %loop ], [ %dst, %check_sucess ]
         //   %ptr.now = getelementptr inbounds i32, ptr %ptr, i64 %idx.now
         //   store i32 %val, ptr %ptr.now, align 4, !tbaa !5
         //   %idx.next = add nsw i64 %idx.now, 1
-        //   %cont = icmp ult i64 %idx.next, %end
-        //   br i1 %cont, label %loop, label %check, !llvm.loop !9
-        // check:                                               ; preds = %loop, %begin
-        //   br i1 %inbound, label %then, label %check_fail
-        // check_fail:                                               ; preds = %check
-        //   tail call void @llvm.trap()
-        //   unreachable
+        //   %cont = icmp ult i64 %idx.next, %dstend
+        //   br i1 %cont, label %loop, label %then, !llvm.loop !9
         // then:                                               ; preds = %check
         let begin_block = self.last_block();
-        let loop_block = self.ctx.insert_basic_block_after(begin_block, "loop");
-        let check_block = self.ctx.insert_basic_block_after(loop_block, "check");
-        let check_fail_block = self.ctx.insert_basic_block_after(check_block, "check_fail");
+        let check_sucess_block = self.ctx.insert_basic_block_after(begin_block, "check_sucess");
+        let check_fail_block = self.ctx.insert_basic_block_after(check_sucess_block, "check_fail");
+        let loop_block = self.ctx.insert_basic_block_after(check_fail_block, "loop");
         let this_name = format!("b{}{}", self.block_depth(), self.last_frame_name());
         let then_block = self
             .ctx
             .insert_basic_block_after(check_fail_block, &this_name);
         self.append_basic_block_to_frame(then_block);
 
+        self.builder
+            .build_conditional_branch(inbound, check_sucess_block, check_fail_block)?;
         self.builder.position_at_end(check_fail_block);
         self.build_trap(TrapEnum::TableOutOfBounds)?;
-        self.builder.position_at_end(begin_block);
+        self.builder.position_at_end(check_sucess_block);
+        let doloop = self.builder.build_int_compare(IntPredicate::UGT, dst_end64, dst64, "doloop")?;
         self.builder
-            .build_conditional_branch(doloop, loop_block, check_block)?;
-        self.builder.position_at_end(check_block);
-        self.builder
-            .build_conditional_branch(inbound, then_block, check_fail_block)?;
+            .build_conditional_branch(doloop, loop_block, then_block)?;
         self.builder.position_at_end(loop_block);
+        let mut idx_next_block = loop_block;
 
         let idx_now = self.builder.build_phi(self.ctx.i64_type(), "idx_now")?;
-        idx_now.add_incoming(&[(&dst64, begin_block)]);
+        idx_now.add_incoming(&[(&dst64, check_sucess_block)]);
         let idx_now_int = idx_now.as_basic_value().into_int_value();
         match val.ty {
             RefType::FUNCREF => {
@@ -5109,6 +5109,51 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                         "table.item.ptr",
                     )?
                 };
+                let set_null_block = self
+                    .ctx
+                    .insert_basic_block_after(self.last_block(), "set_null");
+                let memcpy_block = self.ctx.insert_basic_block_after(set_null_block, "memcpy");
+                let loop_then_block = self.ctx.insert_basic_block_after(memcpy_block, "loop_then");
+                let null = self.ctx.ptr_type(AddressSpace::default()).const_null();
+                let is_null =
+                    self.builder
+                        .build_int_compare(IntPredicate::EQ, val.ptr, null, "is_null")?;
+                self.builder
+                    .build_conditional_branch(is_null, set_null_block, memcpy_block)?;
+                // null block
+                self.builder.position_at_end(set_null_block);
+                let native_call_ptr = self.builder.build_struct_gep(
+                    self.vmctx.funcref,
+                    table_item_ptr,
+                    VMFUNCREF_NATIVE_CALL,
+                    "native_call.ptr",
+                )?;
+                self.builder.build_store(native_call_ptr, null)?;
+                let vmctx_ptr = self.builder.build_struct_gep(
+                    self.vmctx.funcref,
+                    table_item_ptr,
+                    VMFUNCREF_VMCTX,
+                    "vmctx.ptr",
+                )?;
+                self.builder.build_store(vmctx_ptr, null)?;
+                let type_index_ptr = self.builder.build_struct_gep(
+                    self.vmctx.funcref,
+                    table_item_ptr,
+                    VMFUNCREF_TYPE_INDEX,
+                    "type_index.ptr",
+                )?;
+                let u32max = self.ctx.i32_type().const_int(u32::MAX as u64, false);
+                self.builder.build_store(type_index_ptr, u32max)?;
+                let caller_ptr = self.builder.build_struct_gep(
+                    self.vmctx.funcref,
+                    table_item_ptr,
+                    VMFUNCREF_CALLER,
+                    "caller.ptr",
+                )?;
+                self.builder.build_store(caller_ptr, null)?;
+                self.builder.build_unconditional_branch(loop_then_block)?;
+                // memcpy block
+                self.builder.position_at_end(memcpy_block);
                 self.builder.build_memcpy(
                     table_item_ptr,
                     self.vmctx.cgopt.pointer_width.align(),
@@ -5118,6 +5163,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                         .i32_type()
                         .const_int(self.vmctx.cgopt.pointer_width.funcref_size() as _, false),
                 )?;
+                self.builder.build_unconditional_branch(loop_then_block)?;
+                self.builder.position_at_end(loop_then_block);
+                idx_next_block = loop_then_block;
             }
             RefType::EXTERNREF => {
                 let table_item_ptr = unsafe {
@@ -5137,12 +5185,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             self.ctx.i64_type().const_int(1, false),
             "idx_next",
         )?;
-        idx_now.add_incoming(&[(&idx_next, loop_block)]);
+        idx_now.add_incoming(&[(&idx_next, idx_next_block)]);
         let count = self
             .builder
-            .build_int_compare(IntPredicate::ULT, idx_next, end, "cont")?;
+            .build_int_compare(IntPredicate::ULT, idx_next, dst_end64, "cont")?;
         self.builder
-            .build_conditional_branch(count, loop_block, check_block)?;
+            .build_conditional_branch(count, loop_block, then_block)?;
 
         self.builder.position_at_end(then_block);
         Ok(())
@@ -5233,6 +5281,58 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                         "table.get.ptr",
                     )?
                 };
+                let set_null_block = self
+                    .ctx
+                    .insert_basic_block_after(self.last_block(), "set_null");
+                let memcpy_block = self.ctx.insert_basic_block_after(set_null_block, "memcpy");
+                let then_name = format!(
+                    "b{}{}",
+                    self.current().block_depth() - 1,
+                    self.last_frame_name()
+                );
+                let then_block = self.ctx.insert_basic_block_after(memcpy_block, &then_name);
+
+                let null = self.ctx.ptr_type(AddressSpace::default()).const_null();
+                let is_null =
+                    self.builder
+                        .build_int_compare(IntPredicate::EQ, val.ptr, null, "is_null")?;
+                self.builder
+                    .build_conditional_branch(is_null, set_null_block, memcpy_block)?;
+                // null block
+                self.builder.position_at_end(set_null_block);
+                let native_call_ptr = self.builder.build_struct_gep(
+                    self.vmctx.funcref,
+                    table_item_ptr,
+                    VMFUNCREF_NATIVE_CALL,
+                    "native_call.ptr",
+                )?;
+                self.builder.build_store(native_call_ptr, null)?;
+                let vmctx_ptr = self.builder.build_struct_gep(
+                    self.vmctx.funcref,
+                    table_item_ptr,
+                    VMFUNCREF_VMCTX,
+                    "vmctx.ptr",
+                )?;
+                self.builder.build_store(vmctx_ptr, null)?;
+                let type_index_ptr = self.builder.build_struct_gep(
+                    self.vmctx.funcref,
+                    table_item_ptr,
+                    VMFUNCREF_TYPE_INDEX,
+                    "type_index.ptr",
+                )?;
+                let u32max = self.ctx.i32_type().const_int(u32::MAX as u64, false);
+                self.builder.build_store(type_index_ptr, u32max)?;
+                let caller_ptr = self.builder.build_struct_gep(
+                    self.vmctx.funcref,
+                    table_item_ptr,
+                    VMFUNCREF_CALLER,
+                    "caller.ptr",
+                )?;
+                self.builder.build_store(caller_ptr, null)?;
+                self.builder.build_unconditional_branch(then_block)?;
+
+                // memcpy block
+                self.builder.position_at_end(memcpy_block);
                 self.builder.build_memcpy(
                     table_item_ptr,
                     self.vmctx.cgopt.pointer_width.align(),
@@ -5242,6 +5342,10 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                         .i32_type()
                         .const_int(self.vmctx.cgopt.pointer_width.funcref_size() as _, false),
                 )?;
+                self.builder.build_unconditional_branch(then_block)?;
+
+                self.builder.position_at_end(then_block);
+                self.append_basic_block_to_frame(then_block);
             }
             RefType::EXTERNREF => {
                 let table_item_ptr = unsafe {

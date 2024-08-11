@@ -17,6 +17,7 @@ use crate::{
 pub(crate) const VMFUNCREF_NATIVE_CALL: u32 = 0;
 pub(crate) const VMFUNCREF_VMCTX: u32 = 1;
 pub(crate) const VMFUNCREF_TYPE_INDEX: u32 = 2;
+pub(crate) const VMFUNCREF_CALLER: u32 = 3;
 pub(crate) const VMARRAY_CALL_CONTEXT_TRAMPOLINE: u32 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

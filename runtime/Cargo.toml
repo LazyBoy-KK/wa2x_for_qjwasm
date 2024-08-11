@@ -9,6 +9,7 @@ license = "Apache-2.0 WITH LLVM-exception"
 [dependencies]
 cfg-if = '1.0'
 sptr = "0.3.2"
+no-panic = "0.1"
 
 # wasi
 getrandom = { version = "0.2", optional = true }
