@@ -136,6 +136,10 @@ pub struct AOTMemory {
     /// index of page_num in vmctx struct.
     /// type: u32 for wasm32.
     pub(crate) page_num: VmctxOffset,
+    /// index of maximum in vmctx struct.
+    /// type: u32 for wasm32.
+    /// Only when vis == Private
+    pub(crate) maximum: VmctxOffset,
     /// index of softmmu in vmctx struct.
     /// type: array of u32 or u64
     pub(crate) softmmu: VmctxOffset,

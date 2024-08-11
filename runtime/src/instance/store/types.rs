@@ -364,7 +364,6 @@ impl Clone for SharedMemory {
                 raw: VMMemoryInstance {
                     raw: VMRawMemoryInstance::Shared(new_raw),
                     initial: self.inner.raw.initial,
-                    maximum: self.inner.raw.maximum,
                 },
                 engine: self.inner.engine.clone(),
             }),
@@ -377,7 +376,7 @@ impl Debug for SharedMemory {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SharedMemory")
             .field("initial", &self.inner.raw.initial)
-            .field("maximum", &self.inner.raw.maximum)
+            .field("maximum", &self.inner.raw.maximum())
             .finish()
     }
 }
@@ -927,7 +926,9 @@ impl Instance {
                 let mem_vis = inner.offsets().memory.as_ref().unwrap().vis;
                 if mem_vis == VMMemoryVisibility::Private {
                     let memory = inner.get_memory().unwrap();
-                    Extern::Memory(Memory::from_raw(store, memory))
+                    let memory = memory.convert_to_import();
+                    let id = Memory::from_raw(store, memory);
+                    Extern::Memory(id)
                 } else if let Some(ext) = instance
                     .imports
                     .iter()

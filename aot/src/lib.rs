@@ -46,9 +46,9 @@ use inkwell::{
 pub use llvm_sys;
 use module::*;
 use wasmparser::{
-    BlockType, BrTable, DataKind, ElementKind, Export, ExternalKind, FuncType,
-    Global, GlobalType, HeapType, Ieee32, Ieee64, LocalsReader, MemArg, MemoryType, Operator,
-    OperatorsReader, Ordering, RefType, Table, TableType, ValType, VisitOperator,
+    BlockType, BrTable, DataKind, ElementKind, Export, ExternalKind, FuncType, Global, GlobalType,
+    HeapType, Ieee32, Ieee64, LocalsReader, MemArg, MemoryType, Operator, OperatorsReader,
+    Ordering, RefType, Table, TableType, ValType, VisitOperator,
 };
 
 #[derive(Debug, Default)]
@@ -562,6 +562,7 @@ impl<'ctx> ModuleContext<'ctx> {
         self.vmctx.memory = Some(AOTMemory {
             memory_base: VmctxOffset::undef(),
             page_num: VmctxOffset::undef(),
+            maximum: VmctxOffset::undef(),
             softmmu: VmctxOffset::undef(),
             vis,
         });
@@ -732,6 +733,10 @@ impl<'ctx> ModuleContext<'ctx> {
             mem.page_num = match mem.vis {
                 MemoryVisibility::Private => builder.add(i32_ty.into()),
                 _ => builder.add(ptr_ty.into()),
+            };
+            mem.maximum = match mem.vis {
+                MemoryVisibility::Private => builder.add(i32_ty.into()),
+                _ => VmctxOffset::undef(),
             };
         } else {
             log::warn!("warning: memory is not exsit");

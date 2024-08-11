@@ -227,6 +227,11 @@ impl VMOffsets {
             } else {
                 size.add_size::<usize>()
             };
+            mem.maximum_offset = if mem.vis == VMMemoryVisibility::Private {
+                size.add_size::<u32>()
+            } else {
+                u32::MAX
+            };
         }
         for g in &mut self.globals {
             match g {
@@ -499,6 +504,10 @@ pub struct VMMemory {
     /// offset of page_num in vmctx.
     /// type: u32 for wasm32.
     pub page_num: u32,
+    /// offset of maximum in vmctx.
+    /// type: u32 for wasm32.
+    /// only for private memory.
+    pub maximum_offset: u32,
     /// offset of softmmu in vmctx.
     /// type: array of u16 or u64.
     #[cfg(feature = "softmmu")]

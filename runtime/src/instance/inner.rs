@@ -272,15 +272,17 @@ impl InstanceInner {
         let base: *const u8 = unsafe { base_ptr.read() };
         let raw = match mem.vis {
             VMMemoryVisibility::Private => {
-                let page_num: *const u32 = unsafe { self.vmctx_plus_offset(mem.page_num) };
-                VMRawMemoryInstance::Defined(VMStoreMemoryInstance {
+                let page_num: *const VMMemoryInner =
+                    unsafe { self.vmctx_plus_offset(mem.page_num) };
+                VMRawMemoryInstance::Defined(VMStoredMemoryInstance {
                     base,
                     page_num: page_num.cast_mut(),
                 })
             }
             VMMemoryVisibility::Import => {
-                let page_num: *const *mut u32 = unsafe { self.vmctx_plus_offset(mem.page_num) };
-                VMRawMemoryInstance::Import(VMStoreMemoryInstance {
+                let page_num: *const *mut VMMemoryInner =
+                    unsafe { self.vmctx_plus_offset(mem.page_num) };
+                VMRawMemoryInstance::Import(VMStoredMemoryInstance {
                     base,
                     page_num: unsafe { page_num.read() },
                 })
@@ -292,13 +294,15 @@ impl InstanceInner {
                 let inner = unsafe { Arc::from_raw(inner) };
                 let inner_clone = Arc::clone(&inner);
                 let _ = Arc::into_raw(inner);
-                VMRawMemoryInstance::Shared(VMSharedMemoryInstance { base, inner: inner_clone })
+                VMRawMemoryInstance::Shared(VMSharedMemoryInstance {
+                    base,
+                    inner: inner_clone,
+                })
             }
         };
         Some(VMMemoryInstance {
             raw,
             initial: mem.initial,
-            maximum: mem.maximum,
         })
     }
 
@@ -420,27 +424,28 @@ impl InstanceInner {
             VMMemoryVisibility::Private => unreachable!(),
             VMMemoryVisibility::Import => {
                 let mem = match memory {
-                    VMRawMemoryInstance::Defined(mem) | VMRawMemoryInstance::Import(mem) => mem,
-                    VMRawMemoryInstance::Shared(_) => unreachable!(),
+                    VMRawMemoryInstance::Import(mem) => mem,
+                    _ => unreachable!(),
                 };
                 let base_ptr: *mut *const u8 =
                     unsafe { self.vmctx_plus_offset_mut(ty.memory_base) };
-                let page_num: *mut *mut u32 = unsafe { self.vmctx_plus_offset_mut(ty.page_num) };
+                let page_num: *mut *mut VMMemoryInner =
+                    unsafe { self.vmctx_plus_offset_mut(ty.page_num) };
                 base_ptr.write(mem.base);
                 page_num.write(mem.page_num)
             }
             VMMemoryVisibility::Shared => {
-                if let VMRawMemoryInstance::Shared(mem) = memory {
-                    let base_ptr: *mut *const u8 =
-                        unsafe { self.vmctx_plus_offset_mut(ty.memory_base) };
-                    let inner: *mut *const VMSharedMemoryInner =
-                        unsafe { self.vmctx_plus_offset_mut(ty.page_num) };
-                    base_ptr.write(mem.base);
-                    let inner_ptr = Arc::into_raw(mem.inner.clone());
-                    inner.write(inner_ptr)
-                } else {
-                    unreachable!()
-                }
+                let mem = match memory {
+                    VMRawMemoryInstance::Shared(mem) => mem,
+                    _ => unreachable!(),
+                };
+                let base_ptr: *mut *const u8 =
+                    unsafe { self.vmctx_plus_offset_mut(ty.memory_base) };
+                let inner: *mut *const VMSharedMemoryInner =
+                    unsafe { self.vmctx_plus_offset_mut(ty.page_num) };
+                base_ptr.write(mem.base);
+                let inner_ptr = Arc::into_raw(mem.inner.clone());
+                inner.write(inner_ptr)
             }
         }
     }
@@ -517,13 +522,17 @@ impl InstanceInner {
                     let base_ptr: *mut *mut u8 =
                         unsafe { self.vmctx_plus_offset_mut(mem.memory_base) };
                     let page_num: *mut u32 = unsafe { self.vmctx_plus_offset_mut(mem.page_num) };
+                    let maximum_ptr: *mut Option<NonZeroU32> =
+                        unsafe { self.vmctx_plus_offset_mut(mem.maximum_offset) };
                     base_ptr.write(base);
                     page_num.write(initial);
+                    maximum_ptr.write(mem.maximum);
                 }
                 VMMemoryVisibility::Shared => {
                     let initial = mem.initial;
+                    let maximum = mem.maximum;
                     let base = module.engine().setup_memory(initial)?;
-                    let inner = Arc::new(VMSharedMemoryInner::new(initial));
+                    let inner = Arc::new(VMSharedMemoryInner::new(initial, maximum));
                     let inner = Arc::into_raw(inner);
                     let base_ptr: *mut *mut u8 =
                         unsafe { self.vmctx_plus_offset_mut(mem.memory_base) };
@@ -880,9 +889,6 @@ pub struct VMMemoryInstance {
 
     /// Initial size of this memory, in wasm pages.
     pub initial: u32,
-
-    /// Optional maximum size of this memory, in wasm pages.
-    pub maximum: Option<NonZeroU32>,
 }
 
 impl VMMemoryInstance {
@@ -893,26 +899,25 @@ impl VMMemoryInstance {
         let raw = if ty.shared {
             VMRawMemoryInstance::Shared(VMSharedMemoryInstance {
                 base,
-                inner: Arc::new(VMSharedMemoryInner::new(initial)),
+                inner: Arc::new(VMSharedMemoryInner::new(initial, maximum)),
             })
         } else {
-            VMRawMemoryInstance::Import(VMStoreMemoryInstance {
+            VMRawMemoryInstance::Import(VMStoredMemoryInstance {
                 base,
-                page_num: Box::leak(Box::new(initial)),
+                page_num: Box::leak(Box::new(VMMemoryInner {
+                    page_num: initial,
+                    maximum: ty.maximum,
+                })),
             })
         };
-        Ok(Self {
-            raw,
-            initial,
-            maximum,
-        })
+        Ok(Self { raw, initial })
     }
 
     pub fn ty(&self) -> MemoryType {
         MemoryType {
             shared: matches!(self.raw, VMRawMemoryInstance::Shared(_)),
             initial: self.initial,
-            maximum: self.maximum,
+            maximum: self.maximum(),
         }
     }
 
@@ -922,11 +927,11 @@ impl VMMemoryInstance {
         if ty_shared != self_shared {
             return Err(Box::new(Error::IncompatibleImport));
         }
-        if self.initial < ty.initial {
+        if self.size() < ty.initial {
             return Err(Box::new(Error::IncompatibleImport));
         }
         if let Some(ty_max) = ty.maximum {
-            if let Some(self_max) = self.maximum {
+            if let Some(self_max) = self.maximum() {
                 if self_max > ty_max {
                     return Err(Box::new(Error::IncompatibleImport));
                 }
@@ -1006,7 +1011,8 @@ impl VMMemoryInstance {
     #[inline]
     pub fn data_ptr(&self) -> *mut u8 {
         match &self.raw {
-            VMRawMemoryInstance::Defined(d) | VMRawMemoryInstance::Import(d) => d.base.cast_mut(),
+            VMRawMemoryInstance::Defined(d) => d.base.cast_mut(),
+            VMRawMemoryInstance::Import(d) => d.base.cast_mut(),
             VMRawMemoryInstance::Shared(s) => s.base.cast_mut(),
         }
     }
@@ -1019,30 +1025,47 @@ impl VMMemoryInstance {
     #[inline]
     pub fn size(&self) -> u32 {
         match &self.raw {
-            VMRawMemoryInstance::Defined(d) | VMRawMemoryInstance::Import(d) => unsafe {
-                d.page_num.read()
-            },
+            VMRawMemoryInstance::Defined(d) => unsafe { &*d.page_num }.page_num,
+            VMRawMemoryInstance::Import(d) => unsafe { &*d.page_num }.page_num,
             VMRawMemoryInstance::Shared(s) => s.inner.page_num.load(Ordering::Acquire),
+        }
+    }
+
+    pub(crate) fn maximum(&self) -> Option<NonZeroU32> {
+        match &self.raw {
+            VMRawMemoryInstance::Defined(d) => unsafe { &*d.page_num }.maximum,
+            VMRawMemoryInstance::Import(d) => unsafe { &*d.page_num }.maximum,
+            VMRawMemoryInstance::Shared(s) => s.inner.maximum,
         }
     }
 
     pub unsafe fn set_page_num(&self, size: u32) {
         match &self.raw {
-            VMRawMemoryInstance::Defined(d) | VMRawMemoryInstance::Import(d) => unsafe {
-                d.page_num.write(size)
-            },
+            VMRawMemoryInstance::Defined(d) | VMRawMemoryInstance::Import(d) => {
+                (&mut *d.page_num).page_num = size;
+            }
             VMRawMemoryInstance::Shared(s) => s.inner.page_num.store(size, Ordering::Release),
         }
+    }
+
+    pub(super) fn convert_to_import(mut self) -> Self {
+        let mem = if let VMRawMemoryInstance::Defined(mem) = self.raw {
+            mem
+        } else {
+            return self;
+        };
+        self.raw = VMRawMemoryInstance::Import(mem);
+        self
     }
 
     pub unsafe fn drop_manually(&mut self, engine: &Engine) {
         match &self.raw {
             VMRawMemoryInstance::Defined(mem) => {
-                engine.drop_memory(mem.base.cast_mut(), mem.page_num.read())
+                engine.drop_memory(mem.base.cast_mut(), (&*mem.page_num).page_num);
             }
             VMRawMemoryInstance::Import(mem) => {
                 let page_num = Box::from_raw(mem.page_num);
-                engine.drop_memory(mem.base.cast_mut(), *page_num);
+                engine.drop_memory(mem.base.cast_mut(), page_num.page_num);
             }
             VMRawMemoryInstance::Shared(mem) => {}
         }
@@ -1087,11 +1110,11 @@ pub enum VMRawMemoryInstance {
     /// Memory Instance for defined memory
     ///
     /// The lifetime is associated to instance's vmctx.
-    Defined(VMStoreMemoryInstance),
+    Defined(VMStoredMemoryInstance),
     /// Memory Instance for import memory
     ///
     /// The lifetime is associated to the Store it belong to.
-    Import(VMStoreMemoryInstance),
+    Import(VMStoredMemoryInstance),
     /// Memory Instance for shared memory
     ///
     /// the lifetime is managed using atomic reference count on page_num
@@ -1102,8 +1125,9 @@ pub enum VMRawMemoryInstance {
 ///
 /// For defined memory, the lifetime is associated to instance's vmctx.
 /// For import memory, the lifetime is associated to the Store it belong to.
+/// It may create from another instance's memory or created by runtime.
 #[derive(Clone, Debug)]
-pub struct VMStoreMemoryInstance {
+pub struct VMStoredMemoryInstance {
     /// the base address of this memory
     ///
     /// it's a constant for each memory instance,
@@ -1111,7 +1135,16 @@ pub struct VMStoreMemoryInstance {
     pub base: *const u8,
 
     /// the pointer to the number of pages in this memory
-    pub page_num: *mut u32,
+    pub page_num: *mut VMMemoryInner,
+}
+
+#[repr(C)]
+pub struct VMMemoryInner {
+    /// the number of pages in this memory
+    pub page_num: u32,
+
+    /// Optional maximum size of this memory, in wasm pages.
+    pub maximum: Option<NonZeroU32>,
 }
 
 /// Memory Instance for shared memory
@@ -1145,6 +1178,10 @@ impl VMSharedMemoryInstance {
 pub struct VMSharedMemoryInner {
     /// the arc pointer to the number of pages in this memory
     pub page_num: AtomicU32,
+
+    /// Optional maximum size of this memory, in wasm pages.
+    pub maximum: Option<NonZeroU32>,
+
     /// map from address to wait queue
     pub wait: spin::Mutex<BTreeMap<usize, VecDeque<Task>>>,
 }
@@ -1160,14 +1197,16 @@ impl core::fmt::Debug for VMSharedMemoryInner {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("VMSharedMemoryInner")
             .field("page_num", &self.page_num.load(Ordering::SeqCst))
+            .field("maximum", &self.maximum)
             .finish()
     }
 }
 
 impl VMSharedMemoryInner {
-    fn new(initial: u32) -> Self {
+    fn new(initial: u32, maximum: Option<NonZeroU32>) -> Self {
         Self {
             page_num: AtomicU32::new(initial),
+            maximum,
             wait: spin::Mutex::new(BTreeMap::new()),
         }
     }

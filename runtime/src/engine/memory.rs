@@ -112,7 +112,7 @@ impl Engine {
             Some(new) => new,
             None => return Error::memory_overflow(),
         };
-        let max = if let Some(max) = memory.maximum {
+        let max = if let Some(max) = memory.maximum() {
             max.get().min(u16::MAX as u32)
         } else {
             u16::MAX as u32

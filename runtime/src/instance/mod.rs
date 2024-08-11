@@ -9,7 +9,7 @@ mod store;
 pub use inner::{
     InstanceInner, MemPtr, Ref, VMArrayCall, VMArrayCallContext, VMContext, VMFuncRef,
     VMGlobalInstance, VMMemoryInstance, VMRawMemoryInstance, VMRawTableInstance,
-    VMSharedMemoryInstance, VMStoreMemoryInstance, VMTableInstance, WaitResult,
+    VMSharedMemoryInstance, VMStoredMemoryInstance, VMTableInstance, WaitResult,
 };
 pub use send_sync_ptr::SendSyncPtr;
 pub use store::{

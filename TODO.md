@@ -2,7 +2,7 @@
 
 ## pass ratio of testsuite
 
-total pass tatio: 27825/28248 = 98.5%
+total pass tatio: 27831/28248 = 98.5%
 
 | item                        | pass | total | status                    |
 | --------------------------- | ---- | ----- | ------------------------- |
@@ -45,7 +45,7 @@ total pass tatio: 27825/28248 = 98.5%
 | i32.wast                    | 460  | 460   | pass                      |
 | i64.wast                    | 416  | 416   | pass                      |
 | if.wast                     | 241  | 241   | pass                      |
-| imports.wast                | 180  | 186   | runtime check             |
+| imports.wast                | 186  | 186   | pass                      |
 | inline-module.wast          | 1    | 1     | pass                      |
 | int_exprs.wast              | 108  | 108   | pass                      |
 | int_literals.wast           | 51   | 51    | pass                      |
@@ -209,100 +209,6 @@ nan canonical in {f32, f64}.{min ,max}
 * ref_func.wast: not implement
 * table_get.wast: need stable address 
 * table_grow.wast: indirect table is broken after grow
-
-### imports.wast memory maximum limit error
-
-```
-(module
-  (import "spectest" "memory" (memory 0 3))  ;; actual has max size 2
-  (func (export "grow") (param i32) (result i32) (memory.grow (local.get 0)))
-)
-(assert_return (invoke "grow" (i32.const 0)) (i32.const 1))
-(assert_return (invoke "grow" (i32.const 1)) (i32.const 1))
-(assert_return (invoke "grow" (i32.const 0)) (i32.const 2))
-(assert_return (invoke "grow" (i32.const 1)) (i32.const -1))
-(assert_return (invoke "grow" (i32.const 0)) (i32.const 2))
-
-(module $Mgm
-  (memory (export "memory") 1) ;; initial size is 1
-  (func (export "grow") (result i32) (memory.grow (i32.const 1)))
-)
-(register "grown-memory" $Mgm)
-(assert_return (invoke $Mgm "grow") (i32.const 1)) ;; now size is 2
-(module $Mgim1
-  ;; imported memory limits should match, because external memory size is 2 now
-  (memory (export "memory") (import "grown-memory" "memory") 2) 
-  (func (export "grow") (result i32) (memory.grow (i32.const 1)))
-)
-(register "grown-imported-memory" $Mgim1)
-(assert_return (invoke $Mgim1 "grow") (i32.const 2)) ;; now size is 3
-(module $Mgim2
-  ;; imported memory limits should match, because external memory size is 3 now
-  (import "grown-imported-memory" "memory" (memory 3))
-  (func (export "size") (result i32) (memory.size))
-)
-(assert_return (invoke $Mgim2 "size") (i32.const 3))
-```
-
-```
-assert_return failed in imports.wast 578:2
-
-Caused by:
-    expected value -1, found 2 (0xffffffff != 0x2)
-
-Location:
-    testsuite/src/interpreter.rs:476:17
-```
-
-```
-assert_return failed in imports.wast 579:2
-
-Caused by:
-    expected value 2, found 3 (0x2 != 0x3)
-
-Location:
-    testsuite/src/interpreter.rs:476:17
-```
-
-```
-instantiate module failed in imports.wast 587:2
-
-Caused by:
-    incompatible import type
-
-Location:
-    testsuite/src/interpreter.rs:47:24
-```
-
-```
-assert_return failed in imports.wast 593:2
-
-Caused by:
-    no exported function Mgim1.grow
-
-Location:
-    testsuite/src/interpreter.rs:116:32
-```
-
-```
-instantiate module failed in imports.wast 594:2
-
-Caused by:
-    unknown import
-
-Location:
-    testsuite/src/interpreter.rs:47:24
-```
-
-```
-assert_return failed in imports.wast 599:2
-
-Caused by:
-    no exported function Mgim2.size
-
-Location:
-    testsuite/src/interpreter.rs:116:32
-```
 
 ### linking.wast use-after-free
 

@@ -61,6 +61,7 @@ impl Metadata {
                             self.offsets.memory = Some(VMMemory {
                                 memory_base: 0,
                                 page_num: 0,
+                                maximum_offset: 0,
                                 #[cfg(feature = "softmmu")]
                                 softmmu: 0,
                                 vis,
@@ -181,6 +182,7 @@ impl Metadata {
                     self.offsets.memory = Some(VMMemory {
                         memory_base: 0,
                         page_num: 0,
+                        maximum_offset: 0,
                         #[cfg(feature = "softmmu")]
                         softmmu: 0,
                         vis,
