@@ -77,7 +77,7 @@ impl ExternRef {
         // workaround for lifetime issue
         unsafe {
             let r: *const StoredExternRef = &store[self.0];
-            (&*r).data()
+            (*r).data()
         }
     }
 }

@@ -474,7 +474,7 @@ fn map_wast_arg_core_to_runtime_val(arg: WastArgCore, store: &mut Store<()>) -> 
         WastArgCore::V128(x) => Val::V128(V128::from_le_bytes(x.to_le_bytes())),
         WastArgCore::RefNull(ty) => convert_heap_ty(ty),
         WastArgCore::RefExtern(x) => Val::ExternRef(Some(ExternRef::new(store, x))),
-        WastArgCore::RefHost(x) => todo!("anyref is obsolete"),
+        WastArgCore::RefHost(_) => todo!("anyref is obsolete"),
     }
 }
 
@@ -651,23 +651,46 @@ fn check_f32(val: &Val, answer: &NanPattern<F32>) -> Result<()> {
             let canonical: u32 = 0x7fc00000;
             let mask: u32 = (!0u32) >> 1;
             if (val & mask) != canonical {
-                bail!("expected f32 canonical nan, found {}", f32::from_bits(val));
+                bail!(
+                    "expected f32 canonical nan ({:#010x}), found {} ({:#010x})",
+                    canonical,
+                    f32::from_bits(val),
+                    val
+                );
             }
         }
         NanPattern::ArithmeticNan => {
             // 0111 1111 1100 0000 ...
             // exp = ~0 && payload >= canonical_payload
             let canonical: u32 = 0x7fc00000;
+            let msb: u32 = 0x0040_0000;
+            let nan: u32 = 0x7f80_0000;
             if (val & canonical) != canonical {
-                bail!("expected f32 arithmetic nan, founc {}", f32::from_bits(val));
+                if ((val & nan) == nan) && (val & msb) == 0 {
+                    bail!(
+                        "expected f32 arithmetic nan ({:>10}), founc {} ({:010x}), not quite NAN",
+                        "0x7fc*****",
+                        f32::from_bits(val),
+                        val
+                    );
+                } else {
+                    bail!(
+                        "expected f32 arithmetic nan ({:>10}), founc {} ({:010x})",
+                        "0x7fc*****",
+                        f32::from_bits(val),
+                        val
+                    );
+                }
             }
         }
         NanPattern::Value(x) => {
             if val != x.bits {
                 bail!(
-                    "expected f32 value {}, found {}",
+                    "expected f32 value {} ({:#010x}), found {} ({:#010x})",
                     f32::from_bits(x.bits),
-                    f32::from_bits(val)
+                    x.bits,
+                    f32::from_bits(val),
+                    val
                 );
             }
         }
@@ -686,23 +709,46 @@ fn check_f64(val: &Val, answer: &NanPattern<F64>) -> Result<()> {
             let canonical: u64 = 0x7ff8_0000_0000_0000;
             let mask: u64 = (!0u64) >> 1;
             if (val & mask) != canonical {
-                bail!("expected f64 canonical nan, found {}", f64::from_bits(val));
+                bail!(
+                    "expected f64 canonical nan ({:#018x}), found {} ({:#018x})",
+                    canonical,
+                    f64::from_bits(val),
+                    val
+                );
             }
         }
         NanPattern::ArithmeticNan => {
             // 0111 1111 1111 1000 ...
             // exp = ~0 && payload >= canonical_payload
             let canonical: u64 = 0x7ff8_0000_0000_0000;
+            let nan: u64 = 0x7ff0_0000_0000_0000;
+            let msb: u64 = 0x0008_0000_0000_0000;
             if (val & canonical) != canonical {
-                bail!("expected f64 arithmetic nan, founc {}", f64::from_bits(val));
+                if ((val & nan) == nan) && (val & msb) == 0 {
+                    bail!(
+                        "expected f32 arithmetic nan ({:>10}), founc {} ({:010x}), not quite NAN",
+                        "0x7fc*****",
+                        f64::from_bits(val),
+                        val
+                    );
+                } else {
+                    bail!(
+                        "expected f64 arithmetic nan ({:>10}), founc {} ({:010x})",
+                        "0x7ff8************",
+                        f64::from_bits(val),
+                        val
+                    );
+                }
             }
         }
         NanPattern::Value(x) => {
             if val != x.bits {
                 bail!(
-                    "expected f64 value {}, found {}",
+                    "expected f64 value {} ({:010x}), found {} ({:010x})",
                     f64::from_bits(x.bits),
-                    f64::from_bits(val)
+                    x.bits,
+                    f64::from_bits(val),
+                    val
                 );
             }
         }

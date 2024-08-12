@@ -8,7 +8,7 @@ use crate::{builtin::TrapEnum, Error, Result, VMContext};
 
 #[cfg(all(feature = "std", any(target_pointer_width = "64", feature = "softmmu")))]
 thread_local! {
-    static CUR_INST: Cell<Option<*mut VMContext>> = Cell::new(None);
+    static CUR_INST: Cell<Option<*mut VMContext>> = const { Cell::new(None) };
 }
 
 fn map_err(e: Box<dyn Any + Send>) -> Box<Error> {
@@ -168,7 +168,7 @@ pub fn init() {
     ))]
     {
         static INIT: std::sync::Once = std::sync::Once::new();
-        INIT.call_once(|| init_signal_handler())
+        INIT.call_once(init_signal_handler)
     }
     #[cfg(all(feature = "unwinding", feature = "elf_loader"))]
     {

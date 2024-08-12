@@ -161,7 +161,7 @@ pub enum Val {
 }
 
 impl Val {
-    pub fn to_frame_value<'ctx>(&self, ctx: &'ctx LLVMContext) -> FrameValue<'ctx> {
+    pub fn as_frame_value<'ctx>(&self, ctx: &'ctx LLVMContext) -> FrameValue<'ctx> {
         match self {
             Val::I32(i) => FrameValue::I32(ctx.i32_type().const_int(*i as _, false)),
             Val::I64(i) => FrameValue::I64(ctx.i64_type().const_int(*i as _, false)),

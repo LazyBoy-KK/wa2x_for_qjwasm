@@ -255,7 +255,7 @@ impl<'ctx> FunctionContext<'ctx> {
         self.frames.get_mut(frame).unwrap().as_block_mut()
     }
 
-    pub fn get_block_frame_ty<'a>(&'a self, depth: u32) -> Result<&'a FuncType> {
+    pub fn get_block_frame_ty(&self, depth: u32) -> Result<&FuncType> {
         Ok(&self.get_block_frame(depth)?.ty)
     }
 
@@ -354,7 +354,7 @@ impl<'ctx> FunctionContext<'ctx> {
     pub fn enter_else(&mut self) -> Result<BasicBlock<'ctx>> {
         let frame = self.get_block_frame_mut(0)?;
         let if_inst = std::mem::replace(&mut frame.inst, BlockInstType::Else { results: vec![] });
-        let if_blocks = std::mem::replace(&mut frame.blocks, vec![]);
+        let if_blocks = std::mem::take(&mut frame.blocks);
         let if_block = if_blocks.last().unwrap().to_owned();
         let if_unreachable = std::mem::replace(&mut frame.unreachable, false);
         let BlockInstType::If {
@@ -397,7 +397,7 @@ impl<'ctx> FunctionContext<'ctx> {
                 if !is_unreachable {
                     ensure!(self.frames.is_empty(), "frame is not balanced");
                     Self::add_frames_to_phi_incoming(
-                        &results,
+                        results,
                         &frame_results,
                         frame.ty.results(),
                         block,
@@ -421,7 +421,7 @@ impl<'ctx> FunctionContext<'ctx> {
             BlockInstType::Block { results } | BlockInstType::Else { results } => {
                 if !is_unreachable {
                     Self::add_frames_to_phi_incoming(
-                        &results,
+                        results,
                         &frame_results,
                         frame.ty.results(),
                         block,
@@ -443,18 +443,13 @@ impl<'ctx> FunctionContext<'ctx> {
                 ensure!(params.len() == results.len(), "frame is not balanced");
                 if !is_unreachable {
                     Self::add_frames_to_phi_incoming(
-                        &results,
+                        results,
                         &frame_results,
                         frame.ty.results(),
                         block,
                     )?;
                 }
-                Self::add_frames_to_phi_incoming(
-                    &results,
-                    &params,
-                    frame.ty.results(),
-                    *else_block,
-                )?;
+                Self::add_frames_to_phi_incoming(results, params, frame.ty.results(), *else_block)?;
                 let result_ty = frame.ty.results();
                 ensure!(result_ty.len() == results.len(), "frame is not balanced");
                 for i in 0..results.len() {
@@ -494,17 +489,14 @@ impl UnreachableCodeVisitor {
         }
     }
 
-    fn handle_operator<'ctx>(
-        &mut self,
-        op: Operator<'ctx>,
-    ) -> Result<Option<UnreachableBlockTerminator>> {
+    fn handle_operator(&mut self, op: Operator) -> Result<Option<UnreachableBlockTerminator>> {
         match op {
             Operator::Block { .. } => self.frame_stack.push(UnreachableBlock::Block),
             Operator::Loop { .. } => self.frame_stack.push(UnreachableBlock::Loop),
             Operator::If { .. } => self.frame_stack.push(UnreachableBlock::If),
             Operator::Else => {
                 let ifb = self.frame_stack.pop();
-                if ifb == None {
+                if ifb.is_none() {
                     return Ok(Some(UnreachableBlockTerminator::Else));
                 } else if ifb == Some(UnreachableBlock::If) {
                     self.frame_stack.push(UnreachableBlock::Else)
@@ -514,7 +506,7 @@ impl UnreachableCodeVisitor {
             }
             Operator::End => {
                 let block = self.frame_stack.pop();
-                if block == None {
+                if block.is_none() {
                     return Ok(Some(UnreachableBlockTerminator::End));
                 }
             }

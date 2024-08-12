@@ -252,11 +252,8 @@ impl Metadata {
             Payload::ExportSection(exports) => {
                 for export in exports {
                     let export = export.context(BinarySnafu)?;
-                    match export.kind {
-                        ExternalKind::Table => {
-                            self.offsets.tables[export.index as usize].indirect = true
-                        }
-                        _ => {}
+                    if export.kind == ExternalKind::Table {
+                        self.offsets.tables[export.index as usize].indirect = true
                     }
                     self.export2idx
                         .insert(export.name, self.exports.len() as u32);

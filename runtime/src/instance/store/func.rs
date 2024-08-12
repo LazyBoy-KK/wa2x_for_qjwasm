@@ -39,9 +39,8 @@ impl StoredFuncRef {
         }
     }
     pub(crate) fn drop_manually(&mut self) {
-        match self {
-            Self::Wasm(func) => func.drop_manually(),
-            _ => {}
+        if let Self::Wasm(func) = self {
+            func.drop_manually()
         }
     }
 }
@@ -51,10 +50,11 @@ impl VMFuncRef {
     /// Please note this function only accept function from wasm (StoredFuncRef::Wasm) (exported or from Table.get)
     /// Host function must be imported into a instance, and can't set into a table value via this function
     /// See: https://github.com/WebAssembly/design/issues/1408
+    // TODO:
     pub(crate) fn from_func(store: &mut StoreArena, func: Func) -> Result<Self> {
         let func = &store[func.0];
         match func {
-            StoredFuncRef::Wasm(f) => Ok(f.clone()),
+            StoredFuncRef::Wasm(f) => Ok(*f),
             _ => Error::type_mismatch(),
         }
     }
@@ -84,7 +84,7 @@ impl Func {
             Func::new_unchecked(store, ty1, move |mut caller, values| {
                 let mut buf = Vec::with_capacity(params_len + results_len);
                 let mut valraws = values.iter();
-                for ty in ty.params().into_iter() {
+                for ty in ty.params().iter() {
                     match ty {
                         ValType::V128 => {
                             let low = valraws.next().unwrap().v128half;
@@ -101,7 +101,7 @@ impl Func {
                 func(caller.sub_caller(), params, results)?;
                 let mut results = results.iter();
                 let mut valraws = values.iter_mut();
-                for ty in ty.results().into_iter() {
+                for ty in ty.results().iter() {
                     let res = results.next().unwrap();
                     if res.ty() != *ty {
                         return Error::type_mismatch();
@@ -136,12 +136,13 @@ impl Func {
         };
         let array_call: Box<ArrayCall> = Box::new(func);
 
-        unsafe extern "C-unwind" fn array_call_trampoline<T>(
+        unsafe extern "C-unwind" fn array_call_trampoline(
             func: *mut VMArrayCallContext,
             params: *mut ValRaw,
         ) {
             let func = VMArrayCall::from_vmctx(func).as_ref().unwrap();
-            let array_call = core::mem::transmute::<_, &ArrayCall>(func.array_call);
+            let array_call =
+                core::mem::transmute::<&(dyn Any + Send + Sync), &ArrayCall>(func.array_call);
             let vmctx = func.ctx.vmctx;
             if let Err(e) = array_call(vmctx, params) {
                 crate::panic_any(e)
@@ -150,7 +151,7 @@ impl Func {
 
         let func = StoredFuncRef::HostArrayCall {
             array_call,
-            trampoline: array_call_trampoline::<T>,
+            trampoline: array_call_trampoline,
             ty,
         };
         Self::from_raw(&mut store.as_context_mut().0.arena, func)
@@ -196,7 +197,7 @@ impl Func {
         if params.len() != ty.params().len() || results.len() != ty.results().len() {
             return Err(Box::new(Error::TypeMismatch));
         }
-        for (val, t) in params.into_iter().zip(ty.params()) {
+        for (val, t) in params.iter().zip(ty.params()) {
             if val.ty() != *t {
                 return Err(Box::new(Error::TypeMismatch));
             }

@@ -101,9 +101,7 @@ impl<T> Linker<T> {
     fn import_key(&mut self, module: &str, name: Option<&str>) -> ImportKey {
         ImportKey {
             module: self.intern_str(module),
-            name: name
-                .map(|name| self.intern_str(name))
-                .unwrap_or(u32::max_value()),
+            name: name.map(|name| self.intern_str(name)).unwrap_or(u32::MAX),
         }
     }
 

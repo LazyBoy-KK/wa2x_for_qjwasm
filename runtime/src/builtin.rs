@@ -101,15 +101,14 @@ pub unsafe extern "C-unwind" fn wa2x_type_check(
     if ref_type.type_index == u32::MAX {
         crate::panic_any(TrapCode(TrapEnum::IndirectCallToNull as i32))
     }
-    let mismatch;
-    if !ref_type.is_null() {
-        mismatch = InstanceInner::from_vmctx(vmctx, |inst| {
+    let mismatch = if !ref_type.is_null() {
+        InstanceInner::from_vmctx(vmctx, |inst| {
             let real_type = &inst.module.metadata().func_types[type_index as usize];
             ref_type.ty() != real_type
-        });
+        })
     } else {
-        mismatch = true
-    }
+        true
+    };
     if mismatch {
         crate::panic_any(TrapCode(TrapEnum::BadSignature as i32))
     }
@@ -200,7 +199,7 @@ pub unsafe extern "C-unwind" fn wa2x_table_grow(
         res
     });
     match res {
-        Ok(res) => res as u32,
+        Ok(res) => res,
         Err(e) => {
             if matches!(e.as_ref(), crate::Error::TableOverflow) {
                 u32::MAX

@@ -20,9 +20,5 @@ fn llvm_config() -> Vec<String> {
         .output()
         .unwrap();
     let output = String::from_utf8(output.stdout).unwrap();
-    output
-        .split_whitespace()
-        .into_iter()
-        .map(ToOwned::to_owned)
-        .collect()
+    output.split_whitespace().map(ToOwned::to_owned).collect()
 }

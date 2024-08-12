@@ -5,6 +5,7 @@
 use alloc::borrow::ToOwned;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::any::Any;
 use core::sync::atomic::AtomicU64;
 use core::time::Duration;
 use core::{cell::UnsafeCell, mem::size_of, ptr::NonNull};
@@ -337,7 +338,7 @@ impl Memory {
     pub fn grow(&self, mut store: impl AsContextMut, delta: u32) -> Result<u32> {
         let store = store.as_context_mut();
         let engine = &store.0.engine;
-        unsafe { store.0.arena[self.0].grow(&engine, delta) }
+        unsafe { store.0.arena[self.0].grow(engine, delta) }
     }
 }
 
@@ -623,7 +624,7 @@ impl Table {
         src_table.0.assert_belong_to(arena);
         let tables = VMTableInstance::list_mut(arena);
         if dst_table.0 == src_table.0 {
-            return Err(Box::new(Error::InvalidValue));
+            Err(Box::new(Error::InvalidValue))
         } else {
             let [dst, src] = unsafe {
                 tables.get_many_unchecked_mut([dst_table.0.index(), src_table.0.index()])
@@ -680,8 +681,8 @@ impl Instance {
         let mut store = store.as_context_mut();
         let instance = Self::new_inner(&mut store.0.arena, module, imports)?;
         let host = HostState {
-            store: store.as_context_mut().as_raw(),
-            id: instance.clone(),
+            store: store.as_context_mut().into_raw(),
+            id: instance,
         };
         store[instance.0].as_mut().set_host_state(Box::new(host));
         unsafe { store[instance.0].as_mut().start()? };
@@ -690,7 +691,7 @@ impl Instance {
 
     fn new_inner(store: &mut StoreArena, module: &Module, imports: &[Extern]) -> Result<Instance> {
         let mut raw_instance = InstanceInner::new(module.to_owned());
-        match unsafe { Self::init(store, &imports, raw_instance, true) } {
+        match unsafe { Self::init(store, imports, raw_instance, true) } {
             Ok(handle) => Ok(Instance(store.insert(handle))),
             Err(e) => {
                 unsafe {
@@ -753,7 +754,7 @@ impl Instance {
                     let func = &store[func.0];
                     let func = match func {
                         StoredFuncRef::Wasm(func) => {
-                            let mut func = func.clone();
+                            let mut func = *func;
                             let ty = func.ty();
                             if type_check {
                                 module.type_check(ty, import_ty.type_index)?;
@@ -792,7 +793,11 @@ impl Instance {
                                 vmctx: inst.vmctx(),
                             };
                             let array_call = array_call.as_ref();
-                            let array_call = core::mem::transmute(array_call);
+                            type ArrayCall = dyn Fn(*mut VMContext, *mut ValRaw) -> Result<()>;
+                            let array_call = core::mem::transmute::<
+                                &ArrayCall,
+                                &(dyn Any + Send + Sync),
+                            >(array_call);
                             let call = VMArrayCall::new(array_call, ctx);
                             let vmctx = call.into_vmctx();
                             let trampoline = module.metadata().trampoline.w2a

@@ -114,6 +114,7 @@ impl InstanceInner {
         }
     }
 
+    /// # Safety
     /// The pointer must valid and alloced by `InstanceInner::new`
     /// User should call `drop_manually` if `init_vmctx` is called
     pub unsafe fn dealloc(instance: *mut Self) {
@@ -127,7 +128,7 @@ impl InstanceInner {
 
     /// create instance in given address
     ///
-    /// # Unsafety
+    /// # Safety
     /// this pointer must be valid and have the same layout from
     /// Self::alloc_layout
     ///
@@ -154,7 +155,7 @@ impl InstanceInner {
     /// temporary version of the `Instance` pointer with a constrained lifetime
     /// to the closure to ensure it doesn't accidentally escape.
     ///
-    /// # Unsafety
+    /// # Safety
     ///
     /// Callers must validate that the `vmctx` pointer is a valid allocation
     /// and that it's valid to acquire `&mut Instance` at this time. For example
@@ -241,7 +242,7 @@ impl InstanceInner {
 
     #[inline]
     pub fn offsets(&self) -> &VMOffsets {
-        &self.module.offsets()
+        self.module.offsets()
     }
 
     #[inline]
@@ -366,7 +367,7 @@ impl InstanceInner {
                     })
                 }
             }
-            r @ _ => todo!("unsupported table type: {:?}", r),
+            r => todo!("unsupported table type: {:?}", r),
         };
         VMTableInstance {
             raw,
@@ -587,7 +588,7 @@ impl InstanceInner {
                         len_ptr.write(raw.len_cap);
                     }
                 }
-                r @ _ => todo!("unsupported table type: {:?}", r),
+                r => todo!("unsupported table type: {:?}", r),
             }
         }
         #[cfg(feature = "softmmu")]
@@ -1062,7 +1063,7 @@ impl VMMemoryInstance {
     pub unsafe fn set_page_num(&self, size: u32) {
         match &self.raw {
             VMRawMemoryInstance::Defined(d) | VMRawMemoryInstance::Import(d) => {
-                (&mut *d.page_num).page_num = size;
+                (*d.page_num).page_num = size;
             }
             VMRawMemoryInstance::Shared(s) => s.inner.page_num.store(size, Ordering::Release),
         }
@@ -1081,7 +1082,7 @@ impl VMMemoryInstance {
     pub unsafe fn drop_manually(&mut self, engine: &Engine) {
         match &self.raw {
             VMRawMemoryInstance::Defined(mem) => {
-                engine.drop_memory(mem.base.cast_mut(), (&*mem.page_num).page_num);
+                engine.drop_memory(mem.base.cast_mut(), (*mem.page_num).page_num);
             }
             VMRawMemoryInstance::Import(mem) => {
                 let page_num = Box::from_raw(mem.page_num);
@@ -1210,7 +1211,7 @@ pub struct VMSharedMemoryInner {
 pub struct Task {
     thread: Thread,
     /// whether woken up by other threads or timeout
-    notified: *const AtomicBool,
+    notified: SendSyncPtr<AtomicBool>,
 }
 
 impl core::fmt::Debug for VMSharedMemoryInner {
@@ -1243,7 +1244,7 @@ impl VMSharedMemoryInner {
         let (count, empty) = if let Some(queue) = wait.get_mut(&key) {
             let mut n = 0;
             while let Some(task) = queue.pop_front() {
-                unsafe { &*task.notified }.store(true, Ordering::Release);
+                unsafe { task.notified.as_ref() }.store(true, Ordering::Release);
                 task.thread.unpark();
                 n += 1;
                 if n == count {
@@ -1297,12 +1298,12 @@ impl VMSharedMemoryInner {
         if !equal() {
             return WaitResult::Mismatch;
         }
-        let notified = AtomicBool::new(false);
+        let mut notified = AtomicBool::new(false);
         {
-            let queue = wait.entry(addr).or_insert_with(VecDeque::new);
+            let queue = wait.entry(addr).or_default();
             let task = Task {
                 thread: std::thread::current(),
-                notified: &notified,
+                notified: SendSyncPtr::new(NonNull::new(&mut notified).unwrap()),
             };
             queue.push_back(task);
         }
@@ -1422,7 +1423,7 @@ impl VMFuncRef {
         if params.len() != ty.params().len() || results.len() != ty.results().len() {
             return Err(Box::new(Error::TypeMismatch));
         }
-        for (val, t) in params.into_iter().zip(ty.params()) {
+        for (val, t) in params.iter().zip(ty.params()) {
             if val.ty() != *t {
                 return Err(Box::new(Error::TypeMismatch));
             }
@@ -1472,7 +1473,7 @@ impl VMFuncRef {
 
         let mut result = results.iter_mut();
         let mut buf = buf.iter();
-        for ty in ty.results().into_iter() {
+        for ty in ty.results().iter() {
             match ty {
                 ValType::V128 => {
                     let low = buf.next().unwrap_unchecked().v128half;

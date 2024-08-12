@@ -346,7 +346,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 }
                 log::info!("Compile functions completed");
             }
-            p @ _ => todo!("unknown section: {:?}", p),
+            p => todo!("unknown section: {:?}", p),
         }
         Ok(())
     }

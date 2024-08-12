@@ -79,7 +79,7 @@ impl Engine {
         let no_flags = mman::ProtFlags::PROT_NONE;
         let rw_flags = mman::ProtFlags::PROT_READ | mman::ProtFlags::PROT_WRITE;
         let map_flags = mman::MapFlags::MAP_ANON | mman::MapFlags::MAP_PRIVATE;
-        let size = (initial as usize * PAGE_SIZE).try_into().unwrap();
+        let size = initial as usize * PAGE_SIZE;
         let mut addr = unsafe {
             mman::mmap_anonymous(None, MAX_MEM, no_flags, map_flags).context(ErrnoSnafu)
         }?;

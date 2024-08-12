@@ -86,6 +86,9 @@ pub struct CodeGenOptions {
     /// vmctx don't have dropmaps
     #[arg(long)]
     pub disable_dropmaps: bool,
+    /// Nan canonicalization mode
+    #[arg(long, value_enum, default_value_t)]
+    pub nan_canon_mode: NanCanonMode,
     /// enable reference types support
     /// include ref.func, table.get
     #[arg(long)]
@@ -105,6 +108,7 @@ pub struct ParsedCodeGenOptions {
     pub enable_fast_memops: bool,
     pub enable_dropcall: bool,
     pub disable_dropmaps: bool,
+    pub nan_canon_mode: NanCanonMode,
     pub enable_funcref: bool,
 }
 
@@ -121,6 +125,7 @@ impl From<ParsedCodeGenOptions> for CodeGenOptions {
             enable_fast_memops: value.enable_fast_memops,
             enable_dropcall: value.enable_dropcall,
             disable_dropmaps: value.disable_dropmaps,
+            nan_canon_mode: value.nan_canon_mode,
             enable_funcref: value.enable_funcref,
         }
     }
@@ -214,6 +219,19 @@ pub enum MemoryMode {
     Branch,
     /// check using SoftMMU
     SoftMMU,
+}
+
+#[derive(Debug, PartialEq, Eq, ValueEnum, Clone, Copy, Default)]
+pub enum NanCanonMode {
+    /// no canonicalization
+    No,
+    /// the MSB of the payload is set to 1 (quiet NaN in IEEE float 2008)
+    #[default]
+    MSB,
+    /// set the bits of payload except MSB to 0
+    /// for float32, the value is 0x7fc00000
+    /// for float64, the value is 0x7ff8000000000000
+    Full,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -400,12 +418,11 @@ impl CodeGenContext {
             enable_fast_memops: codegen_opt.enable_fast_memops,
             enable_dropcall: codegen_opt.enable_dropcall,
             disable_dropmaps: codegen_opt.disable_dropmaps,
+            nan_canon_mode: codegen_opt.nan_canon_mode,
             enable_funcref: codegen_opt.enable_funcref,
         };
-        if opt.pointer_width == PointerWidth::Bit32 {
-            if opt.memory_mode == MemoryMode::Hardware {
-                bail!("32bit CPU don't support hardware bround check")
-            }
+        if opt.pointer_width == PointerWidth::Bit32 && opt.memory_mode == MemoryMode::Hardware {
+            bail!("32bit CPU don't support hardware bround check")
         }
         Ok(Self {
             opt_level: compile_opt.level,
@@ -447,7 +464,7 @@ impl CodeGenContext {
         if wasmparser::Parser::is_component(buf) {
             bail!("WebAssembly component is WIP")
         } else if wasmparser::Parser::is_core_wasm(buf) {
-            let mut ctx = CoreWasmContext::new(&llvm_ctx, opt, module_name);
+            let mut ctx = CoreWasmContext::new(llvm_ctx, opt, module_name);
             ctx.parse_core_wasm_bytes(buf)?;
             let (module, metadata) = ctx.finish();
             Ok((module, metadata))
@@ -459,7 +476,7 @@ impl CodeGenContext {
     pub fn compile(&self, input: &Path, mut output: PathBuf) -> Result<()> {
         let ctx = inkwell::context::Context::create();
         log::debug!("Read {:?}", input);
-        let mut buf = std::fs::read(&input)?;
+        let mut buf = std::fs::read(input)?;
         let extension = self.format.extension(EnvOs::from(&self.triple));
         output.set_extension(extension);
         let filename = input

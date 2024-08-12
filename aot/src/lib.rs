@@ -17,6 +17,7 @@ mod module;
 mod utils;
 mod wasm;
 
+use driver::NanCanonMode;
 pub use driver::{
     CodeGenContext, CodeGenOptions, CompileOptions, EnvOs, Format, Linkage, MemoryMode,
     ParsedCodeGenOptions, PointerWidth, VMContextMode,
@@ -293,7 +294,7 @@ impl<'ctx> ModuleContext<'ctx> {
             self.vmctx.funcref,
             vm_func_ref,
             VMFUNCREF_VMCTX,
-            &format!("vmctx.ptr"),
+            "vmctx.ptr",
         )?;
         let vmctx = self
             .builder
@@ -627,7 +628,7 @@ impl<'ctx> ModuleContext<'ctx> {
         Ok(())
     }
 
-    pub(crate) fn create_import_table<'module>(&mut self, table: &TableType) -> Result<()> {
+    pub(crate) fn create_import_table(&mut self, table: &TableType) -> Result<()> {
         ensure!(
             self.vmctx.ty.is_opaque(),
             "can't change global after setup vmctx"
@@ -646,7 +647,7 @@ impl<'ctx> ModuleContext<'ctx> {
         Ok(())
     }
 
-    pub(crate) fn create_table<'module>(&mut self, table: &Table<'module>) -> Result<()> {
+    pub(crate) fn create_table(&mut self, table: &Table) -> Result<()> {
         ensure!(
             self.vmctx.ty.is_opaque(),
             "can't change global after setup vmctx"
@@ -666,7 +667,7 @@ impl<'ctx> ModuleContext<'ctx> {
         Ok(())
     }
 
-    pub fn setup_export<'module>(&mut self, export: &Export<'module>) -> Result<()> {
+    pub fn setup_export(&mut self, export: &Export) -> Result<()> {
         let index = export.index as usize;
         match export.kind {
             ExternalKind::Func => {}
@@ -997,7 +998,7 @@ impl<'ctx> ModuleContext<'ctx> {
         }
         params.extend(
             ty.params()
-                .into_iter()
+                .iter()
                 .map(|t| BasicMetadataTypeEnum::from(self.map_wasm_type(*t))),
         );
         if ty.results().len() > 1 {
@@ -1037,7 +1038,7 @@ impl<'ctx> ModuleContext<'ctx> {
         let return_block = self.ctx.append_basic_block(ptr, "return");
         self.builder.position_at_end(return_block);
         let mut results = Vec::with_capacity(ty.results().len());
-        for (i, phi_ty) in ty.results().into_iter().enumerate() {
+        for (i, phi_ty) in ty.results().iter().enumerate() {
             let phi = self
                 .builder
                 .build_phi(self.map_wasm_type(*phi_ty), &format!("result{i}"))?;
@@ -1393,11 +1394,11 @@ impl<'ctx> ModuleContext<'ctx> {
                 | BlockInstType::Else { results }
                 | BlockInstType::If { results, .. } => {
                     self.current()
-                        .add_phi_incoming(&results, ty.results(), incoming_block)?;
+                        .add_phi_incoming(results, ty.results(), incoming_block)?;
                 }
                 BlockInstType::Loop { params, .. } => {
                     self.current()
-                        .add_phi_incoming(&params, ty.params(), incoming_block)?;
+                        .add_phi_incoming(params, ty.params(), incoming_block)?;
                 }
             }
         }
@@ -1787,6 +1788,55 @@ impl<'ctx> ModuleContext<'ctx> {
         Ok(())
     }
 
+    fn check_float_nan_quite_bit(
+        &self,
+        val: FloatValue<'ctx>,
+        is_f64: bool,
+    ) -> Result<BasicValueEnum<'ctx>> {
+        if self.vmctx.cgopt.nan_canon_mode == NanCanonMode::No {
+            return Ok(val.into());
+        }
+        const NAN_BIT32_MSB: u64 = (std::f32::MANTISSA_DIGITS - 2) as u64;
+        const NAN_BIT64_MSB: u64 = (std::f64::MANTISSA_DIGITS - 2) as u64;
+        let (int_ty, float_ty, msb) = if is_f64 {
+            (self.ctx.i64_type(), self.ctx.f64_type(), NAN_BIT64_MSB)
+        } else {
+            (self.ctx.i32_type(), self.ctx.f32_type(), NAN_BIT32_MSB)
+        };
+        let intval = self
+            .builder
+            .build_bit_cast(val, int_ty, "float_to_int")?
+            .into_int_value();
+        let is_nan = self
+            .builder
+            .build_float_compare(FloatPredicate::UNO, val, val, "is_nan")?;
+
+        let new_intval = match self.vmctx.cgopt.nan_canon_mode {
+            NanCanonMode::Full => {
+                const CANON_F32_NAN: u32 = 0x7fc0_0000;
+                const CANON_F64_NAN: u64 = 0x7ff8_0000_0000_0000;
+                if is_f64 {
+                    int_ty.const_int(CANON_F64_NAN, false)
+                } else {
+                    int_ty.const_int(CANON_F32_NAN as u64, false)
+                }
+            }
+            NanCanonMode::MSB => {
+                let quiet_bit = int_ty.const_int(1 << msb, false);
+                self.builder
+                    .build_or(intval, quiet_bit, "float_set_quiet_bit")?
+            }
+            NanCanonMode::No => unreachable!(),
+        };
+        let new_float = self
+            .builder
+            .build_bit_cast(new_intval, float_ty, "int_to_float")?
+            .into_float_value();
+        Ok(self
+            .builder
+            .build_select(is_nan, new_float, val, "canon_nan")?)
+    }
+
     fn check_memalign(&mut self, ptr: IntValue<'ctx>, align: u8) -> Result<()> {
         let align = 2u32.pow(align as u32);
         let mask = self.ctx.i32_type().const_int(align as u64 - 1, false);
@@ -1809,7 +1859,7 @@ impl<'ctx> ModuleContext<'ctx> {
         sign: bool,
         atomic: bool,
     ) -> Result<()> {
-        let ptr = self.get_memory_ptr(&memarg, size, "load.ptr", atomic)?;
+        let ptr = self.get_memory_ptr(memarg, size, "load.ptr", atomic)?;
         let mut val = self.builder.build_load(ty, ptr, "load")?.into_int_value();
         let inst = self
             .last_block()
@@ -1864,7 +1914,7 @@ impl<'ctx> ModuleContext<'ctx> {
         if need_resize {
             val = self.builder.build_int_cast(val, ty, "store.cast")?;
         }
-        let ptr = self.get_memory_ptr(&memarg, size, "store.ptr", atomic)?;
+        let ptr = self.get_memory_ptr(memarg, size, "store.ptr", atomic)?;
         let inst = self.builder.build_store(ptr, val)?;
         inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
         if atomic {
@@ -2229,8 +2279,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             let name = format!("loop{}_param", self.block_depth());
             let param = ty.params();
             let frame_base = self.frame().len() - param.len();
-            for i in 0..param.len() {
-                let ty = param[i];
+            for (i, &ty) in param.iter().enumerate() {
                 let phi = self.builder.build_phi(self.map_wasm_type(ty), &name)?;
                 match &mut self.get_block_frame_mut(0)?.inst {
                     BlockInstType::Loop { params, .. } => params.push(phi),
@@ -2268,8 +2317,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             self.builder.position_at_end(end_block);
             let name = format!("if_else{}_result", self.block_depth());
             let results_ty = ty.results();
-            for i in 0..results_ty.len() {
-                let ty = results_ty[i];
+            for &ty in results_ty {
                 let phi = self.builder.build_phi(self.map_wasm_type(ty), &name)?;
                 match &mut self.get_block_frame_mut(0)?.inst {
                     BlockInstType::If { results, .. } => results.push(phi),
@@ -2696,7 +2744,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             .context("global.get")?
         {
             AOTGlobal::Const(g) => {
-                let val = g.to_frame_value(&self.ctx);
+                let val = g.as_frame_value(self.ctx);
                 self.frame_push(val);
             }
             AOTGlobal::Defined(g) => {
@@ -3744,6 +3792,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val2 = self.frame_pop().context("f32.add.rhs")?.get_f32()?;
         let val1 = self.frame_pop().context("f32.add.lhs")?.get_f32()?;
         let val = self.builder.build_float_add(val1, val2, "f32.add")?;
+        let val = self
+            .check_float_nan_quite_bit(val, false)?
+            .into_float_value();
         self.frame_push(FrameValue::F32(val));
         Ok(())
     }
@@ -3752,6 +3803,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val2 = self.frame_pop().context("f32.sub.rhs")?.get_f32()?;
         let val1 = self.frame_pop().context("f32.sub.lhs")?.get_f32()?;
         let val = self.builder.build_float_sub(val1, val2, "f32.sub")?;
+        let val = self
+            .check_float_nan_quite_bit(val, false)?
+            .into_float_value();
         self.frame_push(FrameValue::F32(val));
         Ok(())
     }
@@ -3760,6 +3814,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val2 = self.frame_pop().context("f32.mul.rhs")?.get_f32()?;
         let val1 = self.frame_pop().context("f32.mul.lhs")?.get_f32()?;
         let val = self.builder.build_float_mul(val1, val2, "f32.mul")?;
+        let val = self
+            .check_float_nan_quite_bit(val, false)?
+            .into_float_value();
         self.frame_push(FrameValue::F32(val));
         Ok(())
     }
@@ -3768,6 +3825,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val2 = self.frame_pop().context("f32.div.rhs")?.get_f32()?;
         let val1 = self.frame_pop().context("f32.div.lhs")?.get_f32()?;
         let val = self.builder.build_float_div(val1, val2, "f32.div")?;
+        let val = self
+            .check_float_nan_quite_bit(val, false)?
+            .into_float_value();
         self.frame_push(FrameValue::F32(val));
         Ok(())
     }
@@ -3785,7 +3845,11 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self
             .builder
             .build_call(min, &[val1.into(), val2.into()], "f32.min")?;
-        let val = val.try_as_basic_value().expect_left("non void func");
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_float_value();
+        let val = self.check_float_nan_quite_bit(val, false)?;
         self.frame_push(Self::basic_value_to_frame(val, ValType::F32)?);
         Ok(())
     }
@@ -3803,7 +3867,11 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self
             .builder
             .build_call(max, &[val1.into(), val2.into()], "f32.max")?;
-        let val = val.try_as_basic_value().expect_left("non void func");
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_float_value();
+        let val = self.check_float_nan_quite_bit(val, false)?;
         self.frame_push(Self::basic_value_to_frame(val, ValType::F32)?);
         Ok(())
     }
@@ -3929,6 +3997,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val2 = self.frame_pop().context("f64.add.lhs")?.get_f64()?;
         let val1 = self.frame_pop().context("f64.add.rhs")?.get_f64()?;
         let val = self.builder.build_float_add(val1, val2, "f64.add")?;
+        let val = self
+            .check_float_nan_quite_bit(val, true)?
+            .into_float_value();
         self.frame_push(FrameValue::F64(val));
         Ok(())
     }
@@ -3937,6 +4008,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val2 = self.frame_pop().context("f64.sub.lhs")?.get_f64()?;
         let val1 = self.frame_pop().context("f64.sub.rhs")?.get_f64()?;
         let val = self.builder.build_float_sub(val1, val2, "f64.sub")?;
+        let val = self
+            .check_float_nan_quite_bit(val, true)?
+            .into_float_value();
         self.frame_push(FrameValue::F64(val));
         Ok(())
     }
@@ -3945,6 +4019,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val2 = self.frame_pop().context("f64.mul.lhs")?.get_f64()?;
         let val1 = self.frame_pop().context("f64.mul.rhs")?.get_f64()?;
         let val = self.builder.build_float_mul(val1, val2, "f64.mul")?;
+        let val = self
+            .check_float_nan_quite_bit(val, true)?
+            .into_float_value();
         self.frame_push(FrameValue::F64(val));
         Ok(())
     }
@@ -3953,6 +4030,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val2 = self.frame_pop().context("f64.div.lhs")?.get_f64()?;
         let val1 = self.frame_pop().context("f64.div.rhs")?.get_f64()?;
         let val = self.builder.build_float_div(val1, val2, "f64.div")?;
+        let val = self
+            .check_float_nan_quite_bit(val, true)?
+            .into_float_value();
         self.frame_push(FrameValue::F64(val));
         Ok(())
     }
@@ -3970,7 +4050,11 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self
             .builder
             .build_call(min, &[val1.into(), val2.into()], "f64.min")?;
-        let val = val.try_as_basic_value().expect_left("non void func");
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_float_value();
+        let val = self.check_float_nan_quite_bit(val, true)?;
         self.frame_push(Self::basic_value_to_frame(val, ValType::F64)?);
         Ok(())
     }
@@ -3988,7 +4072,11 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self
             .builder
             .build_call(max, &[val1.into(), val2.into()], "f64.max")?;
-        let val = val.try_as_basic_value().expect_left("non void func");
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_float_value();
+        let val = self.check_float_nan_quite_bit(val, true)?;
         self.frame_push(Self::basic_value_to_frame(val, ValType::F64)?);
         Ok(())
     }

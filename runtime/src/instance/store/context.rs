@@ -45,7 +45,7 @@ pub trait AsContext {
     type Data;
 
     /// Returns the store context that this type provides access to.
-    fn as_context<'a>(&'a self) -> StoreContext<'a, Self::Data>;
+    fn as_context(&self) -> StoreContext<'_, Self::Data>;
 }
 
 /// A trait used to get exclusive mutable access to a [`Store`] in Wasmtime.
@@ -130,7 +130,7 @@ impl<T> AsContext for StoreContext<'_, T> {
 
     #[inline]
     fn as_context(&self) -> StoreContext<'_, T> {
-        StoreContext(&*self.0)
+        StoreContext(self.0)
     }
 }
 
@@ -253,7 +253,7 @@ impl<'a, T> StoreContextMut<'a, T> {
         &mut self.0.data
     }
 
-    pub(crate) fn as_raw(self) -> SendSyncPtr<u8> {
+    pub(crate) fn into_raw(self) -> SendSyncPtr<u8> {
         SendSyncPtr::new(NonNull::new(self.0 as *mut StoreInner<T> as *mut u8).unwrap())
     }
 }
@@ -276,7 +276,7 @@ impl<T> Caller<'_, T> {
             let host_state = instance.host_state::<HostState>().unwrap();
             f(Caller {
                 store: StoreContextMut(&mut *host_state.store.as_ptr().cast()),
-                caller: &instance,
+                caller: instance,
             })
         })
     }
@@ -290,8 +290,7 @@ impl<T> Caller<'_, T> {
 
     pub fn get_export(&mut self, name: &str) -> Option<Extern> {
         let state: &HostState = self.caller.host_state::<HostState>().unwrap();
-        let id = state.id.clone();
-        id.get_export(&mut self.store, name)
+        state.id.get_export(&mut self.store, name)
     }
 
     pub fn data(&self) -> &T {

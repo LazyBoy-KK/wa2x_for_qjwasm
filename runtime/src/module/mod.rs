@@ -149,6 +149,7 @@ pub enum Library {
 pub(crate) struct ModuleInner {
     engine: Engine,
     metadata: Metadata,
+    #[allow(unused)]
     library: Library,
 }
 

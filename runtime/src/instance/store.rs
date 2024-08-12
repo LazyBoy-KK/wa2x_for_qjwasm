@@ -153,11 +153,7 @@ pub struct Stored<T> {
 
 impl<T> Clone for Stored<T> {
     fn clone(&self) -> Self {
-        Self {
-            arena_id: self.arena_id,
-            index: self.index,
-            _maker: PhantomData,
-        }
+        *self
     }
 }
 impl<T> Copy for Stored<T> {}

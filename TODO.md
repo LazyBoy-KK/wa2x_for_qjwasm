@@ -2,7 +2,7 @@
 
 ## pass ratio of testsuite
 
-total pass tatio: 27881/28259 = 98.6%
+total pass tatio: 28177/28259 = 99.7%
 
 | item                        | pass | total | status                    |
 | --------------------------- | ---- | ----- | ------------------------- |
@@ -27,10 +27,10 @@ total pass tatio: 27881/28259 = 98.6%
 | elem.wast                   | 94   | 98    | todo: ref                 |
 | endianness.wast             | 69   | 69    | pass                      |
 | exports.wast                | 96   | 96    | pass                      |
-| f32.wast                    | 2370 | 2514  | todo: nan canonical       |
+| f32.wast                    | 2514 | 2514  | pass                      |
 | f32_bitwise.wast            | 364  | 364   | pass                      |
 | f32_cmp.wast                | 2407 | 2407  | pass                      |
-| f64.wast                    | 2370 | 2514  | todo: nan canonical       |
+| f64.wast                    | 2514 | 2514  | pass                      |
 | f64_bitwise.wast            | 364  | 364   | pass                      |
 | f64_cmp.wast                | 2407 | 2407  | pass                      |
 | fac.wast                    | 7    | 8     | todo: stackoverflow check |
@@ -88,7 +88,7 @@ total pass tatio: 27881/28259 = 98.6%
 | table_set.wast              | 26   | 26    | pass                      |
 | table_size.wast             | 39   | 39    | pass                      |
 | token.wast                  | 58   | 58    | pass                      |
-| traps.wast                  | 14   | 36    | DCE?                      |
+| traps.wast                  | 22   | 36    | DCE?                      |
 | type.wast                   | 3    | 3     | pass                      |
 | unreachable.wast            | 64   | 64    | pass                      |
 | unreached-invalid.wast      | 118  | 118   | pass                      |
@@ -146,10 +146,6 @@ Recursive function call
 ```
 
 * skip-stack-guard-page.wast
-
-### f32.wast/f64.wast
-
-nan canonical in {f32, f64}.{min ,max}
 
 ### Ref as value
 

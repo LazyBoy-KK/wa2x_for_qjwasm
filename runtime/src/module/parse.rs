@@ -229,7 +229,7 @@ impl Module {
                 }
             }
         }
-        return Error::unknown_format();
+        Error::unknown_format()
     }
 
     // accept aot file only

@@ -98,7 +98,7 @@ pub unsafe extern "C-unwind" fn args_get(
             argv.write(argv_buf_guest);
             let buf = std::slice::from_raw_parts_mut(argv_buf, arg.len());
             buf.copy_from_slice(arg.as_bytes());
-            argv_buf.offset(arg.len() as isize).write(0);
+            argv_buf.add(arg.len()).write(0);
             argv = argv.offset(1);
             argv_buf = argv_buf.offset(arg.len() as isize + 1);
             argv_buf_guest += arg.len() as u32 + 1;
@@ -241,11 +241,11 @@ pub unsafe extern "C-unwind" fn environ_get(
             env_ptr.write_unaligned(env_buf_guest);
             let buf = std::slice::from_raw_parts_mut(env_buf_ptr, k.len());
             buf.copy_from_slice(k.as_bytes());
-            env_buf_ptr.offset(k.len() as isize).write_unaligned(b'=');
+            env_buf_ptr.add(k.len()).write_unaligned(b'=');
             env_buf_ptr = env_buf_ptr.offset(k.len() as isize + 1);
             let buf = std::slice::from_raw_parts_mut(env_buf_ptr, v.len());
             buf.copy_from_slice(v.as_bytes());
-            env_buf_ptr.offset(v.len() as isize).write_unaligned(0);
+            env_buf_ptr.add(v.len()).write_unaligned(0);
             env_buf_ptr = env_buf_ptr.offset(v.len() as isize + 1);
             env_ptr = env_ptr.offset(1);
             env_buf_guest += (k.len() + v.len() + 2) as u32;
@@ -289,6 +289,6 @@ pub struct ProcExitCode(pub i32);
 
 #[no_mangle]
 #[export_name = "wasi_snapshot_preview1.proc_exit"]
-pub unsafe extern "C-unwind" fn proc_exit(_vmctx: *mut VMContext, code: i32) -> () {
+pub unsafe extern "C-unwind" fn proc_exit(_vmctx: *mut VMContext, code: i32) -> ! {
     crate::panic_any(ProcExitCode(code))
 }
