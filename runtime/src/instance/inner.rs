@@ -1519,10 +1519,12 @@ impl VMArrayCall {
             ctx,
         })
     }
+
     pub fn into_vmctx(self: Box<Self>) -> *mut VMContext {
         let ptr = Box::leak(self);
         (&mut ptr.ctx) as *mut VMArrayCallContext as *mut VMContext
     }
+
     pub unsafe fn from_vmctx(vmctx: *mut VMArrayCallContext) -> *mut VMArrayCall {
         let offset = offset_of!(VMArrayCall, ctx);
         vmctx.cast::<u8>().sub(offset).cast::<VMArrayCall>()
@@ -1862,6 +1864,7 @@ impl VMRawTableInstance {
     pub fn is_funcref(&self) -> bool {
         matches!(self, Self::FuncRefDirect(_) | Self::FuncRefIndirect(_))
     }
+
     pub(crate) fn ptr(&self) -> *mut u8 {
         match self {
             Self::FuncRefDirect(d) => d.ptr.cast(),
@@ -1870,6 +1873,7 @@ impl VMRawTableInstance {
             Self::ExternRefIndirect(i) => i.ptr.cast(),
         }
     }
+
     pub(crate) fn func_ptr(&self) -> *mut VMFuncRef {
         match self {
             Self::FuncRefDirect(d) => d.ptr,
@@ -1877,6 +1881,7 @@ impl VMRawTableInstance {
             Self::ExternRefDirect(_) | Self::ExternRefIndirect(_) => unreachable!(),
         }
     }
+
     pub(crate) fn externref_ptr(&self) -> *mut VMExternRef {
         match self {
             Self::ExternRefDirect(d) => d.ptr,
@@ -1884,6 +1889,7 @@ impl VMRawTableInstance {
             Self::FuncRefDirect(_) | Self::FuncRefIndirect(_) => unreachable!(),
         }
     }
+
     pub fn len(&self) -> u32 {
         match self {
             Self::FuncRefDirect(d) => d.len,
@@ -1932,6 +1938,7 @@ impl<T: TableItem> VMDirectTableInstance<T> {
             None
         }
     }
+
     pub fn set(&mut self, index: u32, val: T) -> Result<()> {
         if index < self.len {
             unsafe { self.ptr.add(index as usize).write(val) }

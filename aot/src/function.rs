@@ -3,7 +3,6 @@
 
 use std::{cell::OnceCell, fmt::Display};
 
-use crate::{ensure, ModuleContext};
 use color_eyre::eyre::{bail, Result};
 use inkwell::{
     basic_block::BasicBlock,
@@ -12,6 +11,8 @@ use inkwell::{
     },
 };
 use wasmparser::{FuncType, Operator, RefType, ValType, VisitOperator};
+
+use crate::{ensure, ModuleContext};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum FrameValue<'ctx> {

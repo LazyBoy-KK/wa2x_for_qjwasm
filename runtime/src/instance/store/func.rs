@@ -38,6 +38,7 @@ impl StoredFuncRef {
             Self::Wasm(func) => unsafe { func.ty().clone() },
         }
     }
+
     pub(crate) fn drop_manually(&mut self) {
         if let Self::Wasm(func) = self {
             func.drop_manually()

@@ -35,12 +35,12 @@ use inkwell::{
     intrinsics::Intrinsic,
     module::Module,
     types::{
-        BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, IntType, PointerType, StructType,
-        VectorType,
+        BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType, IntType, PointerType,
+        StructType, VectorType,
     },
     values::{
-        BasicMetadataValueEnum, BasicValueEnum, FloatValue, FunctionValue, IntValue, PointerValue,
-        VectorValue,
+        BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatMathValue, FloatValue,
+        FunctionValue, IntValue, PointerValue, VectorValue,
     },
     AddressSpace, AtomicOrdering, AtomicRMWBinOp, FloatPredicate, IntPredicate,
 };
@@ -1270,13 +1270,13 @@ impl<'ctx> ModuleContext<'ctx> {
             self.visit_memory_init(*data_index, *memory_index)?;
             ensure!(self.current().frames.len() == 1)
         }
-        for (elem_index, _, _, _) in elem_inits {
+        for (elem_index, ..) in elem_inits {
             self.visit_elem_drop(elem_index)?;
         }
         for elem_index in elem_declare {
             self.visit_elem_drop(elem_index)?;
         }
-        for (data_index, _, _, _) in data_inits {
+        for (data_index, ..) in data_inits {
             self.visit_data_drop(data_index)?;
         }
         self.builder.build_return(None)?;
@@ -1712,6 +1712,75 @@ impl<'ctx> ModuleContext<'ctx> {
         Ok(())
     }
 
+    fn build_pop_v128_and_bitcast(
+        &mut self,
+        ty: VectorType<'ctx>,
+        name: &'static str,
+    ) -> Result<VectorValue<'ctx>> {
+        let val = self.frame_pop().context(name)?.get_v128()?;
+        Ok(self
+            .builder
+            .build_bit_cast(val, ty, name)?
+            .into_vector_value())
+    }
+
+    fn build_bitcast_and_push_v128(
+        &mut self,
+        val: VectorValue<'ctx>,
+        name: &'static str,
+    ) -> Result<()> {
+        let val = self
+            .builder
+            .build_bit_cast(val, self.ctx.i64_type().vec_type(2), name)?
+            .into_vector_value();
+        self.frame_push(FrameValue::V128(val));
+        Ok(())
+    }
+
+    pub(crate) fn build_f32x4_binop(
+        &mut self,
+        name: &'static str,
+        op: FloatPredicate,
+    ) -> Result<()> {
+        let ty = self.ctx.f32_type().vec_type(4);
+        let rhs = self.build_pop_v128_and_bitcast(ty, name)?;
+        let lhs = self.build_pop_v128_and_bitcast(ty, name)?;
+        let val = self.builder.build_float_compare(op, lhs, rhs, name)?;
+        let val =
+            self.builder
+                .build_int_s_extend(val, self.ctx.i32_type().vec_type(4), "i1toi32")?;
+        self.build_bitcast_and_push_v128(val, name)
+    }
+
+    pub(crate) fn build_f64x2_binop(
+        &mut self,
+        name: &'static str,
+        op: FloatPredicate,
+    ) -> Result<()> {
+        let ty = self.ctx.f64_type().vec_type(2);
+        let rhs = self.build_pop_v128_and_bitcast(ty, name)?;
+        let lhs = self.build_pop_v128_and_bitcast(ty, name)?;
+        let val = self.builder.build_float_compare(op, lhs, rhs, name)?;
+        let val =
+            self.builder
+                .build_int_s_extend(val, self.ctx.i64_type().vec_type(2), "i1toi64")?;
+        self.frame_push(FrameValue::V128(val));
+        Ok(())
+    }
+
+    pub(crate) fn build_v128_int_binop(
+        &mut self,
+        name: &'static str,
+        ty: VectorType<'ctx>,
+        op: IntPredicate,
+    ) -> Result<()> {
+        let rhs = self.build_pop_v128_and_bitcast(ty, name)?;
+        let lhs = self.build_pop_v128_and_bitcast(ty, name)?;
+        let val = self.builder.build_int_compare(op, lhs, rhs, name)?;
+        let val = self.builder.build_int_s_extend(val, ty, "i1toi32")?;
+        self.build_bitcast_and_push_v128(val, name)
+    }
+
     /// extern "C-unwind" fn wa2x_type_check(vmctx: *const VMContext, type_index: i32, func: *const FuncRef)
     pub(crate) fn get_wasm_type_check(&mut self) -> FunctionValue<'ctx> {
         *self.builtins.type_check.get_or_init(|| {
@@ -1788,25 +1857,34 @@ impl<'ctx> ModuleContext<'ctx> {
         Ok(())
     }
 
-    fn check_float_nan_quite_bit(
+    fn check_float_nan_quite_bit<T>(
         &self,
-        val: FloatValue<'ctx>,
+        val: T,
         is_f64: bool,
-    ) -> Result<BasicValueEnum<'ctx>> {
+        is_vec: bool,
+    ) -> Result<BasicValueEnum<'ctx>>
+    where
+        T: FloatMathValue<'ctx> + Into<BasicValueEnum<'ctx>> + Copy,
+    {
         if self.vmctx.cgopt.nan_canon_mode == NanCanonMode::No {
             return Ok(val.into());
         }
         const NAN_BIT32_MSB: u64 = (std::f32::MANTISSA_DIGITS - 2) as u64;
         const NAN_BIT64_MSB: u64 = (std::f64::MANTISSA_DIGITS - 2) as u64;
-        let (int_ty, float_ty, msb) = if is_f64 {
-            (self.ctx.i64_type(), self.ctx.f64_type(), NAN_BIT64_MSB)
+        let (int_ty, float_ty, msb, vec_size) = if is_f64 {
+            (self.ctx.i64_type(), self.ctx.f64_type(), NAN_BIT64_MSB, 2)
         } else {
-            (self.ctx.i32_type(), self.ctx.f32_type(), NAN_BIT32_MSB)
+            (self.ctx.i32_type(), self.ctx.f32_type(), NAN_BIT32_MSB, 4)
         };
-        let intval = self
-            .builder
-            .build_bit_cast(val, int_ty, "float_to_int")?
-            .into_int_value();
+        let (int_bty, float_bty) = if is_vec {
+            (
+                int_ty.vec_type(vec_size).as_basic_type_enum(),
+                float_ty.vec_type(vec_size).as_basic_type_enum(),
+            )
+        } else {
+            (int_ty.as_basic_type_enum(), float_ty.as_basic_type_enum())
+        };
+        let intval = self.builder.build_bit_cast(val, int_bty, "float_to_int")?;
         let is_nan = self
             .builder
             .build_float_compare(FloatPredicate::UNO, val, val, "is_nan")?;
@@ -1815,26 +1893,40 @@ impl<'ctx> ModuleContext<'ctx> {
             NanCanonMode::Full => {
                 const CANON_F32_NAN: u32 = 0x7fc0_0000;
                 const CANON_F64_NAN: u64 = 0x7ff8_0000_0000_0000;
-                if is_f64 {
+                let intval = if is_f64 {
                     int_ty.const_int(CANON_F64_NAN, false)
                 } else {
                     int_ty.const_int(CANON_F32_NAN as u64, false)
+                };
+                if is_vec {
+                    VectorType::const_vector(vec![intval; vec_size as usize].as_ref())
+                        .as_basic_value_enum()
+                } else {
+                    intval.as_basic_value_enum()
                 }
             }
             NanCanonMode::MSB => {
                 let quiet_bit = int_ty.const_int(1 << msb, false);
-                self.builder
-                    .build_or(intval, quiet_bit, "float_set_quiet_bit")?
+                if is_vec {
+                    let quiet_bit =
+                        VectorType::const_vector(vec![quiet_bit; vec_size as usize].as_ref());
+                    self.builder
+                        .build_or(intval.into_vector_value(), quiet_bit, "float_set_quiet_bit")?
+                        .as_basic_value_enum()
+                } else {
+                    self.builder
+                        .build_or(intval.into_int_value(), quiet_bit, "float_set_quiet_bit")?
+                        .as_basic_value_enum()
+                }
             }
             NanCanonMode::No => unreachable!(),
         };
         let new_float = self
             .builder
-            .build_bit_cast(new_intval, float_ty, "int_to_float")?
-            .into_float_value();
+            .build_bit_cast(new_intval, float_bty, "int_to_float")?;
         Ok(self
             .builder
-            .build_select(is_nan, new_float, val, "canon_nan")?)
+            .build_select(is_nan, new_float, val.into(), "canon_nan")?)
     }
 
     fn check_memalign(&mut self, ptr: IntValue<'ctx>, align: u8) -> Result<()> {
@@ -1923,6 +2015,484 @@ impl<'ctx> ModuleContext<'ctx> {
             inst.set_volatile(true).unwrap();
         }
         Ok(())
+    }
+
+    fn build_v128_load(
+        &mut self,
+        memarg: &MemArg,
+        size: u32,
+        ty: VectorType<'ctx>,
+        sign: bool,
+    ) -> Result<()> {
+        let ptr = self.get_memory_ptr(&memarg, size, "v128.load.ptr", false)?;
+        let mut val = self
+            .builder
+            .build_load(ty, ptr, "v128.load")?
+            .into_vector_value();
+        let alignment = if !self.vmctx.cgopt.enable_simd_strict_align {
+            1u32
+        } else {
+            2u32.pow(memarg.align as u32)
+        };
+        self.last_block()
+            .get_last_instruction()
+            .context("last inst")?
+            .set_alignment(alignment)
+            .unwrap();
+        if size != 16 {
+            // need resize
+            let vec_size = ty.get_size();
+            let newty = if vec_size == 8 {
+                self.ctx.i16_type().vec_type(vec_size)
+            } else if vec_size == 4 {
+                self.ctx.i32_type().vec_type(vec_size)
+            } else if vec_size == 2 {
+                self.ctx.i64_type().vec_type(vec_size)
+            } else {
+                unreachable!()
+            };
+            if sign {
+                val = self
+                    .builder
+                    .build_int_s_extend(val, newty, "v128.load.s_extend")?;
+            } else {
+                val = self
+                    .builder
+                    .build_int_z_extend(val, newty, "v128.load.z_extend")?;
+            }
+        }
+        self.build_bitcast_and_push_v128(val, "v128.load.bitcast")
+    }
+
+    fn build_v128_bit_shift(
+        &mut self,
+        ty: VectorType<'ctx>,
+        left_shift: bool,
+        sign: bool,
+    ) -> Result<()> {
+        let mut rhs = self.frame_pop().context("v128.shift.rhs")?.get_i32()?;
+        let bit_width = ty.get_element_type().into_int_type().get_bit_width();
+        rhs = self.builder.build_and(
+            rhs,
+            self.ctx.i32_type().const_int(bit_width as u64 - 1, false),
+            "v128.shift.offset_mask",
+        )?;
+        let lhs = self.build_pop_v128_and_bitcast(ty, "v128.shift.lhs")?;
+        if bit_width != 64 {
+            rhs = self.builder.build_int_truncate(
+                rhs,
+                ty.get_element_type().into_int_type(),
+                "v128.shift.int_trunc",
+            )?;
+        } else {
+            rhs = self.builder.build_int_z_extend(
+                rhs,
+                ty.get_element_type().into_int_type(),
+                "v128.shift.int_z_extend",
+            )?;
+        }
+        let zeros = vec![
+            ty.get_element_type().into_int_type().const_int(0u64, false);
+            ty.get_size() as usize
+        ];
+        let zeros = VectorType::const_vector(&zeros);
+        let vector = ty.get_undef();
+        let rhs = self.builder.build_insert_element(
+            vector,
+            rhs,
+            self.ctx.i32_type().const_int(0u64, false),
+            "v128.shift.insertElement",
+        )?;
+        let rhs = self
+            .builder
+            .build_shuffle_vector(rhs, vector, zeros, "v128.shift.shuffle")?;
+        let val = if left_shift {
+            self.builder.build_left_shift(lhs, rhs, "v128.shl")?
+        } else {
+            self.builder.build_right_shift(lhs, rhs, sign, "v128.shr")?
+        };
+        self.build_bitcast_and_push_v128(val, "v128.shift.bitcast")
+    }
+
+    fn build_v128_store(&mut self, memarg: &MemArg, size: u32) -> Result<()> {
+        let val = self.frame_pop().context("v128.store")?.get_v128()?;
+        let ptr = self.get_memory_ptr(&memarg, size, "v128.store.ptr", false)?;
+        let inst = self.builder.build_store(ptr, val)?;
+        let alignment = if !self.vmctx.cgopt.enable_simd_strict_align {
+            1u32
+        } else {
+            2u32.pow(memarg.align as u32)
+        };
+        inst.set_alignment(alignment).unwrap();
+        Ok(())
+    }
+
+    fn build_v128_splat(
+        &self,
+        val: BasicValueEnum<'ctx>,
+        ty: VectorType<'ctx>,
+    ) -> Result<VectorValue<'ctx>> {
+        let vector = ty.get_undef();
+        let size = ty.get_size();
+        let vector = self.builder.build_insert_element(
+            vector,
+            val,
+            self.ctx.i32_type().const_int(0u64, false),
+            "v128.load.splat.insertElement",
+        )?;
+        let zeros = vec![self.ctx.i32_type().const_zero(); size as usize];
+        let vector = self.builder.build_shuffle_vector(
+            vector,
+            vector,
+            VectorType::const_vector(&zeros),
+            "v128.load.splat.shuffle",
+        )?;
+        Ok(vector)
+    }
+
+    fn build_v128_load_splat(
+        &mut self,
+        memarg: &MemArg,
+        size: u32,
+        ty: IntType<'ctx>,
+    ) -> Result<()> {
+        let ptr = self.get_memory_ptr(&memarg, size, "v128.load.splat.ptr", false)?;
+        let val = self
+            .builder
+            .build_load(ty, ptr, "v128.load.splat.load")?
+            .into_int_value();
+        let inst = self
+            .last_block()
+            .get_last_instruction()
+            .context("last inst")?;
+        let alignment = if !self.vmctx.cgopt.enable_simd_strict_align {
+            1u32
+        } else {
+            2u32.pow(memarg.align as u32)
+        };
+        inst.set_alignment(alignment).unwrap();
+        let ty = ty.vec_type(self.ctx.i128_type().get_bit_width() / ty.get_bit_width());
+        let val = self.build_v128_splat(val.into(), ty)?;
+        self.build_bitcast_and_push_v128(val, "v128.load.splat.bitcast")
+    }
+
+    fn build_v128_load_lane(
+        &mut self,
+        memarg: &MemArg,
+        ty: VectorType<'ctx>,
+        lane: u8,
+        size: u32,
+    ) -> Result<()> {
+        let int_ty = ty.get_element_type().into_int_type();
+        let val2 = self.build_pop_v128_and_bitcast(ty, "v128.load_lane")?;
+        let ptr = self.get_memory_ptr(&memarg, size, "v128.load_lane.ptr", false)?;
+        let val1 = self
+            .builder
+            .build_load(int_ty, ptr, "v128.load_lane.val2")?
+            .into_int_value();
+        let val = self.builder.build_insert_element(
+            val2,
+            val1,
+            self.ctx.i32_type().const_int(lane as u64, false),
+            "v128.load_lane.val",
+        )?;
+        self.build_bitcast_and_push_v128(val, "v128.load_lane.bitcast")
+    }
+
+    fn build_v128_store_lane(
+        &mut self,
+        memarg: &MemArg,
+        ty: VectorType<'ctx>,
+        lane: u8,
+        size: u32,
+    ) -> Result<()> {
+        let val = self.build_pop_v128_and_bitcast(ty, "v128.store_lane.val")?;
+        let ptr = self.get_memory_ptr(&memarg, size, "v128.store_lane.ptr", false)?;
+        let val = self
+            .builder
+            .build_extract_element(
+                val,
+                self.ctx.i32_type().const_int(lane as u64, false),
+                "v128.store_lane.extract",
+            )?
+            .into_int_value();
+        self.builder.build_store(ptr, val)?;
+        Ok(())
+    }
+
+    fn build_v128_all_true(&mut self, ty: VectorType<'ctx>) -> Result<()> {
+        let ty_size = ty.get_size();
+        let intrinsic_ty = self.ctx.bool_type().vec_type(ty_size);
+        let val = self.build_pop_v128_and_bitcast(ty, "v128.all_true.val")?;
+        let vec_and =
+            Intrinsic::find("llvm.vector.reduce.and").context("llvm.vector.reduce.and")?;
+        let vec_and = vec_and
+            .get_declaration(&self.module, &[intrinsic_ty.into()])
+            .context("llvm.vector.reduce.and.dec")?;
+        let const_vec = vec![ty.get_element_type().const_zero(); ty_size as usize];
+        let zeros = VectorType::const_vector(&const_vec);
+        let cond =
+            self.builder
+                .build_int_compare(IntPredicate::NE, val, zeros, "v128.all_true.icmp")?;
+        let res =
+            self.builder
+                .build_call(vec_and, &[cond.into()], "v128.all_true.call_intrinsic")?;
+        let res = res
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_int_value();
+        let res =
+            self.builder
+                .build_int_z_extend(res, self.ctx.i32_type(), "v128.all_true.int_zext")?;
+        self.frame_push(FrameValue::I32(res));
+        Ok(())
+    }
+
+    fn build_v128_bitmask(&mut self, ty: VectorType<'ctx>) -> Result<()> {
+        let val = self.build_pop_v128_and_bitcast(ty, "v128.bitmask.val")?;
+        let elem_ty = ty.get_element_type().into_int_type();
+        let bit_width = elem_ty.get_bit_width();
+        let vec_size = ty.get_size();
+        let const_vec = vec![elem_ty.const_int((bit_width - 1) as u64, false); vec_size as usize];
+        let sign_pos = VectorType::const_vector(&const_vec);
+        let mut val = self
+            .builder
+            .build_right_shift(val, sign_pos, false, "v128.bitmask.lshr")?;
+        if bit_width > 16 {
+            val = self.builder.build_int_truncate(
+                val,
+                self.ctx.i16_type().vec_type(vec_size),
+                "v128.bitmask.trunc",
+            )?;
+        } else if bit_width < 16 {
+            val = self.builder.build_int_z_extend(
+                val,
+                self.ctx.i16_type().vec_type(vec_size),
+                "v128.bitmask.int_zext",
+            )?;
+        }
+        let mut const_vec = vec![];
+        for i in 0..vec_size {
+            const_vec.push(self.ctx.i16_type().const_int(i as u64, false));
+        }
+        let pos = VectorType::const_vector(&const_vec);
+        let val = self
+            .builder
+            .build_left_shift(val, pos, "v128.bitmask.shl")?;
+        let vec_or = Intrinsic::find("llvm.vector.reduce.or").context("llvm.vector.reduce.or")?;
+        let vec_or = vec_or
+            .get_declaration(
+                &self.module,
+                &[self.ctx.i16_type().vec_type(vec_size).into()],
+            )
+            .context("llvm.vector.reduce.or.dec")?;
+        let res = self
+            .builder
+            .build_call(vec_or, &[val.into()], "v128.bitmask.call_intrinsic")?;
+        let mut res = res
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_int_value();
+        res = self
+            .builder
+            .build_int_z_extend(res, self.ctx.i32_type(), "v128.bitmask.int_zext")?;
+        self.frame_push(FrameValue::I32(res));
+        Ok(())
+    }
+
+    // TODO: use llvm.x86.sse2.packs(u)swb.128 on x86
+    fn build_v128_narrow(
+        &mut self,
+        from: IntType<'ctx>,
+        to: IntType<'ctx>,
+        min: u64,
+        max: u64,
+        bits: u32,
+        signed: bool,
+    ) -> Result<()> {
+        ensure!(
+            from.get_bit_width() > to.get_bit_width(),
+            "invalid v128 narrow operation"
+        );
+        let from_size = bits / from.get_bit_width();
+        let from_vec = from.vec_type(from_size);
+        let val2 = self.build_pop_v128_and_bitcast(from_vec, "v128.narrow.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(from_vec, "v128.narrow.val1")?;
+        let val = if self.vmctx.cgopt.is_x86() {
+            let intrinsic = if from.get_bit_width() == 16 {
+                if signed {
+                    "llvm.x86.sse2.packsswb.128"
+                } else {
+                    "llvm.x86.sse2.packuswb.128"
+                }
+            } else {
+                if signed {
+                    "llvm.x86.sse2.packssdw.128"
+                } else {
+                    "llvm.x86.sse41.packusdw"
+                }
+            };
+            let packswb = Intrinsic::find(intrinsic).context("packswb")?;
+            let packswb = packswb
+                .get_declaration(&self.module, &[])
+                .context("packswb")?;
+            self.builder
+                .build_call(
+                    packswb,
+                    &[val1.into(), val2.into()],
+                    "v128.narrow.call_intrinsic",
+                )?
+                .try_as_basic_value()
+                .expect_left("non void func")
+                .into_vector_value()
+        } else {
+            let to_size = bits / to.get_bit_width();
+            let const_vec = vec![from.const_int(min, signed); from_size as usize];
+            let const_vec = VectorType::const_vector(&const_vec);
+            let smax_func = Intrinsic::find("llvm.smax").context("llvm.smax")?;
+            let smax_func = smax_func
+                .get_declaration(&self.module, &[from_vec.into()])
+                .context("llvm.smax")?;
+            let val2 = self
+                .builder
+                .build_call(
+                    smax_func,
+                    &[val2.into(), const_vec.into()],
+                    "v128.narrow.call_smax",
+                )?
+                .try_as_basic_value()
+                .expect_left("non void func")
+                .into_vector_value();
+            let val1 = self
+                .builder
+                .build_call(
+                    smax_func,
+                    &[val1.into(), const_vec.into()],
+                    "v128.narrow.call_smax",
+                )?
+                .try_as_basic_value()
+                .expect_left("non void func")
+                .into_vector_value();
+
+            let const_vec = vec![from.const_int(max, signed); from_size as usize];
+            let const_vec = VectorType::const_vector(&const_vec);
+            let smin_func = Intrinsic::find("llvm.smin").context("llvm.smin")?;
+            let smin_func = smin_func
+                .get_declaration(&self.module, &[from_vec.into()])
+                .context("llvm.smin")?;
+            let val2 = self
+                .builder
+                .build_call(
+                    smin_func,
+                    &[val2.into(), const_vec.into()],
+                    "v128.narrow.call_smin",
+                )?
+                .try_as_basic_value()
+                .expect_left("non void func")
+                .into_vector_value();
+            let val1 = self
+                .builder
+                .build_call(
+                    smin_func,
+                    &[val1.into(), const_vec.into()],
+                    "v128.narrow.call_smin",
+                )?
+                .try_as_basic_value()
+                .expect_left("non void func")
+                .into_vector_value();
+
+            let val2 = self.builder.build_int_truncate(
+                val2,
+                to.vec_type(from_size),
+                "v128.narrow.trunc",
+            )?;
+            let val1 = self.builder.build_int_truncate(
+                val1,
+                to.vec_type(from_size),
+                "v128.narrow.trunc",
+            )?;
+            let mut mask = vec![];
+            for i in 0..to_size {
+                mask.push(self.ctx.i32_type().const_int(i as u64, false));
+            }
+            let mask = VectorType::const_vector(&mask);
+            self.builder
+                .build_shuffle_vector(val1, val2, mask, "v128.narrow.shuffle_vec")?
+        };
+        self.build_bitcast_and_push_v128(val, "v128.narrow.bitcast")
+    }
+
+    fn build_v128_extend_inner(
+        &self,
+        val: VectorValue<'ctx>,
+        to: IntType<'ctx>,
+        bits: u32,
+        low_ext: bool,
+        sign: bool,
+    ) -> Result<VectorValue<'ctx>> {
+        let to_size = bits / to.get_bit_width();
+        let mut const_vec = vec![];
+        for i in 0..to_size {
+            const_vec.push(self.ctx.i32_type().const_int(
+                if low_ext {
+                    i as u64
+                } else {
+                    (i + to_size) as u64
+                },
+                false,
+            ));
+        }
+        let mask = VectorType::const_vector(&const_vec);
+        let val = self
+            .builder
+            .build_shuffle_vector(val, val, mask, "v128.extend.shuffle")?;
+        let val = if sign {
+            self.builder
+                .build_int_s_extend(val, to.vec_type(to_size), "v128.extend.sext")?
+        } else {
+            self.builder
+                .build_int_z_extend(val, to.vec_type(to_size), "v128.extend.zext")?
+        };
+        Ok(val)
+    }
+
+    fn build_v128_extend(
+        &mut self,
+        from: IntType<'ctx>,
+        to: IntType<'ctx>,
+        bits: u32,
+        low_ext: bool,
+        sign: bool,
+    ) -> Result<()> {
+        ensure!(
+            from.get_bit_width() < to.get_bit_width(),
+            "invalid v128 extend opreation"
+        );
+        let from_size = bits / from.get_bit_width();
+        let val = self.build_pop_v128_and_bitcast(from.vec_type(from_size), "v128.extend.val")?;
+        let val = self.build_v128_extend_inner(val, to, bits, low_ext, sign)?;
+        self.build_bitcast_and_push_v128(val, "v128.extend.bitcast")
+    }
+
+    fn build_v128_extmul(
+        &mut self,
+        from: IntType<'ctx>,
+        to: IntType<'ctx>,
+        bits: u32,
+        low_ext: bool,
+        sign: bool,
+    ) -> Result<()> {
+        ensure!(
+            from.get_bit_width() < to.get_bit_width(),
+            "invalid v128 extmul opreation"
+        );
+        let from_size = bits / from.get_bit_width();
+        let val2 = self.build_pop_v128_and_bitcast(from.vec_type(from_size), "v128.extmul.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(from.vec_type(from_size), "v128.extmul.val1")?;
+        let val2 = self.build_v128_extend_inner(val2, to, bits, low_ext, sign)?;
+        let val1 = self.build_v128_extend_inner(val1, to, bits, low_ext, sign)?;
+        let val = self.builder.build_int_mul(val1, val2, "v128.extmul")?;
+        self.build_bitcast_and_push_v128(val, "v128.extmul.bitcast")
     }
 
     fn set_last_instruction_atomic(&mut self, ordering: AtomicOrdering) -> Result<()> {
@@ -3793,7 +4363,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val1 = self.frame_pop().context("f32.add.lhs")?.get_f32()?;
         let val = self.builder.build_float_add(val1, val2, "f32.add")?;
         let val = self
-            .check_float_nan_quite_bit(val, false)?
+            .check_float_nan_quite_bit(val, false, false)?
             .into_float_value();
         self.frame_push(FrameValue::F32(val));
         Ok(())
@@ -3804,7 +4374,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val1 = self.frame_pop().context("f32.sub.lhs")?.get_f32()?;
         let val = self.builder.build_float_sub(val1, val2, "f32.sub")?;
         let val = self
-            .check_float_nan_quite_bit(val, false)?
+            .check_float_nan_quite_bit(val, false, false)?
             .into_float_value();
         self.frame_push(FrameValue::F32(val));
         Ok(())
@@ -3815,7 +4385,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val1 = self.frame_pop().context("f32.mul.lhs")?.get_f32()?;
         let val = self.builder.build_float_mul(val1, val2, "f32.mul")?;
         let val = self
-            .check_float_nan_quite_bit(val, false)?
+            .check_float_nan_quite_bit(val, false, false)?
             .into_float_value();
         self.frame_push(FrameValue::F32(val));
         Ok(())
@@ -3826,7 +4396,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val1 = self.frame_pop().context("f32.div.lhs")?.get_f32()?;
         let val = self.builder.build_float_div(val1, val2, "f32.div")?;
         let val = self
-            .check_float_nan_quite_bit(val, false)?
+            .check_float_nan_quite_bit(val, false, false)?
             .into_float_value();
         self.frame_push(FrameValue::F32(val));
         Ok(())
@@ -3849,7 +4419,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             .try_as_basic_value()
             .expect_left("non void func")
             .into_float_value();
-        let val = self.check_float_nan_quite_bit(val, false)?;
+        let val = self.check_float_nan_quite_bit(val, false, false)?;
         self.frame_push(Self::basic_value_to_frame(val, ValType::F32)?);
         Ok(())
     }
@@ -3871,7 +4441,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             .try_as_basic_value()
             .expect_left("non void func")
             .into_float_value();
-        let val = self.check_float_nan_quite_bit(val, false)?;
+        let val = self.check_float_nan_quite_bit(val, false, false)?;
         self.frame_push(Self::basic_value_to_frame(val, ValType::F32)?);
         Ok(())
     }
@@ -3998,7 +4568,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val1 = self.frame_pop().context("f64.add.rhs")?.get_f64()?;
         let val = self.builder.build_float_add(val1, val2, "f64.add")?;
         let val = self
-            .check_float_nan_quite_bit(val, true)?
+            .check_float_nan_quite_bit(val, true, false)?
             .into_float_value();
         self.frame_push(FrameValue::F64(val));
         Ok(())
@@ -4009,7 +4579,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val1 = self.frame_pop().context("f64.sub.rhs")?.get_f64()?;
         let val = self.builder.build_float_sub(val1, val2, "f64.sub")?;
         let val = self
-            .check_float_nan_quite_bit(val, true)?
+            .check_float_nan_quite_bit(val, true, false)?
             .into_float_value();
         self.frame_push(FrameValue::F64(val));
         Ok(())
@@ -4020,7 +4590,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val1 = self.frame_pop().context("f64.mul.rhs")?.get_f64()?;
         let val = self.builder.build_float_mul(val1, val2, "f64.mul")?;
         let val = self
-            .check_float_nan_quite_bit(val, true)?
+            .check_float_nan_quite_bit(val, true, false)?
             .into_float_value();
         self.frame_push(FrameValue::F64(val));
         Ok(())
@@ -4031,7 +4601,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val1 = self.frame_pop().context("f64.div.rhs")?.get_f64()?;
         let val = self.builder.build_float_div(val1, val2, "f64.div")?;
         let val = self
-            .check_float_nan_quite_bit(val, true)?
+            .check_float_nan_quite_bit(val, true, false)?
             .into_float_value();
         self.frame_push(FrameValue::F64(val));
         Ok(())
@@ -4054,7 +4624,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             .try_as_basic_value()
             .expect_left("non void func")
             .into_float_value();
-        let val = self.check_float_nan_quite_bit(val, true)?;
+        let val = self.check_float_nan_quite_bit(val, true, false)?;
         self.frame_push(Self::basic_value_to_frame(val, ValType::F64)?);
         Ok(())
     }
@@ -4076,7 +4646,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             .try_as_basic_value()
             .expect_left("non void func")
             .into_float_value();
-        let val = self.check_float_nan_quite_bit(val, true)?;
+        let val = self.check_float_nan_quite_bit(val, true, false)?;
         self.frame_push(Self::basic_value_to_frame(val, ValType::F64)?);
         Ok(())
     }
@@ -5176,7 +5746,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         )?;
 
         // a sample code that store i32 instead of table item
-        //begin:
+        // begin:
         //   %dstend = add nsw i64 %dst, %count
         //   %inbound = icmp ule i64 %dstend, %size
         //   br i1 %inbound, label %check_sucess, label %check_fail
@@ -6137,947 +6707,2643 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
 
     // SIMD
     fn visit_v128_load(&mut self, memarg: MemArg) -> Self::Output {
-        todo!()
+        self.build_v128_load(&memarg, 16, self.ctx.i64_type().vec_type(2), false)
     }
 
     fn visit_v128_load8x8_s(&mut self, memarg: MemArg) -> Self::Output {
-        todo!()
+        self.build_v128_load(&memarg, 8, self.ctx.i8_type().vec_type(8), true)
     }
 
     fn visit_v128_load8x8_u(&mut self, memarg: MemArg) -> Self::Output {
-        todo!()
+        self.build_v128_load(&memarg, 8, self.ctx.i8_type().vec_type(8), false)
     }
 
     fn visit_v128_load16x4_s(&mut self, memarg: MemArg) -> Self::Output {
-        todo!()
+        self.build_v128_load(&memarg, 8, self.ctx.i16_type().vec_type(4), true)
     }
 
     fn visit_v128_load16x4_u(&mut self, memarg: MemArg) -> Self::Output {
-        todo!()
+        self.build_v128_load(&memarg, 8, self.ctx.i16_type().vec_type(4), false)
     }
 
     fn visit_v128_load32x2_s(&mut self, memarg: MemArg) -> Self::Output {
-        todo!()
+        self.build_v128_load(&memarg, 8, self.ctx.i32_type().vec_type(2), true)
     }
 
     fn visit_v128_load32x2_u(&mut self, memarg: MemArg) -> Self::Output {
-        todo!()
+        self.build_v128_load(&memarg, 8, self.ctx.i32_type().vec_type(2), false)
     }
 
     fn visit_v128_load8_splat(&mut self, memarg: MemArg) -> Self::Output {
-        todo!()
+        self.build_v128_load_splat(&memarg, 1, self.ctx.i8_type())
     }
 
     fn visit_v128_load16_splat(&mut self, memarg: MemArg) -> Self::Output {
-        todo!()
+        self.build_v128_load_splat(&memarg, 2, self.ctx.i16_type())
     }
 
     fn visit_v128_load32_splat(&mut self, memarg: MemArg) -> Self::Output {
-        todo!()
+        self.build_v128_load_splat(&memarg, 4, self.ctx.i32_type())
     }
 
     fn visit_v128_load64_splat(&mut self, memarg: MemArg) -> Self::Output {
-        todo!()
+        self.build_v128_load_splat(&memarg, 8, self.ctx.i64_type())
     }
 
     fn visit_v128_load32_zero(&mut self, memarg: MemArg) -> Self::Output {
-        todo!()
+        let ptr = self.get_memory_ptr(&memarg, 4, "v128.load32.zero.ptr", false)?;
+        let val = self
+            .builder
+            .build_load(self.ctx.i32_type(), ptr, "v128.load32.zero.load")?
+            .into_int_value();
+        let inst = self
+            .last_block()
+            .get_last_instruction()
+            .context("last inst")?;
+        let alignment = if !self.vmctx.cgopt.enable_simd_strict_align {
+            1u32
+        } else {
+            2u32.pow(memarg.align as u32)
+        };
+        inst.set_alignment(alignment).unwrap();
+        let res = self.ctx.i32_type().vec_type(4).get_undef();
+        let zeros = VectorType::const_vector(&[self.ctx.i32_type().const_zero(); 4]);
+        let val = self.builder.build_insert_element(
+            res,
+            val,
+            self.ctx.i32_type().const_zero(),
+            "v128.load32.zero.insert",
+        )?;
+        let const_vec = vec![
+            self.ctx.i32_type().const_int(0, false),
+            self.ctx.i32_type().const_int(4, false),
+            self.ctx.i32_type().const_int(4, false),
+            self.ctx.i32_type().const_int(4, false),
+        ];
+        let mask = VectorType::const_vector(&const_vec);
+        let val =
+            self.builder
+                .build_shuffle_vector(val, zeros, mask, "v128.load32.zero.shuffle")?;
+        self.build_bitcast_and_push_v128(val, "v128.load32.zero.bitcast")
     }
 
     fn visit_v128_load64_zero(&mut self, memarg: MemArg) -> Self::Output {
-        todo!()
+        let ptr = self.get_memory_ptr(&memarg, 8, "v128.load64.zero.ptr", false)?;
+        let val = self
+            .builder
+            .build_load(self.ctx.i64_type(), ptr, "v128.load64.zero.load")?
+            .into_int_value();
+        let inst = self
+            .last_block()
+            .get_last_instruction()
+            .context("last inst")?;
+        let alignment = if !self.vmctx.cgopt.enable_simd_strict_align {
+            1u32
+        } else {
+            2u32.pow(memarg.align as u32)
+        };
+        inst.set_alignment(alignment).unwrap();
+        let res = self.ctx.i64_type().vec_type(2).get_undef();
+        let zeros = VectorType::const_vector(&[self.ctx.i64_type().const_zero(); 2]);
+        let val = self.builder.build_insert_element(
+            res,
+            val,
+            self.ctx.i64_type().const_zero(),
+            "v128.load64.zero.insert",
+        )?;
+        let const_vec = vec![
+            self.ctx.i64_type().const_int(0, false),
+            self.ctx.i64_type().const_int(2, false),
+        ];
+        let mask = VectorType::const_vector(&const_vec);
+        let val =
+            self.builder
+                .build_shuffle_vector(val, zeros, mask, "v128.load64.zero.shuffle")?;
+        self.frame_push(FrameValue::V128(val));
+        Ok(())
     }
 
     fn visit_v128_store(&mut self, memarg: MemArg) -> Self::Output {
-        todo!()
+        self.build_v128_store(&memarg, 16)
     }
 
     fn visit_v128_load8_lane(&mut self, memarg: MemArg, lane: u8) -> Self::Output {
-        todo!()
+        self.build_v128_load_lane(&memarg, self.ctx.i8_type().vec_type(16), lane, 1)
     }
 
     fn visit_v128_load16_lane(&mut self, memarg: MemArg, lane: u8) -> Self::Output {
-        todo!()
+        self.build_v128_load_lane(&memarg, self.ctx.i16_type().vec_type(8), lane, 2)
     }
 
     fn visit_v128_load32_lane(&mut self, memarg: MemArg, lane: u8) -> Self::Output {
-        todo!()
+        self.build_v128_load_lane(&memarg, self.ctx.i32_type().vec_type(4), lane, 4)
     }
 
     fn visit_v128_load64_lane(&mut self, memarg: MemArg, lane: u8) -> Self::Output {
-        todo!()
+        self.build_v128_load_lane(&memarg, self.ctx.i64_type().vec_type(2), lane, 8)
     }
 
     fn visit_v128_store8_lane(&mut self, memarg: MemArg, lane: u8) -> Self::Output {
-        todo!()
+        self.build_v128_store_lane(&memarg, self.ctx.i8_type().vec_type(16), lane, 1)
     }
 
     fn visit_v128_store16_lane(&mut self, memarg: MemArg, lane: u8) -> Self::Output {
-        todo!()
+        self.build_v128_store_lane(&memarg, self.ctx.i16_type().vec_type(8), lane, 2)
     }
 
     fn visit_v128_store32_lane(&mut self, memarg: MemArg, lane: u8) -> Self::Output {
-        todo!()
+        self.build_v128_store_lane(&memarg, self.ctx.i32_type().vec_type(4), lane, 4)
     }
 
     fn visit_v128_store64_lane(&mut self, memarg: MemArg, lane: u8) -> Self::Output {
-        todo!()
+        self.build_v128_store_lane(&memarg, self.ctx.i64_type().vec_type(2), lane, 8)
     }
 
     fn visit_v128_const(&mut self, value: wasmparser::V128) -> Self::Output {
-        todo!()
+        let val = VectorType::const_vector(
+            &value
+                .bytes()
+                .map(|elem| self.ctx.i8_type().const_int(elem as u64, false)),
+        );
+        self.build_bitcast_and_push_v128(val, "v128.const.bitcast")
     }
 
     fn visit_i8x16_shuffle(&mut self, lanes: [u8; 16]) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i8_type().vec_type(16);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i8x16.shuffle.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i8x16.shuffle.val1")?;
+        let mask = lanes
+            .iter()
+            .map(|num| self.ctx.i32_type().const_int(*num as u64, false))
+            .collect::<Vec<IntValue>>();
+        let mask = VectorType::const_vector(&mask);
+        let val = self
+            .builder
+            .build_shuffle_vector(val1, val2, mask, "i8x16.shuffle.shuffle")?;
+        self.build_bitcast_and_push_v128(val, "i8x16.shuffle.bitcast")
     }
 
     fn visit_i8x16_extract_lane_s(&mut self, lane: u8) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i8_type().vec_type(16);
+        let val = self.build_pop_v128_and_bitcast(ty, "i8x16.extract_lanes.val")?;
+        let val = self
+            .builder
+            .build_extract_element(
+                val,
+                self.ctx.i32_type().const_int(lane as u64, false),
+                "i8x16.extract_lanes.extract",
+            )?
+            .into_int_value();
+        let val = self.builder.build_int_s_extend(
+            val,
+            self.ctx.i32_type(),
+            "i8x16.extract_lanes.sext",
+        )?;
+        self.frame_push(FrameValue::I32(val));
+        Ok(())
     }
 
     fn visit_i8x16_extract_lane_u(&mut self, lane: u8) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i8_type().vec_type(16);
+        let val = self.build_pop_v128_and_bitcast(ty, "i8x16.extract_laneu.val")?;
+        let val = self
+            .builder
+            .build_extract_element(
+                val,
+                self.ctx.i32_type().const_int(lane as u64, false),
+                "i8x16.extract_laneu.extract",
+            )?
+            .into_int_value();
+        let val = self.builder.build_int_z_extend(
+            val,
+            self.ctx.i32_type(),
+            "i8x16.extract_laneu.zext",
+        )?;
+        self.frame_push(FrameValue::I32(val));
+        Ok(())
     }
 
     fn visit_i8x16_replace_lane(&mut self, lane: u8) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i8_type().vec_type(16);
+        let val = self
+            .frame_pop()
+            .context("i8x16.replace_lane.val")?
+            .get_i32()?;
+        let vector = self.build_pop_v128_and_bitcast(ty, "i8x16.replace_lane.vector")?;
+        let val =
+            self.builder
+                .build_int_truncate(val, self.ctx.i8_type(), "i8x16.replace_lane.trunc")?;
+        let vector = self.builder.build_insert_element(
+            vector,
+            val,
+            self.ctx.i32_type().const_int(lane as u64, false),
+            "i8x16.replace_lane.insert",
+        )?;
+        self.build_bitcast_and_push_v128(vector, "i8x16.replace_lane.bitcast")
     }
 
     fn visit_i16x8_extract_lane_s(&mut self, lane: u8) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i16_type().vec_type(8);
+        let val = self.build_pop_v128_and_bitcast(ty, "i16x8.extract_lanes.val")?;
+        let val = self
+            .builder
+            .build_extract_element(
+                val,
+                self.ctx.i32_type().const_int(lane as u64, false),
+                "i16x8.extract_lanes.extract",
+            )?
+            .into_int_value();
+        let val = self.builder.build_int_s_extend(
+            val,
+            self.ctx.i32_type(),
+            "i16x8.extract_lanes.sext",
+        )?;
+        self.frame_push(FrameValue::I32(val));
+        Ok(())
     }
 
     fn visit_i16x8_extract_lane_u(&mut self, lane: u8) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i16_type().vec_type(8);
+        let val = self.build_pop_v128_and_bitcast(ty, "i16x8.extract_laneu.val")?;
+        let val = self
+            .builder
+            .build_extract_element(
+                val,
+                self.ctx.i32_type().const_int(lane as u64, false),
+                "i16x8.extract_laneu.extract",
+            )?
+            .into_int_value();
+        let val = self.builder.build_int_z_extend(
+            val,
+            self.ctx.i32_type(),
+            "i16x8.extract_laneu.zext",
+        )?;
+        self.frame_push(FrameValue::I32(val));
+        Ok(())
     }
 
     fn visit_i16x8_replace_lane(&mut self, lane: u8) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i16_type().vec_type(8);
+        let val = self
+            .frame_pop()
+            .context("i16x8.replace_lane.val")?
+            .get_i32()?;
+        let vector = self.build_pop_v128_and_bitcast(ty, "i16x8.replace_lane.vector")?;
+        let val = self.builder.build_int_truncate(
+            val,
+            self.ctx.i16_type(),
+            "i16x8.replace_lane.trunc",
+        )?;
+        let vector = self.builder.build_insert_element(
+            vector,
+            val,
+            self.ctx.i32_type().const_int(lane as u64, false),
+            "i16x8.replace_lane.insert",
+        )?;
+        self.build_bitcast_and_push_v128(vector, "i16x8.replace_lane.bitcast")
     }
 
     fn visit_i32x4_extract_lane(&mut self, lane: u8) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i32_type().vec_type(4);
+        let val = self.build_pop_v128_and_bitcast(ty, "i32x4.extract_lane.val")?;
+        let val = self
+            .builder
+            .build_extract_element(
+                val,
+                self.ctx.i32_type().const_int(lane as u64, false),
+                "i32x4.extract_lane.extract",
+            )?
+            .into_int_value();
+        self.frame_push(FrameValue::I32(val));
+        Ok(())
     }
 
     fn visit_i32x4_replace_lane(&mut self, lane: u8) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i32_type().vec_type(4);
+        let val = self
+            .frame_pop()
+            .context("i32x4.replace_lane.val")?
+            .get_i32()?;
+        let vector = self.build_pop_v128_and_bitcast(ty, "i32x4.replace_lane.vector")?;
+        let vector = self.builder.build_insert_element(
+            vector,
+            val,
+            self.ctx.i32_type().const_int(lane as u64, false),
+            "i32x4.replace_lane.insert",
+        )?;
+        self.build_bitcast_and_push_v128(vector, "i32x4.replace_lane.bitcast")
     }
 
     fn visit_i64x2_extract_lane(&mut self, lane: u8) -> Self::Output {
-        todo!()
+        let val = self
+            .frame_pop()
+            .context("i64x2.extract_lane.val")?
+            .get_v128()?;
+        let val = self
+            .builder
+            .build_extract_element(
+                val,
+                self.ctx.i32_type().const_int(lane as u64, false),
+                "i64x2.extract_lane.extract",
+            )?
+            .into_int_value();
+        self.frame_push(FrameValue::I64(val));
+        Ok(())
     }
 
     fn visit_i64x2_replace_lane(&mut self, lane: u8) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i64_type().vec_type(2);
+        let val = self
+            .frame_pop()
+            .context("i64x2.replace_lane.val")?
+            .get_i64()?;
+        let vector = self.build_pop_v128_and_bitcast(ty, "i64x2.replace_lane.vector")?;
+        let vector = self.builder.build_insert_element(
+            vector,
+            val,
+            self.ctx.i32_type().const_int(lane as u64, false),
+            "i64x2.replace_lane.insert",
+        )?;
+        self.build_bitcast_and_push_v128(vector, "i64x2.replace_lane.bitcast")
     }
 
     fn visit_f32x4_extract_lane(&mut self, lane: u8) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f32_type().vec_type(4);
+        let val = self.build_pop_v128_and_bitcast(ty, "f32x4.extract_lane.val")?;
+        let val = self
+            .builder
+            .build_extract_element(
+                val,
+                self.ctx.i32_type().const_int(lane as u64, false),
+                "f32x4.extract_lane.extract",
+            )?
+            .into_float_value();
+        self.frame_push(FrameValue::F32(val));
+        Ok(())
     }
 
     fn visit_f32x4_replace_lane(&mut self, lane: u8) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f32_type().vec_type(4);
+        let val = self
+            .frame_pop()
+            .context("f32x4.replace_lane.val")?
+            .get_f32()?;
+        let vector = self.build_pop_v128_and_bitcast(ty, "f32x4.replace_lane.vector")?;
+        let vector = self.builder.build_insert_element(
+            vector,
+            val,
+            self.ctx.i32_type().const_int(lane as u64, false),
+            "f32x4.replace_lane.insert",
+        )?;
+        self.build_bitcast_and_push_v128(vector, "f32x4.replace_lane.bitcast")
     }
 
     fn visit_f64x2_extract_lane(&mut self, lane: u8) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f64_type().vec_type(2);
+        let val = self.build_pop_v128_and_bitcast(ty, "f64x2.extract_lane.val")?;
+        let val = self
+            .builder
+            .build_extract_element(
+                val,
+                self.ctx.i32_type().const_int(lane as u64, false),
+                "f64x2.extract_lane.extract",
+            )?
+            .into_float_value();
+        self.frame_push(FrameValue::F64(val));
+        Ok(())
     }
 
     fn visit_f64x2_replace_lane(&mut self, lane: u8) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f64_type().vec_type(2);
+        let val = self
+            .frame_pop()
+            .context("f64x2.replace_lane.val")?
+            .get_f64()?;
+        let vector = self.build_pop_v128_and_bitcast(ty, "f64x2.replace_lane.vector")?;
+        let vector = self.builder.build_insert_element(
+            vector,
+            val,
+            self.ctx.i32_type().const_int(lane as u64, false),
+            "f64x2.replace_lane.insert",
+        )?;
+        self.build_bitcast_and_push_v128(vector, "f64x2.replace_lane.bitcast")
     }
 
     fn visit_i8x16_swizzle(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i8_type().vec_type(16);
+        let mask = self.build_pop_v128_and_bitcast(ty, "i8x16.swizzle.mask")?;
+        let val = self.build_pop_v128_and_bitcast(ty, "i8x16.swizzle.val")?;
+        if self.vmctx.cgopt.is_arm32() || self.vmctx.cgopt.is_aarch64() {
+            let name = if self.vmctx.cgopt.is_aarch64() {
+                "llvm.aarch64.neon.tbl1"
+            } else {
+                "llvm.arm.neon.vtbl1"
+            };
+            let tbl1 = Intrinsic::find(name).context("arm tbl1")?;
+            let tbl1 = tbl1
+                .get_declaration(&self.module, &[ty.into()])
+                .context("arm tbl1")?;
+            let res = self
+                .builder
+                .build_call(tbl1, &[val.into(), mask.into()], "call intrinsic")?
+                .try_as_basic_value()
+                .expect_left("non void func")
+                .into_vector_value();
+            return self.build_bitcast_and_push_v128(res, "i8x16.swizzle.bitcast");
+        }
+        let const_vec = VectorType::const_vector(&[self.ctx.i8_type().const_int(16u64, false); 16]);
+        let cond = self.builder.build_int_compare(
+            IntPredicate::UGE,
+            mask,
+            const_vec,
+            "i8x16.swizzle.icmp",
+        )?;
+        let res = if self.vmctx.cgopt.is_x86() {
+            let lane =
+                VectorType::const_vector(&[self.ctx.i8_type().const_int(0x80u64, false); 16]);
+            let mask = self
+                .builder
+                .build_select(cond, lane, mask, "i8x16.swizzle.select_mask")?
+                .into_vector_value();
+            let pshufb = Intrinsic::find("llvm.x86.ssse3.pshuf.b.128").context("pshufb")?;
+            let pshufb = pshufb
+                .get_declaration(&self.module, &[])
+                .context("pshufb")?;
+            self.builder
+                .build_call(
+                    pshufb,
+                    &[val.into(), mask.into()],
+                    "i8x16.swizzle.call_intrinsic",
+                )?
+                .try_as_basic_value()
+                .expect_left("non void func")
+                .into_vector_value()
+        } else {
+            let zeros = VectorType::const_vector(&[self.ctx.i8_type().const_zero(); 16]);
+            let mask = self
+                .builder
+                .build_select(cond, zeros, mask, "i8x16.swizzle.select_mask")?
+                .into_vector_value();
+            let mut res = self.ctx.i8_type().vec_type(16).get_undef();
+            for i in 0..16 {
+                let now = self.ctx.i32_type().const_int(i as u64, false);
+                let index = self
+                    .builder
+                    .build_extract_element(mask, now, "i8x16.swizzle.extract_index")?
+                    .into_int_value();
+                let condition = self
+                    .builder
+                    .build_extract_element(cond, now, "i8x16.swizzle.extract_cond")?
+                    .into_int_value();
+                let value = self
+                    .builder
+                    .build_extract_element(val, index, "i8x16.swizzle.extract_val")?
+                    .into_int_value();
+                let value = self
+                    .builder
+                    .build_select(
+                        condition,
+                        self.ctx.i8_type().const_zero(),
+                        value,
+                        "i8x16.swizzle.select",
+                    )?
+                    .into_int_value();
+                res = self
+                    .builder
+                    .build_insert_element(res, value, now, "i8x16.swizzle.insert")?;
+            }
+            res
+        };
+        self.build_bitcast_and_push_v128(res, "i8x16.swizzle.bitcast")
     }
 
     fn visit_i8x16_splat(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i8x16.splat.val")?.get_i32()?;
+        let val = self
+            .builder
+            .build_int_truncate(val, self.ctx.i8_type(), "i8x16.splat.trunc")?;
+        let val = self.build_v128_splat(val.into(), self.ctx.i8_type().vec_type(16))?;
+        self.build_bitcast_and_push_v128(val, "i8x16.splat.bitcast")
     }
 
     fn visit_i16x8_splat(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i16x8.splat.val")?.get_i32()?;
+        let val = self
+            .builder
+            .build_int_truncate(val, self.ctx.i16_type(), "i16x8.splat.trunc")?;
+        let val = self.build_v128_splat(val.into(), self.ctx.i16_type().vec_type(8))?;
+        self.build_bitcast_and_push_v128(val, "i16x8.splat.bitcast")
     }
 
     fn visit_i32x4_splat(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i32x4.splat.val")?.get_i32()?;
+        let val = self.build_v128_splat(val.into(), self.ctx.i32_type().vec_type(4))?;
+        self.build_bitcast_and_push_v128(val, "i32x4.splat.bitcast")
     }
 
     fn visit_i64x2_splat(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i64x2.splat.val")?.get_i64()?;
+        let val = self.build_v128_splat(val.into(), self.ctx.i64_type().vec_type(2))?;
+        self.frame_push(FrameValue::V128(val));
+        Ok(())
     }
 
     fn visit_f32x4_splat(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("f32x4.splat.val")?.get_f32()?;
+        let val = self.build_v128_splat(val.into(), self.ctx.f32_type().vec_type(4))?;
+        self.build_bitcast_and_push_v128(val, "f32x4.splat.bitcast")
     }
 
     fn visit_f64x2_splat(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("f64x2.splat.val")?.get_f64()?;
+        let val = self.build_v128_splat(val.into(), self.ctx.f64_type().vec_type(2))?;
+        self.build_bitcast_and_push_v128(val, "f64x2.splat.bitcast")
     }
 
     fn visit_i8x16_eq(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i8x16.eq",
+            self.ctx.i8_type().vec_type(16),
+            IntPredicate::EQ,
+        )
     }
 
     fn visit_i8x16_ne(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i8x16.ne",
+            self.ctx.i8_type().vec_type(16),
+            IntPredicate::NE,
+        )
     }
 
     fn visit_i8x16_lt_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i8x16.lt_s",
+            self.ctx.i8_type().vec_type(16),
+            IntPredicate::SLT,
+        )
     }
 
     fn visit_i8x16_lt_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i8x16.lt_u",
+            self.ctx.i8_type().vec_type(16),
+            IntPredicate::ULT,
+        )
     }
 
     fn visit_i8x16_gt_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i8x16.gt_s",
+            self.ctx.i8_type().vec_type(16),
+            IntPredicate::SGT,
+        )
     }
 
     fn visit_i8x16_gt_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i8x16.gt_u",
+            self.ctx.i8_type().vec_type(16),
+            IntPredicate::UGT,
+        )
     }
 
     fn visit_i8x16_le_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i8x16.le_s",
+            self.ctx.i8_type().vec_type(16),
+            IntPredicate::SLE,
+        )
     }
 
     fn visit_i8x16_le_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i8x16.le_u",
+            self.ctx.i8_type().vec_type(16),
+            IntPredicate::ULE,
+        )
     }
 
     fn visit_i8x16_ge_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i8x16.ge_s",
+            self.ctx.i8_type().vec_type(16),
+            IntPredicate::SGE,
+        )
     }
 
     fn visit_i8x16_ge_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i8x16.ge_u",
+            self.ctx.i8_type().vec_type(16),
+            IntPredicate::UGE,
+        )
     }
 
     fn visit_i16x8_eq(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i16x8.eq",
+            self.ctx.i16_type().vec_type(8),
+            IntPredicate::EQ,
+        )
     }
 
     fn visit_i16x8_ne(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i16x8.ne",
+            self.ctx.i16_type().vec_type(8),
+            IntPredicate::NE,
+        )
     }
 
     fn visit_i16x8_lt_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i16x8.lt_s",
+            self.ctx.i16_type().vec_type(8),
+            IntPredicate::SLT,
+        )
     }
 
     fn visit_i16x8_lt_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i16x8.lt_u",
+            self.ctx.i16_type().vec_type(8),
+            IntPredicate::ULT,
+        )
     }
 
     fn visit_i16x8_gt_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i16x8.gt_s",
+            self.ctx.i16_type().vec_type(8),
+            IntPredicate::SGT,
+        )
     }
 
     fn visit_i16x8_gt_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i16x8.gt_u",
+            self.ctx.i16_type().vec_type(8),
+            IntPredicate::UGT,
+        )
     }
 
     fn visit_i16x8_le_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i16x8.le_s",
+            self.ctx.i16_type().vec_type(8),
+            IntPredicate::SLE,
+        )
     }
 
     fn visit_i16x8_le_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i16x8.le_u",
+            self.ctx.i16_type().vec_type(8),
+            IntPredicate::ULE,
+        )
     }
 
     fn visit_i16x8_ge_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i16x8.ge_s",
+            self.ctx.i16_type().vec_type(8),
+            IntPredicate::SGE,
+        )
     }
 
     fn visit_i16x8_ge_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i16x8.ge_u",
+            self.ctx.i16_type().vec_type(8),
+            IntPredicate::UGE,
+        )
     }
 
     fn visit_i32x4_eq(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i32x4.eq",
+            self.ctx.i32_type().vec_type(4),
+            IntPredicate::EQ,
+        )
     }
 
     fn visit_i32x4_ne(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i32x4.eq",
+            self.ctx.i32_type().vec_type(4),
+            IntPredicate::NE,
+        )
     }
 
     fn visit_i32x4_lt_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i32x4.eq",
+            self.ctx.i32_type().vec_type(4),
+            IntPredicate::SLT,
+        )
     }
 
     fn visit_i32x4_lt_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i32x4.eq",
+            self.ctx.i32_type().vec_type(4),
+            IntPredicate::ULT,
+        )
     }
 
     fn visit_i32x4_gt_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i32x4.eq",
+            self.ctx.i32_type().vec_type(4),
+            IntPredicate::SGT,
+        )
     }
 
     fn visit_i32x4_gt_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i32x4.eq",
+            self.ctx.i32_type().vec_type(4),
+            IntPredicate::UGT,
+        )
     }
 
     fn visit_i32x4_le_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i32x4.eq",
+            self.ctx.i32_type().vec_type(4),
+            IntPredicate::SLE,
+        )
     }
 
     fn visit_i32x4_le_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i32x4.eq",
+            self.ctx.i32_type().vec_type(4),
+            IntPredicate::ULE,
+        )
     }
 
     fn visit_i32x4_ge_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i32x4.eq",
+            self.ctx.i32_type().vec_type(4),
+            IntPredicate::SGE,
+        )
     }
 
     fn visit_i32x4_ge_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i32x4.eq",
+            self.ctx.i32_type().vec_type(4),
+            IntPredicate::UGE,
+        )
     }
 
     fn visit_i64x2_eq(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i64x2.eq",
+            self.ctx.i64_type().vec_type(2),
+            IntPredicate::EQ,
+        )
     }
 
     fn visit_i64x2_ne(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i64x2.ne",
+            self.ctx.i64_type().vec_type(2),
+            IntPredicate::NE,
+        )
     }
 
     fn visit_i64x2_lt_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i64x2.lt_s",
+            self.ctx.i64_type().vec_type(2),
+            IntPredicate::SLT,
+        )
     }
 
     fn visit_i64x2_gt_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i64x2.gt_s",
+            self.ctx.i64_type().vec_type(2),
+            IntPredicate::SGT,
+        )
     }
 
     fn visit_i64x2_le_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i64x2.le_s",
+            self.ctx.i64_type().vec_type(2),
+            IntPredicate::SLE,
+        )
     }
 
     fn visit_i64x2_ge_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_int_binop(
+            "i64x2.ge_s",
+            self.ctx.i64_type().vec_type(2),
+            IntPredicate::SGE,
+        )
     }
 
     fn visit_f32x4_eq(&mut self) -> Self::Output {
-        todo!()
+        // Returns true if `left` == `right` and neither are NaN
+        self.build_f32x4_binop("f32x4.eq", FloatPredicate::OEQ)
     }
 
     fn visit_f32x4_ne(&mut self) -> Self::Output {
-        todo!()
+        // Returns true if `left` != `right` and either are NaN
+        self.build_f32x4_binop("f32x4.ne", FloatPredicate::UNE)
     }
 
     fn visit_f32x4_lt(&mut self) -> Self::Output {
-        todo!()
+        self.build_f32x4_binop("f32x4.lt", FloatPredicate::OLT)
     }
 
     fn visit_f32x4_gt(&mut self) -> Self::Output {
-        todo!()
+        self.build_f32x4_binop("f32x4.gt", FloatPredicate::OGT)
     }
 
     fn visit_f32x4_le(&mut self) -> Self::Output {
-        todo!()
+        self.build_f32x4_binop("f32x4.le", FloatPredicate::OLE)
     }
 
     fn visit_f32x4_ge(&mut self) -> Self::Output {
-        todo!()
+        self.build_f32x4_binop("f32x4.ge", FloatPredicate::OGE)
     }
 
     fn visit_f64x2_eq(&mut self) -> Self::Output {
-        todo!()
+        // Returns true if `left` == `right` and neither are NaN
+        self.build_f64x2_binop("f64x2.eq", FloatPredicate::OEQ)
     }
 
     fn visit_f64x2_ne(&mut self) -> Self::Output {
-        todo!()
+        // Returns true if `left` != `right` and either are NaN
+        self.build_f64x2_binop("f64x2.ne", FloatPredicate::UNE)
     }
 
     fn visit_f64x2_lt(&mut self) -> Self::Output {
-        todo!()
+        self.build_f64x2_binop("f64x2.lt", FloatPredicate::OLT)
     }
 
     fn visit_f64x2_gt(&mut self) -> Self::Output {
-        todo!()
+        self.build_f64x2_binop("f64x2.gt", FloatPredicate::OGT)
     }
 
     fn visit_f64x2_le(&mut self) -> Self::Output {
-        todo!()
+        self.build_f64x2_binop("f64x2.le", FloatPredicate::OLE)
     }
 
     fn visit_f64x2_ge(&mut self) -> Self::Output {
-        todo!()
+        self.build_f64x2_binop("f64x2.ge", FloatPredicate::OGE)
     }
 
     fn visit_v128_not(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("v128.not.val")?.get_v128()?;
+        let val = self.builder.build_not(val, "v128.not")?;
+        self.frame_push(FrameValue::V128(val));
+        Ok(())
     }
 
     fn visit_v128_and(&mut self) -> Self::Output {
-        todo!()
+        let val2 = self.frame_pop().context("v128.and.val2")?.get_v128()?;
+        let val1 = self.frame_pop().context("v128.and.val1")?.get_v128()?;
+        let val = self.builder.build_and(val1, val2, "v128.and")?;
+        self.frame_push(FrameValue::V128(val));
+        Ok(())
     }
 
     fn visit_v128_andnot(&mut self) -> Self::Output {
-        todo!()
+        let val2 = self.frame_pop().context("v128.andnot.val2")?.get_v128()?;
+        let val1 = self.frame_pop().context("v128.andnot.val1")?.get_v128()?;
+        let val2 = self.builder.build_not(val2, "v128.andnot.not")?;
+        let val = self.builder.build_and(val1, val2, "v128.andnot.and")?;
+        self.frame_push(FrameValue::V128(val));
+        Ok(())
     }
 
     fn visit_v128_or(&mut self) -> Self::Output {
-        todo!()
+        let val2 = self.frame_pop().context("v128.or.val2")?.get_v128()?;
+        let val1 = self.frame_pop().context("v128.or.val1")?.get_v128()?;
+        let val = self.builder.build_or(val1, val2, "v128.or")?;
+        self.frame_push(FrameValue::V128(val));
+        Ok(())
     }
 
     fn visit_v128_xor(&mut self) -> Self::Output {
-        todo!()
+        let val2 = self.frame_pop().context("v128.xor.val2")?.get_v128()?;
+        let val1 = self.frame_pop().context("v128.xor.val1")?.get_v128()?;
+        let val = self.builder.build_xor(val1, val2, "v128.xor")?;
+        self.frame_push(FrameValue::V128(val));
+        Ok(())
     }
 
     fn visit_v128_bitselect(&mut self) -> Self::Output {
-        todo!()
+        let val3 = self
+            .frame_pop()
+            .context("v128.bitselect.val3")?
+            .get_v128()?;
+        let val2 = self
+            .frame_pop()
+            .context("v128.bitselect.val2")?
+            .get_v128()?;
+        let val1 = self
+            .frame_pop()
+            .context("v128.bitselect.val1")?
+            .get_v128()?;
+        let val1 = self.builder.build_and(val1, val3, "v128.bitselect.and")?;
+        let val3 = self.builder.build_not(val3, "v128.bitselect.not")?;
+        let val2 = self.builder.build_and(val2, val3, "v128.bitselect.and")?;
+        let val = self.builder.build_or(val1, val2, "v128.bitselect")?;
+        self.frame_push(FrameValue::V128(val));
+        Ok(())
     }
 
     fn visit_v128_any_true(&mut self) -> Self::Output {
-        todo!()
+        let vec_ty = self.ctx.bool_type().vec_type(128);
+        let val = self.build_pop_v128_and_bitcast(vec_ty, "v128.any_true.val")?;
+        let bitwise_or =
+            Intrinsic::find("llvm.vector.reduce.or").context("llvm.vector.reduce.or")?;
+        let bitwise_or = bitwise_or
+            .get_declaration(&self.module, &[vec_ty.into()])
+            .context("llvm.vector.reduce.or.v128i1")?;
+        let res =
+            self.builder
+                .build_call(bitwise_or, &[val.into()], "v128.any_true.call_intrinsic")?;
+        let res = res
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_int_value();
+        let res =
+            self.builder
+                .build_int_z_extend(res, self.ctx.i32_type(), "v128.any_true.int_zext")?;
+        self.frame_push(FrameValue::I32(res));
+        Ok(())
     }
 
     fn visit_i8x16_abs(&mut self) -> Self::Output {
-        todo!()
+        let vec_ty = self.ctx.i8_type().vec_type(16);
+        let val = self.build_pop_v128_and_bitcast(vec_ty, "i8x16.abs.val")?;
+        let abs = Intrinsic::find("llvm.abs").context("llvm.abs")?;
+        let abs = abs
+            .get_declaration(&self.module, &[vec_ty.into()])
+            .context("llvm.abs.i8x16")?;
+        let is_int_min_posion = self.ctx.bool_type().const_zero();
+        let val =
+            self.builder
+                .build_call(abs, &[val.into(), is_int_min_posion.into()], "i8x16.abs")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i8x16.abs.bitcast")
     }
 
     fn visit_i8x16_neg(&mut self) -> Self::Output {
-        todo!()
+        let val =
+            self.build_pop_v128_and_bitcast(self.ctx.i8_type().vec_type(16), "i8x16.neg.val")?;
+        let val = self.builder.build_int_neg(val, "i8x16.neg")?;
+        self.build_bitcast_and_push_v128(val, "i8x16.neg.bitcast")
     }
 
     fn visit_i8x16_popcnt(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i8_type().vec_type(16);
+        let val = self.build_pop_v128_and_bitcast(ty, "i8x16.popcnt.val")?;
+        let ctpop = Intrinsic::find("llvm.ctpop").context("llvm.ctpop")?;
+        let ctpop = ctpop
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.ctpop.i8x16")?;
+        let val = self
+            .builder
+            .build_call(ctpop, &[val.into()], "i8x16.popcnt")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i8x16.popcnt.bitcast")
     }
 
     fn visit_i8x16_all_true(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_all_true(self.ctx.i8_type().vec_type(16))
     }
 
     fn visit_i8x16_bitmask(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_bitmask(self.ctx.i8_type().vec_type(16))
     }
 
     fn visit_i8x16_narrow_i16x8_s(&mut self) -> Self::Output {
-        todo!()
+        let min = (!0u16) & (!i8::MAX as u16);
+        let max = i8::MAX;
+        self.build_v128_narrow(
+            self.ctx.i16_type(),
+            self.ctx.i8_type(),
+            min as u64,
+            max as u64,
+            128,
+            true,
+        )
     }
 
     fn visit_i8x16_narrow_i16x8_u(&mut self) -> Self::Output {
-        todo!()
+        let min = 0;
+        let max = u8::MAX;
+        self.build_v128_narrow(
+            self.ctx.i16_type(),
+            self.ctx.i8_type(),
+            min as u64,
+            max as u64,
+            128,
+            false,
+        )
     }
 
     fn visit_i8x16_shl(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_bit_shift(self.ctx.i8_type().vec_type(16), true, false)
     }
 
     fn visit_i8x16_shr_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_bit_shift(self.ctx.i8_type().vec_type(16), false, true)
     }
 
     fn visit_i8x16_shr_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_bit_shift(self.ctx.i8_type().vec_type(16), false, false)
     }
 
     fn visit_i8x16_add(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i8_type().vec_type(16);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i8x16.add.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i8x16.add.val1")?;
+        let val = self.builder.build_int_add(val1, val2, "i8x16.add")?;
+        self.build_bitcast_and_push_v128(val, "i8x16.add.bitcast")
     }
 
     fn visit_i8x16_add_sat_s(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i8_type().vec_type(16);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i8x16.add.sats.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i8x16.add.sats.val1")?;
+        let sadd = Intrinsic::find("llvm.sadd.sat").context("llvm.sadd.sat")?;
+        let sadd = sadd
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.sadd.sat.i8x16")?;
+        let val = self
+            .builder
+            .build_call(sadd, &[val1.into(), val2.into()], "i8x16.add.sats")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i8x16.add.sats.bitcast")
     }
 
     fn visit_i8x16_add_sat_u(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i8_type().vec_type(16);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i8x16.add.satu.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i8x16.add.satu.val1")?;
+        let uadd = Intrinsic::find("llvm.uadd.sat").context("llvm.uadd.sat")?;
+        let uadd = uadd
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.uadd.sat.i8x16")?;
+        let val = self
+            .builder
+            .build_call(uadd, &[val1.into(), val2.into()], "i8x16.add.satu")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i8x16.add.satu.bitcast")
     }
 
     fn visit_i8x16_sub(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i8_type().vec_type(16);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i8x16.sub.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i8x16.sub.val1")?;
+        let val = self.builder.build_int_sub(val1, val2, "i8x16.sub")?;
+        self.build_bitcast_and_push_v128(val, "i8x16.sub.bitcast")
     }
 
     fn visit_i8x16_sub_sat_s(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i8_type().vec_type(16);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i8x16.sub.sats.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i8x16.sub.sats.val1")?;
+        let ssub = Intrinsic::find("llvm.ssub.sat").context("llvm.ssub.sat")?;
+        let ssub = ssub
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.ssub.sat.i8x16")?;
+        let val = self
+            .builder
+            .build_call(ssub, &[val1.into(), val2.into()], "i8x16.sub.sats")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i8x16.sub.sats.bitcast")
     }
 
     fn visit_i8x16_sub_sat_u(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i8_type().vec_type(16);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i8x16.sub.satu.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i8x16.sub.satu.val1")?;
+        let ssub = Intrinsic::find("llvm.usub.sat").context("llvm.usub.sat")?;
+        let ssub = ssub
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.ssub.sat.i8x16")?;
+        let val = self
+            .builder
+            .build_call(ssub, &[val1.into(), val2.into()], "i8x16.sub.sats")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i8x16.sub.sats.bitcast")
     }
 
     fn visit_i8x16_min_s(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i8_type().vec_type(16);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i8x16.min_s.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i8x16.min_s.val1")?;
+        let smin = Intrinsic::find("llvm.smin").context("llvm.smin")?;
+        let smin = smin
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.smin.i8x16")?;
+        let val = self
+            .builder
+            .build_call(smin, &[val1.into(), val2.into()], "i8x16.min_s")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i8x16.min_s.bitcast")
     }
 
     fn visit_i8x16_min_u(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i8_type().vec_type(16);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i8x16.min_u.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i8x16.min_u.val1")?;
+        let umin = Intrinsic::find("llvm.umin").context("llvm.umin")?;
+        let umin = umin
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.umin.i8x16")?;
+        let val = self
+            .builder
+            .build_call(umin, &[val1.into(), val2.into()], "i8x16.min_u")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i8x16.min_u.bitcast")
     }
 
     fn visit_i8x16_max_s(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i8_type().vec_type(16);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i8x16.max_s.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i8x16.max_s.val1")?;
+        let smax = Intrinsic::find("llvm.smax").context("llvm.smax")?;
+        let smax = smax
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.smax.i8x16")?;
+        let val = self
+            .builder
+            .build_call(smax, &[val1.into(), val2.into()], "i8x16.max_s")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i8x16.max_s.bitcast")
     }
 
     fn visit_i8x16_max_u(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i8_type().vec_type(16);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i8x16.max_u.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i8x16.max_u.val1")?;
+        let umax = Intrinsic::find("llvm.umax").context("llvm.umax")?;
+        let umax = umax
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.umax.i8x16")?;
+        let val = self
+            .builder
+            .build_call(umax, &[val1.into(), val2.into()], "i8x16.max_u")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i8x16.max_u.bitcast")
     }
 
     fn visit_i8x16_avgr_u(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i8_type().vec_type(16);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i8x16.avgr_u.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i8x16.avgr_u.val1")?;
+        let ones = VectorType::const_vector(&[self.ctx.i8_type().const_int(1u64, false); 16]);
+        let val3 = self.builder.build_or(val1, val2, "i8x16.avgr_u.or")?;
+        let val3 = self.builder.build_and(val3, ones, "i8x16.avgr_u.and")?;
+        let val2 = self
+            .builder
+            .build_right_shift(val2, ones, false, "i8x16.avgr_u.lshr")?;
+        let val1 = self
+            .builder
+            .build_right_shift(val1, ones, false, "i8x16.avgr_u.lshr")?;
+        let val = self.builder.build_int_add(val1, val2, "i8x16.avgr_u.add")?;
+        let val = self.builder.build_int_add(val, val3, "i8x16.avgr_u.add")?;
+        self.build_bitcast_and_push_v128(val, "i8x16.avgr_u.bitcast")
     }
 
     fn visit_i16x8_extadd_pairwise_i8x16_s(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i16_type().vec_type(8);
+        let val =
+            self.build_pop_v128_and_bitcast(self.ctx.i8_type().vec_type(16), "i16x8.extadds")?;
+        let mut odd_mask = vec![];
+        let mut even_mask = vec![];
+        for i in 0..16 {
+            if i % 2 == 0 {
+                even_mask.push(self.ctx.i32_type().const_int(i as u64, false));
+            } else {
+                odd_mask.push(self.ctx.i32_type().const_int(i as u64, false));
+            }
+        }
+        let odd_mask = VectorType::const_vector(&odd_mask);
+        let even_mask = VectorType::const_vector(&even_mask);
+        let val1 = self
+            .builder
+            .build_shuffle_vector(val, val, even_mask, "i16x8.extadds.val1")?;
+        let val2 = self
+            .builder
+            .build_shuffle_vector(val, val, odd_mask, "i16x8.extadds.val2")?;
+        let val1 = self
+            .builder
+            .build_int_s_extend(val1, ty, "i16x8.extadds.val1.bitcast")?;
+        let val2 = self
+            .builder
+            .build_int_s_extend(val2, ty, "i16x8.extadds.val2.bitcast")?;
+        let val = self.builder.build_int_add(val1, val2, "i16x8.extadds")?;
+        self.build_bitcast_and_push_v128(val, "i16x8.extadds.bitcast")
     }
 
     fn visit_i16x8_extadd_pairwise_i8x16_u(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i16_type().vec_type(8);
+        let val =
+            self.build_pop_v128_and_bitcast(self.ctx.i8_type().vec_type(16), "i16x8.extadds")?;
+        let mut odd_mask = vec![];
+        let mut even_mask = vec![];
+        for i in 0..16 {
+            if i % 2 == 0 {
+                even_mask.push(self.ctx.i32_type().const_int(i as u64, false));
+            } else {
+                odd_mask.push(self.ctx.i32_type().const_int(i as u64, false));
+            }
+        }
+        let odd_mask = VectorType::const_vector(&odd_mask);
+        let even_mask = VectorType::const_vector(&even_mask);
+        let val1 = self
+            .builder
+            .build_shuffle_vector(val, val, even_mask, "i16x8.extadds.val1")?;
+        let val2 = self
+            .builder
+            .build_shuffle_vector(val, val, odd_mask, "i16x8.extadds.val2")?;
+        let val1 = self
+            .builder
+            .build_int_z_extend(val1, ty, "i16x8.extadds.val1.bitcast")?;
+        let val2 = self
+            .builder
+            .build_int_z_extend(val2, ty, "i16x8.extadds.val2.bitcast")?;
+        let val = self.builder.build_int_add(val1, val2, "i16x8.extadds")?;
+        self.build_bitcast_and_push_v128(val, "i16x8.extadds.bitcast")
     }
 
     fn visit_i16x8_abs(&mut self) -> Self::Output {
-        todo!()
+        let vec_ty = self.ctx.i16_type().vec_type(8);
+        let val = self.build_pop_v128_and_bitcast(vec_ty, "i16x8.abs.val")?;
+        let abs = Intrinsic::find("llvm.abs").context("llvm.abs")?;
+        let abs = abs
+            .get_declaration(&self.module, &[vec_ty.into()])
+            .context("llvm.abs.i16x8")?;
+        let is_int_min_posion = self.ctx.bool_type().const_zero();
+        let val =
+            self.builder
+                .build_call(abs, &[val.into(), is_int_min_posion.into()], "i16x8.abs")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i16x8.abs.bitcast")
     }
 
     fn visit_i16x8_neg(&mut self) -> Self::Output {
-        todo!()
+        let val =
+            self.build_pop_v128_and_bitcast(self.ctx.i16_type().vec_type(8), "i16x8.neg.val")?;
+        let val = self.builder.build_int_neg(val, "i16x8.neg")?;
+        self.build_bitcast_and_push_v128(val, "i16x8.neg.bitcast")
     }
 
     fn visit_i16x8_q15mulr_sat_s(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i16_type().vec_type(8);
+        let ty2 = self.ctx.i32_type().vec_type(8);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i16x8.q15mulr.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i16x8.q15mulr.val1")?;
+        let val2 = self
+            .builder
+            .build_int_s_extend(val2, ty2, "i16x8.q15mulr.val2.sext")?;
+        let val1 = self
+            .builder
+            .build_int_s_extend(val1, ty2, "i16x8.q15mulr.val1.sext")?;
+        let const_vec =
+            VectorType::const_vector(&[self.ctx.i32_type().const_int(0x4000 as u64, false); 8]);
+        let offset =
+            VectorType::const_vector(&[self.ctx.i32_type().const_int(15 as u64, false); 8]);
+        let val = self
+            .builder
+            .build_int_mul(val1, val2, "i16x8.q15mulr.mul")?;
+        let val = self
+            .builder
+            .build_int_add(val, const_vec, "i16x8.q15mulr.add")?;
+        let val = self
+            .builder
+            .build_right_shift(val, offset, true, "i16x8.q15mulr.ashr")?;
+
+        let min = (!0u32) & (!i16::MAX as u32);
+        let max = i16::MAX;
+        let const_vec = vec![self.ctx.i32_type().const_int(min as u64, true); 8];
+        let const_vec = VectorType::const_vector(&const_vec);
+        let smax_func = Intrinsic::find("llvm.smax").context("llvm.smax")?;
+        let smax_func = smax_func
+            .get_declaration(&self.module, &[ty2.into()])
+            .context("llvm.smax")?;
+        let val = self
+            .builder
+            .build_call(
+                smax_func,
+                &[val.into(), const_vec.into()],
+                "i16x8.q15mulr.call_smax",
+            )?
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+
+        let const_vec = vec![self.ctx.i32_type().const_int(max as u64, true); 8];
+        let const_vec = VectorType::const_vector(&const_vec);
+        let smin_func = Intrinsic::find("llvm.smin").context("llvm.smin")?;
+        let smin_func = smin_func
+            .get_declaration(&self.module, &[ty2.into()])
+            .context("llvm.smin")?;
+        let val = self
+            .builder
+            .build_call(
+                smin_func,
+                &[val.into(), const_vec.into()],
+                "i16x8.q15mulr.call_smin",
+            )?
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        let val = self
+            .builder
+            .build_int_truncate(val, ty, "i16x8.q15mulr.trunc")?;
+        self.build_bitcast_and_push_v128(val, "i16x8.q15mulr.bitcast")
     }
 
     fn visit_i16x8_all_true(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_all_true(self.ctx.i16_type().vec_type(8))
     }
 
     fn visit_i16x8_bitmask(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_bitmask(self.ctx.i16_type().vec_type(8))
     }
 
     fn visit_i16x8_narrow_i32x4_s(&mut self) -> Self::Output {
-        todo!()
+        let min = (!0u32) & (!i16::MAX as u32);
+        let max = i16::MAX;
+        self.build_v128_narrow(
+            self.ctx.i32_type(),
+            self.ctx.i16_type(),
+            min as u64,
+            max as u64,
+            128,
+            true,
+        )
     }
 
     fn visit_i16x8_narrow_i32x4_u(&mut self) -> Self::Output {
-        todo!()
+        let min = 0;
+        let max = u16::MAX;
+        self.build_v128_narrow(
+            self.ctx.i32_type(),
+            self.ctx.i16_type(),
+            min as u64,
+            max as u64,
+            128,
+            false,
+        )
     }
 
     fn visit_i16x8_extend_low_i8x16_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extend(self.ctx.i8_type(), self.ctx.i16_type(), 128, true, true)
     }
 
     fn visit_i16x8_extend_high_i8x16_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extend(self.ctx.i8_type(), self.ctx.i16_type(), 128, false, true)
     }
 
     fn visit_i16x8_extend_low_i8x16_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extend(self.ctx.i8_type(), self.ctx.i16_type(), 128, true, false)
     }
 
     fn visit_i16x8_extend_high_i8x16_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extend(self.ctx.i8_type(), self.ctx.i16_type(), 128, false, false)
     }
 
     fn visit_i16x8_shl(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_bit_shift(self.ctx.i16_type().vec_type(8), true, false)
     }
 
     fn visit_i16x8_shr_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_bit_shift(self.ctx.i16_type().vec_type(8), false, true)
     }
 
     fn visit_i16x8_shr_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_bit_shift(self.ctx.i16_type().vec_type(8), false, false)
     }
 
     fn visit_i16x8_add(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i16_type().vec_type(8);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i16x8.add.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i16x8.add.val1")?;
+        let val = self.builder.build_int_add(val1, val2, "i16x8.add")?;
+        self.build_bitcast_and_push_v128(val, "i16x8.add.bitcast")
     }
 
     fn visit_i16x8_add_sat_s(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i16_type().vec_type(8);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i16x8.add.sats.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i16x8.add.sats.val1")?;
+        let sadd = Intrinsic::find("llvm.sadd.sat").context("llvm.sadd.sat")?;
+        let sadd = sadd
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.sadd.sat.i16x8")?;
+        let val = self
+            .builder
+            .build_call(sadd, &[val1.into(), val2.into()], "i16x8.add.sats")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i16x8.add.sats.bitcast")
     }
 
     fn visit_i16x8_add_sat_u(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i16_type().vec_type(8);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i16x8.add.satu.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i16x8.add.satu.val1")?;
+        let sadd = Intrinsic::find("llvm.uadd.sat").context("llvm.uadd.sat")?;
+        let sadd = sadd
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.uadd.sat.i16x8")?;
+        let val = self
+            .builder
+            .build_call(sadd, &[val1.into(), val2.into()], "i16x8.add.satu")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i16x8.add.satu.bitcast")
     }
 
     fn visit_i16x8_sub(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i16_type().vec_type(8);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i16x8.sub.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i16x8.sub.val1")?;
+        let val = self.builder.build_int_sub(val1, val2, "i16x8.sub")?;
+        self.build_bitcast_and_push_v128(val, "i16x8.sub.bitcast")
     }
 
     fn visit_i16x8_sub_sat_s(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i16_type().vec_type(8);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i16x8.sub.sats.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i16x8.sub.sats.val1")?;
+        let sadd = Intrinsic::find("llvm.ssub.sat").context("llvm.ssub.sat")?;
+        let sadd = sadd
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.ssub.sat.i16x8")?;
+        let val = self
+            .builder
+            .build_call(sadd, &[val1.into(), val2.into()], "i16x8.sub.sats")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i16x8.sub.sats.bitcast")
     }
 
     fn visit_i16x8_sub_sat_u(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i16_type().vec_type(8);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i16x8.sub.satu.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i16x8.sub.satu.val1")?;
+        let sadd = Intrinsic::find("llvm.usub.sat").context("llvm.usub.sat")?;
+        let sadd = sadd
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.usub.sat.i16x8")?;
+        let val = self
+            .builder
+            .build_call(sadd, &[val1.into(), val2.into()], "i16x8.sub.satu")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i16x8.sub.satu.bitcast")
     }
 
     fn visit_i16x8_mul(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i16_type().vec_type(8);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i16x8.mul.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i16x8.mul.val1")?;
+        let val = self.builder.build_int_mul(val1, val2, "i16x8.mul")?;
+        self.build_bitcast_and_push_v128(val, "i16x8.mul.bitcast")
     }
 
     fn visit_i16x8_min_s(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i16_type().vec_type(8);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i16x8.min_s.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i16x8.min_s.val1")?;
+        let smin = Intrinsic::find("llvm.smin").context("llvm.smin")?;
+        let smin = smin
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.smin.i16x8")?;
+        let val = self
+            .builder
+            .build_call(smin, &[val1.into(), val2.into()], "i16x8.min_s")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i16x8.min_s.bitcast")
     }
 
     fn visit_i16x8_min_u(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i16_type().vec_type(8);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i16x8.min_u.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i16x8.min_u.val1")?;
+        let smin = Intrinsic::find("llvm.umin").context("llvm.umin")?;
+        let smin = smin
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.umin.i16x8")?;
+        let val = self
+            .builder
+            .build_call(smin, &[val1.into(), val2.into()], "i16x8.min_u")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i16x8.min_u.bitcast")
     }
 
     fn visit_i16x8_max_s(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i16_type().vec_type(8);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i16x8.max_s.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i16x8.max_s.val1")?;
+        let smin = Intrinsic::find("llvm.smax").context("llvm.smax")?;
+        let smin = smin
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.smax.i16x8")?;
+        let val = self
+            .builder
+            .build_call(smin, &[val1.into(), val2.into()], "i16x8.max_s")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i16x8.max_s.bitcast")
     }
 
     fn visit_i16x8_max_u(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i16_type().vec_type(8);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i16x8.max_u.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i16x8.max_u.val1")?;
+        let smin = Intrinsic::find("llvm.umax").context("llvm.umax")?;
+        let smin = smin
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.umax.i16x8")?;
+        let val = self
+            .builder
+            .build_call(smin, &[val1.into(), val2.into()], "i16x8.max_u")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i16x8.max_u.bitcast")
     }
 
     fn visit_i16x8_avgr_u(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i16_type().vec_type(8);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i16x8.avgr_u.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i16x8.avgr_u.val1")?;
+        let ones = VectorType::const_vector(&[self.ctx.i16_type().const_int(1u64, false); 8]);
+        let val3 = self.builder.build_or(val1, val2, "i16x8.avgr_u.or")?;
+        let val3 = self.builder.build_and(val3, ones, "i16x8.avgr_u.and")?;
+        let val2 = self
+            .builder
+            .build_right_shift(val2, ones, false, "i16x8.avgr_u.lshr")?;
+        let val1 = self
+            .builder
+            .build_right_shift(val1, ones, false, "i16x8.avgr_u.lshr")?;
+        let val = self.builder.build_int_add(val1, val2, "i16x8.avgr_u.add")?;
+        let val = self.builder.build_int_add(val, val3, "i16x8.avgr_u.add")?;
+        self.build_bitcast_and_push_v128(val, "i16x8.avgr_u.bitcast")
     }
 
     fn visit_i16x8_extmul_low_i8x16_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extmul(self.ctx.i8_type(), self.ctx.i16_type(), 128, true, true)
     }
 
     fn visit_i16x8_extmul_high_i8x16_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extmul(self.ctx.i8_type(), self.ctx.i16_type(), 128, false, true)
     }
 
     fn visit_i16x8_extmul_low_i8x16_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extmul(self.ctx.i8_type(), self.ctx.i16_type(), 128, true, false)
     }
 
     fn visit_i16x8_extmul_high_i8x16_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extmul(self.ctx.i8_type(), self.ctx.i16_type(), 128, false, false)
     }
 
     fn visit_i32x4_extadd_pairwise_i16x8_s(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i32_type().vec_type(4);
+        let val =
+            self.build_pop_v128_and_bitcast(self.ctx.i16_type().vec_type(8), "i32x4.extadds")?;
+        let mut odd_mask = vec![];
+        let mut even_mask = vec![];
+        for i in 0..8 {
+            if i % 2 == 0 {
+                even_mask.push(self.ctx.i32_type().const_int(i as u64, false));
+            } else {
+                odd_mask.push(self.ctx.i32_type().const_int(i as u64, false));
+            }
+        }
+        let odd_mask = VectorType::const_vector(&odd_mask);
+        let even_mask = VectorType::const_vector(&even_mask);
+        let val1 = self
+            .builder
+            .build_shuffle_vector(val, val, even_mask, "i32x4.extadds.val1")?;
+        let val2 = self
+            .builder
+            .build_shuffle_vector(val, val, odd_mask, "i32x4.extadds.val2")?;
+        let val1 = self
+            .builder
+            .build_int_s_extend(val1, ty, "i32x4.extadds.val1.bitcast")?;
+        let val2 = self
+            .builder
+            .build_int_s_extend(val2, ty, "i32x4.extadds.val2.bitcast")?;
+        let val = self.builder.build_int_add(val1, val2, "i32x4.extadds")?;
+        self.build_bitcast_and_push_v128(val, "i32x4.extadds.bitcast")
     }
 
     fn visit_i32x4_extadd_pairwise_i16x8_u(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i32_type().vec_type(4);
+        let val =
+            self.build_pop_v128_and_bitcast(self.ctx.i16_type().vec_type(8), "i32x4.extaddu")?;
+        let mut odd_mask = vec![];
+        let mut even_mask = vec![];
+        for i in 0..8 {
+            if i % 2 == 0 {
+                even_mask.push(self.ctx.i32_type().const_int(i as u64, false));
+            } else {
+                odd_mask.push(self.ctx.i32_type().const_int(i as u64, false));
+            }
+        }
+        let odd_mask = VectorType::const_vector(&odd_mask);
+        let even_mask = VectorType::const_vector(&even_mask);
+        let val1 = self
+            .builder
+            .build_shuffle_vector(val, val, even_mask, "i32x4.extaddu.val1")?;
+        let val2 = self
+            .builder
+            .build_shuffle_vector(val, val, odd_mask, "i32x4.extaddu.val2")?;
+        let val1 = self
+            .builder
+            .build_int_z_extend(val1, ty, "i32x4.extaddu.val1.bitcast")?;
+        let val2 = self
+            .builder
+            .build_int_z_extend(val2, ty, "i32x4.extaddu.val2.bitcast")?;
+        let val = self.builder.build_int_add(val1, val2, "i32x4.extaddu")?;
+        self.build_bitcast_and_push_v128(val, "i32x4.extaddu.bitcast")
     }
 
     fn visit_i32x4_abs(&mut self) -> Self::Output {
-        todo!()
+        let vec_ty = self.ctx.i32_type().vec_type(4);
+        let val = self.build_pop_v128_and_bitcast(vec_ty, "i32x4.abs.val")?;
+        let abs = Intrinsic::find("llvm.abs").context("llvm.abs")?;
+        let abs = abs
+            .get_declaration(&self.module, &[vec_ty.into()])
+            .context("llvm.abs.i32x4")?;
+        let is_int_min_posion = self.ctx.bool_type().const_zero();
+        let val =
+            self.builder
+                .build_call(abs, &[val.into(), is_int_min_posion.into()], "i32x4.abs")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i32x4.abs.bitcast")
     }
 
     fn visit_i32x4_neg(&mut self) -> Self::Output {
-        todo!()
+        let val =
+            self.build_pop_v128_and_bitcast(self.ctx.i32_type().vec_type(4), "i32x4.neg.val")?;
+        let val = self.builder.build_int_neg(val, "i32x4.neg")?;
+        self.build_bitcast_and_push_v128(val, "i32x4.neg.bitcast")
     }
 
     fn visit_i32x4_all_true(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_all_true(self.ctx.i32_type().vec_type(4))
     }
 
     fn visit_i32x4_bitmask(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_bitmask(self.ctx.i32_type().vec_type(4))
     }
 
     fn visit_i32x4_extend_low_i16x8_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extend(self.ctx.i16_type(), self.ctx.i32_type(), 128, true, true)
     }
 
     fn visit_i32x4_extend_high_i16x8_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extend(self.ctx.i16_type(), self.ctx.i32_type(), 128, false, true)
     }
 
     fn visit_i32x4_extend_low_i16x8_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extend(self.ctx.i16_type(), self.ctx.i32_type(), 128, true, false)
     }
 
     fn visit_i32x4_extend_high_i16x8_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extend(self.ctx.i16_type(), self.ctx.i32_type(), 128, false, false)
     }
 
     fn visit_i32x4_shl(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_bit_shift(self.ctx.i32_type().vec_type(4), true, false)
     }
 
     fn visit_i32x4_shr_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_bit_shift(self.ctx.i32_type().vec_type(4), false, true)
     }
 
     fn visit_i32x4_shr_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_bit_shift(self.ctx.i32_type().vec_type(4), false, false)
     }
 
     fn visit_i32x4_add(&mut self) -> Self::Output {
-        todo!()
+        let vec_ty = self.ctx.i32_type().vec_type(4);
+        let val2 = self.build_pop_v128_and_bitcast(vec_ty, "i32x4.add.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(vec_ty, "i32x4.add.val1")?;
+        let val = self.builder.build_int_add(val1, val2, "i32x4.add")?;
+        self.build_bitcast_and_push_v128(val, "i32x4.add.bitcast")
     }
 
     fn visit_i32x4_sub(&mut self) -> Self::Output {
-        todo!()
+        let vec_ty = self.ctx.i32_type().vec_type(4);
+        let val2 = self.build_pop_v128_and_bitcast(vec_ty, "i32x4.sub.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(vec_ty, "i32x4.sub.val1")?;
+        let val = self.builder.build_int_sub(val1, val2, "i32x4.sub")?;
+        self.build_bitcast_and_push_v128(val, "i32x4.sub.bitcast")
     }
 
     fn visit_i32x4_mul(&mut self) -> Self::Output {
-        todo!()
+        let vec_ty = self.ctx.i32_type().vec_type(4);
+        let val2 = self.build_pop_v128_and_bitcast(vec_ty, "i32x4.mul.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(vec_ty, "ix4.mul.val1")?;
+        let val = self.builder.build_int_mul(val1, val2, "i32x4.mul")?;
+        self.build_bitcast_and_push_v128(val, "i32x4.mul.bitcast")
     }
 
     fn visit_i32x4_min_s(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i32_type().vec_type(4);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i32x4.min_s.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i32x4.min_s.val1")?;
+        let smin = Intrinsic::find("llvm.smin").context("llvm.smin")?;
+        let smin = smin
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.smin.i32x4")?;
+        let val = self
+            .builder
+            .build_call(smin, &[val1.into(), val2.into()], "i32x4.min_s")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i32x4.min_s.bitcast")
     }
 
     fn visit_i32x4_min_u(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i32_type().vec_type(4);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i32x4.min_u.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i32x4.min_u.val1")?;
+        let smin = Intrinsic::find("llvm.umin").context("llvm.umin")?;
+        let smin = smin
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.umin.i32x4")?;
+        let val = self
+            .builder
+            .build_call(smin, &[val1.into(), val2.into()], "i32x4.min_u")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i32x4.min_u.bitcast")
     }
 
     fn visit_i32x4_max_s(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i32_type().vec_type(4);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i32x4.max_s.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i32x4.max_s.val1")?;
+        let smin = Intrinsic::find("llvm.smax").context("llvm.smax")?;
+        let smin = smin
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.smax.i32x4")?;
+        let val = self
+            .builder
+            .build_call(smin, &[val1.into(), val2.into()], "i32x4.max_s")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i32x4.max_s.bitcast")
     }
 
     fn visit_i32x4_max_u(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i32_type().vec_type(4);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i32x4.max_u.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i32x4.max_u.val1")?;
+        let smin = Intrinsic::find("llvm.umax").context("llvm.umax")?;
+        let smin = smin
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.umax.i32x4")?;
+        let val = self
+            .builder
+            .build_call(smin, &[val1.into(), val2.into()], "i32x4.max_u")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i32x4.max_u.bitcast")
     }
 
     fn visit_i32x4_dot_i16x8_s(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.i16_type().vec_type(8);
+        let ty2 = self.ctx.i32_type().vec_type(8);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "i32x4.dot.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "i32x4.dot.val1")?;
+        let val2 = self
+            .builder
+            .build_int_s_extend(val2, ty2, "i32x4.dot.val2.sext")?;
+        let val1 = self
+            .builder
+            .build_int_s_extend(val1, ty2, "i32x4.dot.val1.sext")?;
+        let val = self.builder.build_int_mul(val1, val2, "i32x4.dot.mul")?;
+        let mut odd_mask = vec![];
+        let mut even_mask = vec![];
+        for i in 0..8 {
+            if i % 2 == 0 {
+                even_mask.push(self.ctx.i32_type().const_int(i as u64, false));
+            } else {
+                odd_mask.push(self.ctx.i32_type().const_int(i as u64, false));
+            }
+        }
+        let even_mask = VectorType::const_vector(&even_mask);
+        let odd_mask = VectorType::const_vector(&odd_mask);
+        let val1 =
+            self.builder
+                .build_shuffle_vector(val, val, even_mask, "i32x4.dot.val.shuffle1")?;
+        let val2 =
+            self.builder
+                .build_shuffle_vector(val, val, odd_mask, "i32x4.dot.val.shuffle2")?;
+        let val = self.builder.build_int_add(val1, val2, "i32x4.dot.add")?;
+        self.build_bitcast_and_push_v128(val, "i32x4.dot.bitcast")
     }
 
     fn visit_i32x4_extmul_low_i16x8_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extmul(self.ctx.i16_type(), self.ctx.i32_type(), 128, true, true)
     }
 
     fn visit_i32x4_extmul_high_i16x8_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extmul(self.ctx.i16_type(), self.ctx.i32_type(), 128, false, true)
     }
 
     fn visit_i32x4_extmul_low_i16x8_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extmul(self.ctx.i16_type(), self.ctx.i32_type(), 128, true, false)
     }
 
     fn visit_i32x4_extmul_high_i16x8_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extmul(self.ctx.i16_type(), self.ctx.i32_type(), 128, false, false)
     }
 
     fn visit_i64x2_abs(&mut self) -> Self::Output {
-        todo!()
+        let vec_ty = self.ctx.i64_type().vec_type(2);
+        let val = self.frame_pop().context("i64x2.abs.val")?.get_v128()?;
+        let abs = Intrinsic::find("llvm.abs").context("llvm.abs")?;
+        let abs = abs
+            .get_declaration(&self.module, &[vec_ty.into()])
+            .context("llvm.abs.i64x2")?;
+        let is_int_min_posion = self.ctx.bool_type().const_zero();
+        let val =
+            self.builder
+                .build_call(abs, &[val.into(), is_int_min_posion.into()], "i64x2.abs")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.frame_push(FrameValue::V128(val));
+        Ok(())
     }
 
     fn visit_i64x2_neg(&mut self) -> Self::Output {
-        todo!()
+        let val = self.frame_pop().context("i64x2.neg.val")?.get_v128()?;
+        let val = self.builder.build_int_neg(val, "i64x2.neg")?;
+        self.frame_push(FrameValue::V128(val));
+        Ok(())
     }
 
     fn visit_i64x2_all_true(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_all_true(self.ctx.i64_type().vec_type(2))
     }
 
     fn visit_i64x2_bitmask(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_bitmask(self.ctx.i64_type().vec_type(2))
     }
 
     fn visit_i64x2_extend_low_i32x4_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extend(self.ctx.i32_type(), self.ctx.i64_type(), 128, true, true)
     }
 
     fn visit_i64x2_extend_high_i32x4_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extend(self.ctx.i32_type(), self.ctx.i64_type(), 128, false, true)
     }
 
     fn visit_i64x2_extend_low_i32x4_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extend(self.ctx.i32_type(), self.ctx.i64_type(), 128, true, false)
     }
 
     fn visit_i64x2_extend_high_i32x4_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extend(self.ctx.i32_type(), self.ctx.i64_type(), 128, false, false)
     }
 
     fn visit_i64x2_shl(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_bit_shift(self.ctx.i64_type().vec_type(2), true, false)
     }
 
     fn visit_i64x2_shr_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_bit_shift(self.ctx.i64_type().vec_type(2), false, true)
     }
 
     fn visit_i64x2_shr_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_bit_shift(self.ctx.i64_type().vec_type(2), false, false)
     }
 
     fn visit_i64x2_add(&mut self) -> Self::Output {
-        todo!()
+        let val2 = self.frame_pop().context("i64x2.add.val2")?.get_v128()?;
+        let val1 = self.frame_pop().context("i64x2.add.val1")?.get_v128()?;
+        let val = self.builder.build_int_add(val1, val2, "i64x2.add")?;
+        self.frame_push(FrameValue::V128(val));
+        Ok(())
     }
 
     fn visit_i64x2_sub(&mut self) -> Self::Output {
-        todo!()
+        let val2 = self.frame_pop().context("i64x2.sub.val2")?.get_v128()?;
+        let val1 = self.frame_pop().context("i64x2.sub.val1")?.get_v128()?;
+        let val = self.builder.build_int_sub(val1, val2, "i64x2.sub")?;
+        self.frame_push(FrameValue::V128(val));
+        Ok(())
     }
 
     fn visit_i64x2_mul(&mut self) -> Self::Output {
-        todo!()
+        let val2 = self.frame_pop().context("i64x2.mul.val2")?.get_v128()?;
+        let val1 = self.frame_pop().context("i64x2.mul.val1")?.get_v128()?;
+        let val = self.builder.build_int_mul(val1, val2, "i64x2.mul")?;
+        self.frame_push(FrameValue::V128(val));
+        Ok(())
     }
 
     fn visit_i64x2_extmul_low_i32x4_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extmul(self.ctx.i32_type(), self.ctx.i64_type(), 128, true, true)
     }
 
     fn visit_i64x2_extmul_high_i32x4_s(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extmul(self.ctx.i32_type(), self.ctx.i64_type(), 128, false, true)
     }
 
     fn visit_i64x2_extmul_low_i32x4_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extmul(self.ctx.i32_type(), self.ctx.i64_type(), 128, true, false)
     }
 
     fn visit_i64x2_extmul_high_i32x4_u(&mut self) -> Self::Output {
-        todo!()
+        self.build_v128_extmul(self.ctx.i32_type(), self.ctx.i64_type(), 128, false, false)
     }
 
     fn visit_f32x4_ceil(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f32_type().vec_type(4);
+        let val = self.build_pop_v128_and_bitcast(ty, "f32x4.ceil")?;
+        let ceil = Intrinsic::find("llvm.ceil").context("llvm.ceil")?;
+        let ceil = ceil
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.ceil.f32x4")?;
+        let val = self.builder.build_call(ceil, &[val.into()], "f32x4.ceil")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "f32x4.ceil.bitcast")
     }
 
     fn visit_f32x4_floor(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f32_type().vec_type(4);
+        let val = self.build_pop_v128_and_bitcast(ty, "f32x4.floor")?;
+        let floor = Intrinsic::find("llvm.floor").context("llvm.floor")?;
+        let floor = floor
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.floor.f32x4")?;
+        let val = self
+            .builder
+            .build_call(floor, &[val.into()], "f32x4.floor")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "f32x4.floor.bitcast")
     }
 
     fn visit_f32x4_trunc(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f32_type().vec_type(4);
+        let val = self.build_pop_v128_and_bitcast(ty, "f32x4.trunc")?;
+        let trunc = Intrinsic::find("llvm.trunc").context("llvm.trunc")?;
+        let trunc = trunc
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.trunc.f32x4")?;
+        let val = self
+            .builder
+            .build_call(trunc, &[val.into()], "f32x4.trunc")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "f32x4.trunc.bitcast")
     }
 
     fn visit_f32x4_nearest(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f32_type().vec_type(4);
+        let val = self.build_pop_v128_and_bitcast(ty, "f32x4.nearest")?;
+        let nearest = Intrinsic::find("llvm.rint").context("llvm.rint")?;
+        let nearest = nearest
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.rint.f32x4")?;
+        let val = self
+            .builder
+            .build_call(nearest, &[val.into()], "f32x4.nearest")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "f32x4.nearest.bitcast")
     }
 
     fn visit_f32x4_abs(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f32_type().vec_type(4);
+        let val = self.build_pop_v128_and_bitcast(ty, "f32x4.abs")?;
+        let fabs = Intrinsic::find("llvm.fabs").context("llvm.fabs")?;
+        let fabs = fabs
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.fabs.f32x4")?;
+        let val = self.builder.build_call(fabs, &[val.into()], "f32x4.abs")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "f32x4.abs.bitcast")
     }
 
     fn visit_f32x4_neg(&mut self) -> Self::Output {
-        todo!()
+        let val =
+            self.build_pop_v128_and_bitcast(self.ctx.f32_type().vec_type(4), "f32x4.neg.val")?;
+        let val = self.builder.build_float_neg(val, "f32x4.neg")?;
+        self.build_bitcast_and_push_v128(val, "f32x4.neg.bitcast")
     }
 
     fn visit_f32x4_sqrt(&mut self) -> Self::Output {
-        todo!()
+        let vec_ty = self.ctx.f32_type().vec_type(4);
+        let val = self.build_pop_v128_and_bitcast(vec_ty, "f32x4.sqrt.val")?;
+        let sqrt = Intrinsic::find("llvm.sqrt").context("llvm.sqrt.f32x4")?;
+        let sqrt = sqrt
+            .get_declaration(&self.module, &[vec_ty.into()])
+            .context("llvm.sqrt.f32x4")?;
+        let val = self.builder.build_call(sqrt, &[val.into()], "f32x4.sqrt")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "f32x4.sqrt.bitcast")
     }
 
     fn visit_f32x4_add(&mut self) -> Self::Output {
-        todo!()
+        let vec_ty = self.ctx.f32_type().vec_type(4);
+        let val2 = self.build_pop_v128_and_bitcast(vec_ty, "f32x4.add.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(vec_ty, "f32x4.add.val1")?;
+        let val = self.builder.build_float_add(val1, val2, "f32x4.add")?;
+        self.build_bitcast_and_push_v128(val, "f32x4.add.bitcast")
     }
 
     fn visit_f32x4_sub(&mut self) -> Self::Output {
-        todo!()
+        let vec_ty = self.ctx.f32_type().vec_type(4);
+        let val2 = self.build_pop_v128_and_bitcast(vec_ty, "f32x4.sub.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(vec_ty, "f32x4.sub.val1")?;
+        let val = self.builder.build_float_sub(val1, val2, "f32x4.sub")?;
+        self.build_bitcast_and_push_v128(val, "f32x4.sub.bitcast")
     }
 
     fn visit_f32x4_mul(&mut self) -> Self::Output {
-        todo!()
+        let vec_ty = self.ctx.f32_type().vec_type(4);
+        let val2 = self.build_pop_v128_and_bitcast(vec_ty, "f32x4.mul.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(vec_ty, "f32x4.mul.val1")?;
+        let val = self.builder.build_float_mul(val1, val2, "f32x4.mul")?;
+        self.build_bitcast_and_push_v128(val, "f32x4.mul.bitcast")
     }
 
     fn visit_f32x4_div(&mut self) -> Self::Output {
-        todo!()
+        let vec_ty = self.ctx.f32_type().vec_type(4);
+        let val2 = self.build_pop_v128_and_bitcast(vec_ty, "f32x4.div.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(vec_ty, "f32x4.div.val1")?;
+        let val = self.builder.build_float_div(val1, val2, "f32x4.div")?;
+        self.build_bitcast_and_push_v128(val, "f32x4.div.bitcast")
     }
 
     fn visit_f32x4_min(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f32_type().vec_type(4);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "f32x4.min.rhs")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "f32x4.min.lhs")?;
+        let min = Intrinsic::find("llvm.minimum").context("llvm.minimum")?;
+        let min = min
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.minimum.f32x4")?;
+        let val = self
+            .builder
+            .build_call(min, &[val1.into(), val2.into()], "f32x4.min")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        let val = self
+            .check_float_nan_quite_bit(val, false, true)?
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "f32x4.min.bitcast")
     }
 
     fn visit_f32x4_max(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f32_type().vec_type(4);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "f32x4.max.rhs")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "f32x4.max.lhs")?;
+        let min = Intrinsic::find("llvm.maximum").context("llvm.maximum")?;
+        let min = min
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.maximum.f32x4")?;
+        let val = self
+            .builder
+            .build_call(min, &[val1.into(), val2.into()], "f32x4.max")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        let val = self
+            .check_float_nan_quite_bit(val, false, true)?
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "f32x4.max.bitcast")
     }
 
     fn visit_f32x4_pmin(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f32_type().vec_type(4);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "f32x4.pmin.rhs")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "f32x4.pmin.lhs")?;
+        // The result will be false if either of them is NAN or val2 >= val1
+        let cond =
+            self.builder
+                .build_float_compare(FloatPredicate::OLT, val2, val1, "f32x4.pmin.fcmp")?;
+        let val = self
+            .builder
+            .build_select(cond, val2, val1, "f32x4.pmin.select")?
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "f32x4.pmin.bitcast")
     }
 
     fn visit_f32x4_pmax(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f32_type().vec_type(4);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "f32x4.pmax.rhs")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "f32x4.pmax.lhs")?;
+        // The result will be false if either of them is NAN or val2 >= val1
+        let cond =
+            self.builder
+                .build_float_compare(FloatPredicate::OGT, val2, val1, "f32x4.pmax.fcmp")?;
+        let val = self
+            .builder
+            .build_select(cond, val2, val1, "f32x4.pmax.select")?
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "f32x4.pmax.bitcast")
     }
 
     fn visit_f64x2_ceil(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f64_type().vec_type(2);
+        let val = self.build_pop_v128_and_bitcast(ty, "f64x2.ceil")?;
+        let ceil = Intrinsic::find("llvm.ceil").context("llvm.ceil")?;
+        let ceil = ceil
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.ceil.f32x4")?;
+        let val = self.builder.build_call(ceil, &[val.into()], "f64x2.ceil")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "f64x2.ceil.bitcast")
     }
 
     fn visit_f64x2_floor(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f64_type().vec_type(2);
+        let val = self.build_pop_v128_and_bitcast(ty, "f64x2.floor")?;
+        let floor = Intrinsic::find("llvm.floor").context("llvm.floor")?;
+        let floor = floor
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.floor.f64x2")?;
+        let val = self
+            .builder
+            .build_call(floor, &[val.into()], "f64x2.floor")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "f64x2.floor.bitcast")
     }
 
     fn visit_f64x2_trunc(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f64_type().vec_type(2);
+        let val = self.build_pop_v128_and_bitcast(ty, "f64x2.trunc")?;
+        let trunc = Intrinsic::find("llvm.trunc").context("llvm.trunc")?;
+        let trunc = trunc
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.trunc.f64x2")?;
+        let val = self
+            .builder
+            .build_call(trunc, &[val.into()], "f64x2.trunc")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "f64x2.trunc.bitcast")
     }
 
     fn visit_f64x2_nearest(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f64_type().vec_type(2);
+        let val = self.build_pop_v128_and_bitcast(ty, "f64x2.nearest")?;
+        let nearest = Intrinsic::find("llvm.rint").context("llvm.rint")?;
+        let nearest = nearest
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.rint.f64x2")?;
+        let val = self
+            .builder
+            .build_call(nearest, &[val.into()], "f64x2.nearest")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "f64x2.nearest.bitcast")
     }
 
     fn visit_f64x2_abs(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f64_type().vec_type(2);
+        let val = self.build_pop_v128_and_bitcast(ty, "f64x2.abs")?;
+        let fabs = Intrinsic::find("llvm.fabs").context("llvm.fabs")?;
+        let fabs = fabs
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.fabs.f64x2")?;
+        let val = self.builder.build_call(fabs, &[val.into()], "f64x2.abs")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "f64x2.abs.bitcast")
     }
 
     fn visit_f64x2_neg(&mut self) -> Self::Output {
-        todo!()
+        let val =
+            self.build_pop_v128_and_bitcast(self.ctx.f64_type().vec_type(2), "f64x2.neg.val")?;
+        let val = self.builder.build_float_neg(val, "f64x2.neg")?;
+        self.build_bitcast_and_push_v128(val, "f64x2.neg.bitcast")
     }
 
     fn visit_f64x2_sqrt(&mut self) -> Self::Output {
-        todo!()
+        let vec_ty = self.ctx.f64_type().vec_type(2);
+        let val = self.build_pop_v128_and_bitcast(vec_ty, "f64x2.sqrt.val")?;
+        let sqrt = Intrinsic::find("llvm.sqrt").context("llvm.sqrt.f64x2")?;
+        let sqrt = sqrt
+            .get_declaration(&self.module, &[vec_ty.into()])
+            .context("llvm.sqrt.f64x2")?;
+        let val = self.builder.build_call(sqrt, &[val.into()], "f64x2.sqrt")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "f64x2.sqrt.bitcast")
     }
 
     fn visit_f64x2_add(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f64_type().vec_type(2);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "f64x2.add.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "f64x2.add.val1")?;
+        let val = self.builder.build_float_add(val1, val2, "f64x2.add")?;
+        self.build_bitcast_and_push_v128(val, "f64x2.add.bitcast")
     }
 
     fn visit_f64x2_sub(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f64_type().vec_type(2);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "f64x2.sub.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "f64x2.sub.val1")?;
+        let val = self.builder.build_float_sub(val1, val2, "f64x2.sub")?;
+        self.build_bitcast_and_push_v128(val, "f64x2.sub.bitcast")
     }
 
     fn visit_f64x2_mul(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f64_type().vec_type(2);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "f64x2.mul.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "f64x2.mul.val1")?;
+        let val = self.builder.build_float_mul(val1, val2, "f64x2.mul")?;
+        self.build_bitcast_and_push_v128(val, "f64x2.mul.bitcast")
     }
 
     fn visit_f64x2_div(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f64_type().vec_type(2);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "f64x2.div.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "f64x2.div.val1")?;
+        let val = self.builder.build_float_div(val1, val2, "f64x2.div")?;
+        self.build_bitcast_and_push_v128(val, "f64x2.div.bitcast")
     }
 
     fn visit_f64x2_min(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f64_type().vec_type(2);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "f64x2.min.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "f64x2.min.val1")?;
+        let min = Intrinsic::find("llvm.minimum").context("llvm.minimum")?;
+        let min = min
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.minimum.f64x2")?;
+        let val = self
+            .builder
+            .build_call(min, &[val1.into(), val2.into()], "f64x2.min")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        let val = self
+            .check_float_nan_quite_bit(val, true, true)?
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "f64x2.min.bitcast")
     }
 
     fn visit_f64x2_max(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f64_type().vec_type(2);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "f64x2.max.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "f64x2.max.val1")?;
+        let min = Intrinsic::find("llvm.maximum").context("llvm.maximum")?;
+        let min = min
+            .get_declaration(&self.module, &[ty.into()])
+            .context("llvm.maximum.f64x2")?;
+        let val = self
+            .builder
+            .build_call(min, &[val1.into(), val2.into()], "f64x2.max")?;
+        let val = val
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        let val = self
+            .check_float_nan_quite_bit(val, true, true)?
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "f64x2.max.bitcast")
     }
 
     fn visit_f64x2_pmin(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f64_type().vec_type(2);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "f64x2.pmin.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "f64x2.pmin.val1")?;
+        // The result will be false if either of them is NAN or val2 >= val1
+        let cond =
+            self.builder
+                .build_float_compare(FloatPredicate::OLT, val2, val1, "f64x2.pmin.fcmp")?;
+        let val = self
+            .builder
+            .build_select(cond, val2, val1, "f64x2.pmin.select")?
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "f64x2.pmin.bitcast")
     }
 
     fn visit_f64x2_pmax(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f64_type().vec_type(2);
+        let val2 = self.build_pop_v128_and_bitcast(ty, "f64x2.pmax.val2")?;
+        let val1 = self.build_pop_v128_and_bitcast(ty, "f64x2.pmax.val1")?;
+        // The result will be false if either of them is NAN or val2 >= val1
+        let cond =
+            self.builder
+                .build_float_compare(FloatPredicate::OGT, val2, val1, "f64x2.pmax.fcmp")?;
+        let val = self
+            .builder
+            .build_select(cond, val2, val1, "f64x2.pmax.select")?
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "f64x2.pmax.bitcast")
     }
 
     fn visit_i32x4_trunc_sat_f32x4_s(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f32_type().vec_type(4);
+        let ty2 = self.ctx.i32_type().vec_type(4);
+        let val = self.build_pop_v128_and_bitcast(ty, "i32x4.truncsats")?;
+        let fptosi = Intrinsic::find("llvm.fptosi.sat").context("llvm.fptosi.sat")?;
+        let fptosi = fptosi
+            .get_declaration(&self.module, &[ty2.into(), ty.into()])
+            .context("llvm.fptosi.i32x4.f32x4")?;
+        let val = self
+            .builder
+            .build_call(fptosi, &[val.into()], "i32x4.truncsats.call_intrinsic")?
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i32x4.truncsats.bitcast")
     }
 
     fn visit_i32x4_trunc_sat_f32x4_u(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f32_type().vec_type(4);
+        let ty2 = self.ctx.i32_type().vec_type(4);
+        let val = self.build_pop_v128_and_bitcast(ty, "i32x4.truncsatu")?;
+        let fptosu = Intrinsic::find("llvm.fptoui.sat").context("llvm.fptoui.sat")?;
+        let fptosu = fptosu
+            .get_declaration(&self.module, &[ty2.into(), ty.into()])
+            .context("llvm.fptoui.i32x4.f32x4")?;
+        let val = self
+            .builder
+            .build_call(fptosu, &[val.into()], "i32x4.truncsatu.call_intrinsic")?
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        self.build_bitcast_and_push_v128(val, "i32x4.truncsatu.bitcast")
     }
 
     fn visit_f32x4_convert_i32x4_s(&mut self) -> Self::Output {
-        todo!()
+        let val = self
+            .build_pop_v128_and_bitcast(self.ctx.i32_type().vec_type(4), "f32x4.convert_i32x4_s")?;
+        let float = self.builder.build_signed_int_to_float(
+            val,
+            self.ctx.f32_type().vec_type(4),
+            "f32x4.convert_i32x4_s",
+        )?;
+        self.build_bitcast_and_push_v128(float, "f32x4.convert_i32x4_s.bitcast")
     }
 
     fn visit_f32x4_convert_i32x4_u(&mut self) -> Self::Output {
-        todo!()
+        let val = self
+            .build_pop_v128_and_bitcast(self.ctx.i32_type().vec_type(4), "f32x4.convert_i32x4_u")?;
+        let float = self.builder.build_unsigned_int_to_float(
+            val,
+            self.ctx.f32_type().vec_type(4),
+            "f32x4.convert_i32x4_u",
+        )?;
+        self.build_bitcast_and_push_v128(float, "f32x4.convert_i32x4_u.bitcast")
     }
 
     fn visit_i32x4_trunc_sat_f64x2_s_zero(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f64_type().vec_type(2);
+        let ty2 = self.ctx.i32_type().vec_type(2);
+        let val = self.build_pop_v128_and_bitcast(ty, "i32x4.truncsats")?;
+        let fptosi = Intrinsic::find("llvm.fptosi.sat").context("llvm.fptosi.sat")?;
+        let fptosi = fptosi
+            .get_declaration(&self.module, &[ty2.into(), ty.into()])
+            .context("llvm.fptosi.i32x2.f64x2")?;
+        let val = self
+            .builder
+            .build_call(fptosi, &[val.into()], "i32x4.truncsats.call_intrinsic")?
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        let zeros = VectorType::const_vector(&[self.ctx.i32_type().const_int(0u64, false); 2]);
+        let mask = vec![
+            self.ctx.i32_type().const_int(0u64, false),
+            self.ctx.i32_type().const_int(1u64, false),
+            self.ctx.i32_type().const_int(2u64, false),
+            self.ctx.i32_type().const_int(3u64, false),
+        ];
+        let mask = VectorType::const_vector(&mask);
+        let val = self
+            .builder
+            .build_shuffle_vector(val, zeros, mask, "i32x4.truncsats.shuffle")?;
+        self.build_bitcast_and_push_v128(val, "i32x4.truncsats.bitcast")
     }
 
     fn visit_i32x4_trunc_sat_f64x2_u_zero(&mut self) -> Self::Output {
-        todo!()
+        let ty = self.ctx.f64_type().vec_type(2);
+        let ty2 = self.ctx.i32_type().vec_type(2);
+        let val = self.build_pop_v128_and_bitcast(ty, "i32x4.truncsatu")?;
+        let fptosi = Intrinsic::find("llvm.fptoui.sat").context("llvm.fptoui.sat")?;
+        let fptosi = fptosi
+            .get_declaration(&self.module, &[ty2.into(), ty.into()])
+            .context("llvm.fptoui.i32x2.f64x2")?;
+        let val = self
+            .builder
+            .build_call(fptosi, &[val.into()], "i32x4.truncsatu.call_intrinsic")?
+            .try_as_basic_value()
+            .expect_left("non void func")
+            .into_vector_value();
+        let zeros = VectorType::const_vector(&[self.ctx.i32_type().const_int(0u64, false); 2]);
+        let mask = vec![
+            self.ctx.i32_type().const_int(0u64, false),
+            self.ctx.i32_type().const_int(1u64, false),
+            self.ctx.i32_type().const_int(2u64, false),
+            self.ctx.i32_type().const_int(3u64, false),
+        ];
+        let mask = VectorType::const_vector(&mask);
+        let val = self
+            .builder
+            .build_shuffle_vector(val, zeros, mask, "i32x4.truncsatu.shuffle")?;
+        self.build_bitcast_and_push_v128(val, "i32x4.truncsatu.bitcast")
     }
 
     fn visit_f64x2_convert_low_i32x4_s(&mut self) -> Self::Output {
-        todo!()
+        let val = self.build_pop_v128_and_bitcast(
+            self.ctx.i32_type().vec_type(4),
+            "f64x2.convert_low_i32x4_s",
+        )?;
+        let mask = VectorType::const_vector(&[
+            self.ctx.i32_type().const_int(0, false),
+            self.ctx.i32_type().const_int(1, false),
+        ]);
+        let val = self.builder.build_shuffle_vector(
+            val,
+            val,
+            mask,
+            "f64x2.convert_low_i32x4_s.shuffle_vec",
+        )?;
+        let float = self.builder.build_signed_int_to_float(
+            val,
+            self.ctx.f64_type().vec_type(2),
+            "f64x2.convert_low_i32x4_s",
+        )?;
+        self.build_bitcast_and_push_v128(float, "f64x2.convert_low_i32x4_s.bitcast")
     }
 
     fn visit_f64x2_convert_low_i32x4_u(&mut self) -> Self::Output {
-        todo!()
+        let val = self.build_pop_v128_and_bitcast(
+            self.ctx.i32_type().vec_type(4),
+            "f64x2.convert_low_i32x4_u",
+        )?;
+        let mask = VectorType::const_vector(&[
+            self.ctx.i32_type().const_int(0, false),
+            self.ctx.i32_type().const_int(1, false),
+        ]);
+        let val = self.builder.build_shuffle_vector(
+            val,
+            val,
+            mask,
+            "f64x2.convert_low_i32x4_u.shuffle_vec",
+        )?;
+        let float = self.builder.build_unsigned_int_to_float(
+            val,
+            self.ctx.f64_type().vec_type(2),
+            "f64x2.convert_low_i32x4_u",
+        )?;
+        self.build_bitcast_and_push_v128(float, "f64x2.convert_low_i32x4_u.bitcast")
     }
 
     fn visit_f32x4_demote_f64x2_zero(&mut self) -> Self::Output {
-        todo!()
+        let val =
+            self.build_pop_v128_and_bitcast(self.ctx.f64_type().vec_type(2), "f32x4.demote.val")?;
+        let low = self.builder.build_float_trunc(
+            val,
+            self.ctx.f32_type().vec_type(2),
+            "f32x4.demote.fptrunc",
+        )?;
+        let high = VectorType::const_vector(&[self.ctx.f32_type().const_float(0f64); 2]);
+        let mut const_vec = vec![];
+        for i in 0..4 {
+            const_vec.push(self.ctx.i32_type().const_int(i as u64, false));
+        }
+        let mask = VectorType::const_vector(&const_vec);
+        let val = self
+            .builder
+            .build_shuffle_vector(low, high, mask, "f32x4.demote.shuffle")?;
+        self.build_bitcast_and_push_v128(val, "f32x4.demote.bitcast")
     }
 
     fn visit_f64x2_promote_low_f32x4(&mut self) -> Self::Output {
-        todo!()
+        let val =
+            self.build_pop_v128_and_bitcast(self.ctx.f32_type().vec_type(4), "f64x2.promote.val")?;
+        let mask = VectorType::const_vector(&[
+            self.ctx.i32_type().const_int(0, false),
+            self.ctx.i32_type().const_int(1, false),
+        ]);
+        let val = self
+            .builder
+            .build_shuffle_vector(val, val, mask, "f64x2.promote.shuffle_vec")?;
+        let val = self.builder.build_float_ext(
+            val,
+            self.ctx.f64_type().vec_type(2),
+            "f64x2.promote.fpext",
+        )?;
+        self.build_bitcast_and_push_v128(val, "f64x2.promote.bitcast")
     }
 
     // Relaxed SIMD

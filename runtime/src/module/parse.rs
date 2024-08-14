@@ -55,6 +55,7 @@ impl LibraryLoader for Library {
             Library::ELFLibrary(l) => l.get_sym(symbol),
         }
     }
+
     fn get_metadata(&self) -> Result<&'static [u8]> {
         match self {
             #[cfg(feature = "libloading")]

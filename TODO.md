@@ -2,102 +2,159 @@
 
 ## pass ratio of testsuite
 
-total pass tatio: 28177/28259 = 99.7%
+total pass tatio: 54156/54238 = 99.8%
 
-| item                        | pass | total | status                    |
-| --------------------------- | ---- | ----- | ------------------------- |
-| address.wast                | 232  | 260   | DCE?                      |
-| align.wast                  | 162  | 162   | pass                      |
-| atomic.wast                 | 314  | 314   | pass                      |
-| atomic_wait_notify.wast     | 21   | 21    | pass                      |
-| binary-leb128.wast          | 91   | 91    | pass                      |
-| binary.wast                 | 112  | 112   | pass                      |
-| block.wast                  | 223  | 223   | pass                      |
-| br.wast                     | 97   | 97    | pass                      |
-| br_if.wast                  | 118  | 118   | pass                      |
-| br_table.wast               | 174  | 174   | pass                      |
-| bulk.wast                   | 117  | 117   | pass                      |
-| call.wast                   | 89   | 91    | todo: stackoverflow check |
-| call_indirect.wast          | 168  | 170   | todo: stackoverflow check |
-| comments.wast               | 8    | 8     | pass                      |
-| const.wast                  | 778  | 778   | pass                      |
-| conversions.wast            | 619  | 619   | pass                      |
-| custom.wast                 | 11   | 11    | pass                      |
-| data.wast                   | 61   | 61    | pass                      |
-| elem.wast                   | 94   | 98    | todo: ref                 |
-| endianness.wast             | 69   | 69    | pass                      |
-| exports.wast                | 96   | 96    | pass                      |
-| f32.wast                    | 2514 | 2514  | pass                      |
-| f32_bitwise.wast            | 364  | 364   | pass                      |
-| f32_cmp.wast                | 2407 | 2407  | pass                      |
-| f64.wast                    | 2514 | 2514  | pass                      |
-| f64_bitwise.wast            | 364  | 364   | pass                      |
-| f64_cmp.wast                | 2407 | 2407  | pass                      |
-| fac.wast                    | 7    | 8     | todo: stackoverflow check |
-| float_exprs.wast            | 900  | 900   | pass                      |
-| float_literals.wast         | 179  | 179   | pass                      |
-| float_memory.wast           | 90   | 90    | pass                      |
-| float_misc.wast             | 441  | 441   | pass                      |
-| forward.wast                | 5    | 5     | pass                      |
-| func.wast                   | 172  | 172   | pass                      |
-| func_ptrs.wast              | 36   | 36    | pass                      |
-| global.wast                 | 108  | 108   | pass                      |
-| i32.wast                    | 460  | 460   | pass                      |
-| i64.wast                    | 416  | 416   | pass                      |
-| if.wast                     | 241  | 241   | pass                      |
-| imports.wast                | 186  | 186   | pass                      |
-| inline-module.wast          | 1    | 1     | pass                      |
-| int_exprs.wast              | 108  | 108   | pass                      |
-| int_literals.wast           | 51   | 51    | pass                      |
-| labels.wast                 | 29   | 29    | pass                      |
-| left-to-right.wast          | 96   | 96    | pass                      |
-| linking.wast                | 129  | 132   | crash  !!!                |
-| load.wast                   | 97   | 97    | pass                      |
-| local_get.wast              | 36   | 36    | pass                      |
-| local_set.wast              | 53   | 53    | pass                      |
-| local_tee.wast              | 97   | 97    | pass                      |
-| loop.wast                   | 120  | 120   | pass                      |
-| memory.wast                 | 88   | 88    | pass                      |
-| memory_copy.wast            | 4450 | 4450  | pass                      |
-| memory_fill.wast            | 100  | 100   | pass                      |
-| memory_grow.wast            | 96   | 96    | pass                      |
-| memory_init.wast            | 240  | 240   | pass                      |
-| memory_redundancy.wast      | 8    | 8     | pass                      |
-| memory_size.wast            | 42   | 42    | pass                      |
-| memory_trap.wast            | 182  | 182   | pass                      |
-| names.wast                  | 486  | 486   | pass                      |
-| nop.wast                    | 88   | 88    | pass                      |
-| obsolete-keywords.wast      | 11   | 11    | pass                      |
-| ref_func.wast               | 5    | 17    | todo:ref                  |
-| ref_is_null.wast            | 16   | 16    | pass                      |
-| ref_null.wast               | 3    | 3     | pass                      |
-| return.wast                 | 84   | 84    | pass                      |
-| select.wast                 | 148  | 148   | pass                      |
-| skip-stack-guard-page.wast  | 0    | 10    | todo: stackoverflow check |
-| stack.wast                  | 7    | 7     | pass                      |
-| start.wast                  | 20   | 20    | pass                      |
-| store.wast                  | 68   | 68    | pass                      |
-| switch.wast                 | 28   | 28    | pass                      |
-| table-sub.wast              | 2    | 2     | pass                      |
-| table.wast                  | 19   | 19    | pass                      |
-| table_copy.wast             | 1728 | 1728  | pass                      |
-| table_fill.wast             | 45   | 45    | pass                      |
-| table_get.wast              | 16   | 16    | pass(buggy)               |
-| table_grow.wast             | 44   | 50    | todo:ref                  |
-| table_init.wast             | 780  | 780   | pass                      |
-| table_set.wast              | 26   | 26    | pass                      |
-| table_size.wast             | 39   | 39    | pass                      |
-| token.wast                  | 58   | 58    | pass                      |
-| traps.wast                  | 22   | 36    | DCE?                      |
-| type.wast                   | 3    | 3     | pass                      |
-| unreachable.wast            | 64   | 64    | pass                      |
-| unreached-invalid.wast      | 118  | 118   | pass                      |
-| unreached-valid.wast        | 7    | 7     | pass                      |
-| unwind.wast                 | 50   | 50    | pass                      |
-| utf8-custom-section-id.wast | 176  | 176   | pass                      |
-| utf8-import-field.wast      | 176  | 176   | pass                      |
-| utf8-import-module.wast     | 176  | 176   | pass                      |
-| utf8-invalid-encoding.wast  | 176  | 176   | pass                      |
+| item                                  | pass | total | status                    |
+| ------------------------------------- | ---- | ----- | ------------------------- |
+| address.wast                          | 232  | 260   | DCE?                      |
+| align.wast                            | 162  | 162   | pass                      |
+| atomic.wast                           | 314  | 314   | pass                      |
+| atomic_wait_notify.wast               | 21   | 21    | pass                      |
+| binary-leb128.wast                    | 91   | 91    | pass                      |
+| binary.wast                           | 112  | 112   | pass                      |
+| block.wast                            | 223  | 223   | pass                      |
+| br.wast                               | 97   | 97    | pass                      |
+| br_if.wast                            | 118  | 118   | pass                      |
+| br_table.wast                         | 174  | 174   | pass                      |
+| bulk.wast                             | 117  | 117   | pass                      |
+| call.wast                             | 89   | 91    | todo: stackoverflow check |
+| call_indirect.wast                    | 168  | 170   | todo: stackoverflow check |
+| comments.wast                         | 8    | 8     | pass                      |
+| const.wast                            | 778  | 778   | pass                      |
+| conversions.wast                      | 619  | 619   | pass                      |
+| custom.wast                           | 11   | 11    | pass                      |
+| data.wast                             | 61   | 61    | pass                      |
+| elem.wast                             | 95   | 98    | todo: ref                 |
+| endianness.wast                       | 69   | 69    | pass                      |
+| exports.wast                          | 96   | 96    | pass                      |
+| f32.wast                              | 2514 | 2514  | pass                      |
+| f32_bitwise.wast                      | 364  | 364   | pass                      |
+| f32_cmp.wast                          | 2407 | 2407  | pass                      |
+| f64.wast                              | 2514 | 2514  | pass                      |
+| f64_bitwise.wast                      | 364  | 364   | pass                      |
+| f64_cmp.wast                          | 2407 | 2407  | pass                      |
+| fac.wast                              | 7    | 8     | todo: stackoverflow check |
+| float_exprs.wast                      | 900  | 900   | pass                      |
+| float_literals.wast                   | 179  | 179   | pass                      |
+| float_memory.wast                     | 90   | 90    | pass                      |
+| float_misc.wast                       | 441  | 441   | pass                      |
+| forward.wast                          | 5    | 5     | pass                      |
+| func.wast                             | 172  | 172   | pass                      |
+| func_ptrs.wast                        | 36   | 36    | pass                      |
+| global.wast                           | 108  | 108   | pass                      |
+| i32.wast                              | 460  | 460   | pass                      |
+| i64.wast                              | 416  | 416   | pass                      |
+| if.wast                               | 241  | 241   | pass                      |
+| imports.wast                          | 186  | 186   | pass                      |
+| inline-module.wast                    | 1    | 1     | pass                      |
+| int_exprs.wast                        | 108  | 108   | pass                      |
+| int_literals.wast                     | 51   | 51    | pass                      |
+| labels.wast                           | 29   | 29    | pass                      |
+| left-to-right.wast                    | 96   | 96    | pass                      |
+| linking.wast                          | 129  | 132   | crash  !!!                |
+| load.wast                             | 97   | 97    | pass                      |
+| local_get.wast                        | 36   | 36    | pass                      |
+| local_set.wast                        | 53   | 53    | pass                      |
+| local_tee.wast                        | 97   | 97    | pass                      |
+| loop.wast                             | 120  | 120   | pass                      |
+| memory.wast                           | 88   | 88    | pass                      |
+| memory_copy.wast                      | 4450 | 4450  | pass                      |
+| memory_fill.wast                      | 100  | 100   | pass                      |
+| memory_grow.wast                      | 96   | 96    | pass                      |
+| memory_init.wast                      | 240  | 240   | pass                      |
+| memory_redundancy.wast                | 8    | 8     | pass                      |
+| memory_size.wast                      | 42   | 42    | pass                      |
+| memory_trap.wast                      | 182  | 182   | pass                      |
+| names.wast                            | 486  | 486   | pass                      |
+| nop.wast                              | 88   | 88    | pass                      |
+| obsolete-keywords.wast                | 11   | 11    | pass                      |
+| ref_func.wast                         | 5    | 17    | todo:ref                  |
+| ref_is_null.wast                      | 16   | 16    | pass                      |
+| ref_null.wast                         | 3    | 3     | pass                      |
+| return.wast                           | 84   | 84    | pass                      |
+| select.wast                           | 148  | 148   | pass                      |
+| skip-stack-guard-page.wast            | 0    | 10    | todo: stackoverflow check |
+| stack.wast                            | 7    | 7     | pass                      |
+| start.wast                            | 20   | 20    | pass                      |
+| store.wast                            | 68   | 68    | pass                      |
+| switch.wast                           | 28   | 28    | pass                      |
+| table-sub.wast                        | 2    | 2     | pass                      |
+| table.wast                            | 19   | 19    | pass                      |
+| table_copy.wast                       | 1728 | 1728  | pass                      |
+| table_fill.wast                       | 45   | 45    | pass                      |
+| table_get.wast                        | 16   | 16    | pass(buggy)               |
+| table_grow.wast                       | 44   | 50    | todo:ref                  |
+| table_init.wast                       | 780  | 780   | pass                      |
+| table_set.wast                        | 26   | 26    | pass                      |
+| table_size.wast                       | 39   | 39    | pass                      |
+| token.wast                            | 58   | 58    | pass                      |
+| traps.wast                            | 22   | 36    | DCE?                      |
+| type.wast                             | 3    | 3     | pass                      |
+| unreachable.wast                      | 64   | 64    | pass                      |
+| unreached-invalid.wast                | 118  | 118   | pass                      |
+| unreached-valid.wast                  | 7    | 7     | pass                      |
+| unwind.wast                           | 50   | 50    | pass                      |
+| utf8-custom-section-id.wast           | 176  | 176   | pass                      |
+| utf8-import-field.wast                | 176  | 176   | pass                      |
+| utf8-import-module.wast               | 176  | 176   | pass                      |
+| utf8-invalid-encoding.wast            | 176  | 176   | pass                      |
+| simd_address.wast                     | 48   | 49    | DCE?                      |
+| simd_align.wast                       | 100  | 100   | pass                      |
+| simd_bit_shift.wast                   | 252  | 252   | pass                      |
+| simd_bitwise.wast                     | 169  | 169   | pass                      |
+| simd_boolean.wast                     | 277  | 277   | pass                      |
+| simd_const.wast                       | 757  | 757   | pass                      |
+| simd_conversions.wast                 | 282  | 282   | pass                      |
+| simd_f32x4_arith.wast                 | 1822 | 1822  | pass                      |
+| simd_f32x4_cmp.wast                   | 2607 | 2607  | pass                      |
+| simd_f32x4_pmin_pmax.wast             | 3887 | 3887  | pass                      |
+| simd_f32x4_rounding.wast              | 201  | 201   | pass                      |
+| simd_f32x4.wast                       | 790  | 790   | pass                      |
+| simd_f64x2_arith.wast                 | 1825 | 1825  | pass                      |
+| simd_f64x2_cmp.wast                   | 2685 | 2685  | pass                      |
+| simd_f64x2_pmin_pmax.wast             | 3887 | 3887  | pass                      |
+| simd_f64x2_rounding.wast              | 201  | 201   | pass                      |
+| simd_f64x2.wast                       | 803  | 803   | pass                      |
+| simd_i16x8_arith.wast                 | 194  | 194   | pass                      |
+| simd_i16x8_arith2.wast                | 172  | 172   | pass                      |
+| simd_i16x8_cmp.wast                   | 465  | 465   | pass                      |
+| simd_i16x8_extadd_pairwise_i8x16.wast | 21   | 21    | pass                      |
+| simd_i16x8_extmul_i8x16.wast          | 117  | 117   | pass                      |
+| simd_i16x8_q15mulr_sat_s.wast         | 30   | 30    | pass                      |
+| simd_i16x8_sat_arith.wast             | 222  | 222   | pass                      |
+| simd_i32x4_arith.wast                 | 194  | 194   | pass                      |
+| simd_i32x4_arith2.wast                | 149  | 149   | pass                      |
+| simd_i32x4_cmp.wast                   | 475  | 475   | pass                      |
+| simd_i32x4_dot_i16x8.wast             | 30   | 30    | pass                      |
+| simd_i32x4_extadd_pairwise_i16x8.wast | 21   | 21    | pass                      |
+| simd_i32x4_extmul_i16x8.wast          | 117  | 117   | pass                      |
+| simd_i32x4_trunc_sat_f32x4.wast       | 107  | 107   | pass                      |
+| simd_i32x4_trunc_sat_f64x2.wast       | 107  | 107   | pass                      |
+| simd_i64x2_arith.wast                 | 200  | 200   | pass                      |
+| simd_i64x2_arith2.wast                | 25   | 25    | pass                      |
+| simd_i64x2_cmp.wast                   | 113  | 113   | pass                      |
+| simd_i64x2_extmul_i32x4.wast          | 117  | 117   | pass                      |
+| simd_i8x16_arith.wast                 | 131  | 131   | pass                      |
+| simd_i8x16_arith2.wast                | 211  | 211   | pass                      |
+| simd_i8x16_cmp.wast                   | 445  | 445   | pass                      |
+| simd_i8x16_sat_arith.wast             | 214  | 214   | pass                      |
+| simd_int_to_int_extend.wast           | 253  | 253   | pass                      |
+| simd_lane.wast                        | 475  | 475   | pass                      |
+| simd_linking.wast                     | 3    | 3     | pass                      |
+| simd_load_extend.wast                 | 104  | 104   | pass                      |
+| simd_load_splat.wast                  | 126  | 126   | pass                      |
+| simd_load_zero.wast                   | 39   | 39    | pass                      |
+| simd_load.wast                        | 39   | 39    | pass                      |
+| simd_load8_lane.wast                  | 52   | 52    | pass                      |
+| simd_load16_lane.wast                 | 36   | 36    | pass                      |
+| simd_load32_lane.wast                 | 24   | 24    | pass                      |
+| simd_load64_lane.wast                 | 16   | 16    | pass                      |
+| simd_splat.wast                       | 185  | 185   | pass                      |
+| simd_store.wast                       | 28   | 28    | pass                      |
+| simd_store8_lane.wast                 | 52   | 52    | pass                      |
+| simd_store16_lane.wast                | 36   | 36    | pass                      |
+| simd_store32_lane.wast                | 24   | 24    | pass                      |
+| simd_store64_lane.wast                | 16   | 16    | pass                      |
 
 ## issue found by testsuite
 
@@ -379,6 +436,14 @@ Total time (secs): 15.022000
 Iterations/Sec   : 26627.612835
 Iterations       : 400000
 ```
+
+### unwind is broken on aarch64-apple-darwin
+
+fatal runtime error: failed to initiate panic, error 5
+
+### sjlj is broken on aarch64-apple-darwin
+
+__builtin_setjmp is not supported for the current target
 
 # wasm runtime
 

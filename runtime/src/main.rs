@@ -2,13 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #![allow(unused_mut)]
 
-use runtime::wasi::WasiState;
-use runtime::{wasi, AsContextMut, Linker, Result};
-use std::ffi::c_void;
-use std::ptr::NonNull;
-use wasmparser::{FuncType, ValType};
+use std::{ffi::c_void, ptr::NonNull};
 
-use runtime::{Config, Engine, Func, Module, Store};
+use runtime::{
+    wasi, wasi::WasiState, AsContextMut, Config, Engine, Func, Linker, Module, Result, Store,
+};
+use wasmparser::{FuncType, ValType};
 
 fn link_wasi(
     engine: &Engine,

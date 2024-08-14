@@ -88,17 +88,21 @@ impl TypeMaps {
             type_index: Vec::new(),
         }
     }
+
     pub fn insert(&mut self, ty: FuncType) -> bool {
         let (index, inserted) = self.func_types.insert_full(ty.clone());
         self.type_index.push(TypeIndex::new(index as _));
         inserted
     }
+
     pub fn len(&self) -> usize {
         self.func_types.len()
     }
+
     pub fn iter(&self) -> impl Iterator<Item = &FuncType> {
         self.func_types.iter()
     }
+
     pub fn map_type(&self, index: u32) -> TypeIndex {
         self.type_index[index as usize]
     }
@@ -220,8 +224,8 @@ pub struct DefinedGlobal<'wasm> {
     /// Whether or not the global is mutable.
     pub mutable: bool,
     /// the constant initializer expression of this global
-    /// simple expression like *.const for const global is stored as AOTGlobal::Const(Val)
-    /// import global don't have initializer
+    /// simple expression like *.const for const global is stored as
+    /// AOTGlobal::Const(Val) import global don't have initializer
     pub(crate) init: Option<ConstExpr<'wasm>>,
 }
 

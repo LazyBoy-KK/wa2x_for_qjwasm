@@ -1,13 +1,8 @@
-use core::ffi::c_void;
-use core::num::NonZeroU64;
-use core::ptr::NonNull;
-use core::{any::Any, panic::RefUnwindSafe};
-
 use alloc::boxed::Box;
-
-use crate::{AsContext, AsContextMut, StoreContext, ValRaw};
+use core::{any::Any, ffi::c_void, num::NonZeroU64, panic::RefUnwindSafe, ptr::NonNull};
 
 use super::{ArenaID, Stored};
+use crate::{AsContext, AsContextMut, StoreContext, ValRaw};
 
 pub struct StoredExternRef {
     inner: Box<dyn Any + Send + Sync + RefUnwindSafe + 'static>,

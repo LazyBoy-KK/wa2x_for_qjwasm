@@ -665,6 +665,7 @@ impl V128 {
     pub fn low(&self) -> u64 {
         self.0[0]
     }
+
     pub fn high(&self) -> u64 {
         self.0[1]
     }

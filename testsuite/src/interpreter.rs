@@ -1,13 +1,13 @@
+use std::{fs, path::Path};
+
 use color_eyre::{
-    eyre::bail,
-    eyre::{anyhow, Context},
+    eyre::{anyhow, bail, Context},
     Result,
 };
 use runtime::{
     Config, Engine, ExternRef, FuncType, Global, GlobalType, Instance, Linker, Memory, MemoryType,
     Module, Mutability, RefType, Store, Table, TableType, Val, ValType, V128,
 };
-use std::{fs, path::Path};
 use wast::{
     core::{AbstractHeapType, HeapType, NanPattern, V128Pattern, WastArgCore, WastRetCore},
     token::{Id, Span, F32, F64},
@@ -24,10 +24,10 @@ pub struct WastInterpreter {
 impl WastInterpreter {
     pub fn new() -> Result<Self> {
         let mut config = Config::default();
-        config.aot_compiler = std::path::PathBuf::from("/var/tmp/rust/debug/wasm-llvm");
+        config.aot_compiler = std::path::PathBuf::from("wasm-llvm");
         config.aot_compiler_args = vec![
-            // "--bound-check".into(),
-            // "branch".into(),
+            "--bound-check".into(),
+            "branch".into(),
             "--enable-funcref".into(),
         ];
         config.force_linkage = Some(runtime::ImportFuncLinkage::FuncRef);
@@ -289,7 +289,7 @@ impl WastInterpreter {
                             Wat::Component(_) => todo!(),
                         },
                         wast::QuoteWat::QuoteModule(span, _) => (None, *span),
-                        wast::QuoteWat::QuoteComponent(_, _) => todo!(),
+                        wast::QuoteWat::QuoteComponent(..) => todo!(),
                     };
                     record_err(
                         self.module_handler(id, quote_wat),
@@ -778,7 +778,8 @@ fn check_f64(val: &Val, answer: &NanPattern<F64>) -> Result<()> {
 //   (func (export "print_f64_f64") (param f64 f64))
 // )
 //
-// The `print` functions are assumed to print their respective argument values to stdout (followed by a newline) and can be used to produce observable output.
+// The `print` functions are assumed to print their respective argument values to
+// stdout (followed by a newline) and can be used to produce observable output.
 pub fn init_spectest(mut store: &mut Store<()>, linker: &mut Linker<()>) -> Result<()> {
     // define global
     let global_ty = GlobalType::new(ValType::I32, Mutability::Const);

@@ -102,6 +102,7 @@ impl Engine {
     #[cfg(all(unix, feature = "mmap"))]
     pub(crate) unsafe fn grow(&self, memory: &VMMemoryInstance, size: u32) -> Result<u32> {
         use core::ffi::c_void;
+
         use nix::sys::mman;
         use snafu::ResultExt;
 

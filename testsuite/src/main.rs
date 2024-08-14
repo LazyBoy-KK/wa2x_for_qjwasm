@@ -1,8 +1,9 @@
-use color_eyre::Result;
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
 };
+
+use color_eyre::Result;
 
 mod interpreter;
 

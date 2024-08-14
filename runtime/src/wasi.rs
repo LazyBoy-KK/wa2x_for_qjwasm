@@ -44,6 +44,7 @@ impl WasiState {
             now: Instant::now(),
         }
     }
+
     #[cfg(not(feature = "std"))]
     pub fn new() -> Self {
         Self {

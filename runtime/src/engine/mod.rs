@@ -1,20 +1,17 @@
 // Copyright (C) 2023 韩朴宇.  All rights reserved.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-use alloc::string::String;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::num::NonZeroU32;
 #[cfg(feature = "std")]
 use std::path::PathBuf;
 
 use crate::{module::ImportFuncLinkage, Result};
 mod memory;
-pub use memory::*;
-
 #[cfg(target_pointer_width = "64")]
 pub(crate) use memory::MAX_MEM;
 pub(crate) use memory::PAGE_SIZE;
+pub use memory::*;
 
 #[derive(Default, Debug)]
 pub struct Config {

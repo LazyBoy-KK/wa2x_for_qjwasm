@@ -46,6 +46,7 @@ impl LibraryLoader for JITLibrary {
         let sym = sym as *mut c_void;
         Ok(NonNull::new(sym).unwrap())
     }
+
     fn get_metadata(&self) -> Result<&'static [u8]> {
         Ok(unsafe { std::mem::transmute(self.metadata.as_slice()) })
     }

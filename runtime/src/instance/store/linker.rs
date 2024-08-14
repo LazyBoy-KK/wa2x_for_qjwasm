@@ -7,12 +7,11 @@ use core::marker::PhantomData;
 
 use hashbrown::{hash_map::Entry, HashMap};
 
+use super::IntoFunc;
 use crate::{
     module::ValRaw, AsContext, AsContextMut, Caller, Engine, Error, Extern, Func, FuncType,
     ImportType, Instance, Module, Result, Val,
 };
-
-use super::IntoFunc;
 
 // vendor from wasmtime 12.0
 // commit de4ede08265e8e984a8fd34be5c0986e13b646b0

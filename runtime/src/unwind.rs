@@ -174,8 +174,9 @@ pub fn init() {
     {
         static FINDED_INIT: AtomicBool = AtomicBool::new(false);
         if !FINDED_INIT.fetch_or(true, core::sync::atomic::Ordering::SeqCst) {
-            use crate::module::loader::eh_finder::EH_FINDER;
             use unwinding::custom_eh_frame_finder::set_custom_eh_frame_finder;
+
+            use crate::module::loader::eh_finder::EH_FINDER;
             set_custom_eh_frame_finder(unsafe { &EH_FINDER }).unwrap();
         }
     }
@@ -211,16 +212,18 @@ pub fn init() {
     any(target_pointer_width = "64", feature = "softmmu")
 ))]
 fn init_signal_handler() {
-    use crate::{builtin::TrapCode, InstanceInner};
     use core::{
         ffi::c_void,
         mem::{zeroed, MaybeUninit},
         ptr::null_mut,
     };
+
     use nix::libc::{
         raise, sigaction, sigemptyset, siginfo_t, signal, sigset_t, SA_SIGINFO, SIGBUS, SIGFPE,
         SIGSEGV, SIG_DFL,
     };
+
+    use crate::{builtin::TrapCode, InstanceInner};
 
     static mut OLD_SIGSEGV_HANDLER: Option<sigaction> = None;
     static mut OLD_SIGBUS_HANDLER: Option<sigaction> = None;

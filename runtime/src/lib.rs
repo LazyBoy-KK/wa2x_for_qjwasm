@@ -22,8 +22,7 @@ mod unwind;
 #[cfg(feature = "wasi")]
 pub mod wasi;
 
-use alloc::boxed::Box;
-use alloc::string::String;
+use alloc::{boxed::Box, string::String};
 
 use builtin::TrapEnum;
 pub use engine::{Config, Engine};

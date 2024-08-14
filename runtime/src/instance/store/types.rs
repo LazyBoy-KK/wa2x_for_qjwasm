@@ -2,19 +2,15 @@
 // Copyright (C) 2018-2023 The Wasmtime Project Developers.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-use alloc::borrow::ToOwned;
-use alloc::vec;
-use alloc::vec::Vec;
-use core::any::Any;
-use core::sync::atomic::AtomicU64;
-use core::time::Duration;
-use core::{cell::UnsafeCell, mem::size_of, ptr::NonNull};
+use alloc::{borrow::ToOwned, vec, vec::Vec};
+use core::{
+    any::Any, cell::UnsafeCell, mem::size_of, ptr::NonNull, sync::atomic::AtomicU64, time::Duration,
+};
 
 use wasmparser::ExternalKind;
 
 use super::*;
-use crate::module::*;
-use crate::*;
+use crate::{module::*, *};
 
 #[derive(Clone, Debug)]
 pub enum Extern {

@@ -2,36 +2,37 @@
 // Copyright (C) 2023 魏志豪.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-use core::{ffi::c_void, mem::MaybeUninit, ptr::NonNull, sync::atomic::AtomicBool};
+use core::{
+    ffi::c_void, intrinsics::unlikely, mem::MaybeUninit, ptr::NonNull, sync::atomic::AtomicBool,
+};
 
-use core::intrinsics::unlikely;
-use elf::symbol;
 use elf::{
     abi::*,
     endian::NativeEndian,
     file::{parse_ident, Class, FileHeader},
     parse::ParsingTable,
     string_table::StringTable,
+    symbol,
 };
 use hashbrown::HashMap;
 use snafu::ResultExt;
 
 extern crate alloc;
 
+use alloc::{borrow::ToOwned, boxed::Box, format, string::String, sync::Arc, vec::Vec};
+
+use Error::ELFLoaderError;
+
+use super::{Library, ModuleInner};
+#[cfg(feature = "wasi")]
+use crate::wasi::WASI_SYMBOL_MAP;
 use crate::{
     builtin::{wa2x_memory_grow, wa2x_trap, wa2x_type_check},
     module::parse::{LibraryLoader, METADATA_SYMBOL_NAME, WASM_MAGIC},
     ELFLoaderSnafu, Engine, Error, Module, Result,
 };
 
-#[cfg(feature = "wasi")]
-use crate::wasi::WASI_SYMBOL_MAP;
-use alloc::{borrow::ToOwned, boxed::Box, format, string::String, sync::Arc, vec::Vec};
-use Error::ELFLoaderError;
-
-use super::{Library, ModuleInner};
-
-//注意修改PAGE_SIZE
+// 注意修改PAGE_SIZE
 #[cfg(target_arch = "aarch64")]
 const PAGE_SIZE: usize = 0x10000;
 #[cfg(not(target_arch = "aarch64"))]
@@ -151,7 +152,7 @@ pub struct ELFLibrary {
     // 因为__deregister_frame注销时会使用elf文件中eh_frame的地址
     // 一旦memory被销毁了，访问该地址就会发生段错误
     unwind_info: UnwindInfo,
-    //elflibrary在内存中的映射
+    // elflibrary在内存中的映射
     elf_memory: ELFMemory,
 }
 
@@ -207,7 +208,7 @@ impl Drop for UnwindInfo {
             current += 8;
         }
 
-        //跳过CIE
+        // 跳过CIE
         current += len as usize;
 
         loop {
@@ -234,7 +235,7 @@ impl UnwindInfo {
         extern "C" {
             fn __register_frame(begin: *const c_void);
         }
-        //在使用libgcc的情况下直接传eh_frame的地址即可
+        // 在使用libgcc的情况下直接传eh_frame的地址即可
         unsafe { __register_frame(unwind_info.0 as _) };
     }
 
@@ -254,7 +255,7 @@ impl UnwindInfo {
             current += 8;
         }
 
-        //跳过CIE
+        // 跳过CIE
         current += len as usize;
 
         loop {
@@ -287,7 +288,7 @@ impl UnwindInfo {
     }
 
     #[cfg(feature = "unwinding")]
-    //每个unwind_info的eh_frame_hdr都是不同的
+    // 每个unwind_info的eh_frame_hdr都是不同的
     fn hasher(val: &UnwindInfo) -> u64 {
         val.eh_frame_hdr as u64
     }
@@ -309,8 +310,9 @@ impl ELFFile {
         let elf_file = match lib {
             #[cfg(feature = "std")]
             FileType::Path(path) => {
-                use crate::IOSnafu;
                 use std::fs::File;
+
+                use crate::IOSnafu;
 
                 let file = File::open(path).context(IOSnafu)?;
                 ELFFile {
@@ -354,8 +356,9 @@ impl ELFRelro {
     fn relro(&self) -> Result<()> {
         #[cfg(feature = "mmap")]
         {
-            use crate::ErrnoSnafu;
             use nix::sys::mman;
+
+            use crate::ErrnoSnafu;
             let end = (self.addr + self.len + PAGE_SIZE - 1) & MASK;
             let start = self.addr & MASK;
             unsafe {
@@ -399,6 +402,7 @@ impl ELFMemory {
     #[inline]
     fn get_unwind_info(&self, phdr: &Phdr) -> Result<usize> {
         use alloc::string::ToString;
+
         use gimli::Reader;
         let addr_min = self.addr_min;
         let base = self.memory as usize;
@@ -438,6 +442,7 @@ impl ELFMemory {
     #[inline]
     fn map_prot(prot: u32) -> nix::sys::mman::ProtFlags {
         use core::intrinsics::likely;
+
         use nix::sys::mman::ProtFlags;
         let mut prot_flag = ProtFlags::empty();
         if prot & PF_X != 0 {
@@ -460,10 +465,12 @@ impl ELFMemory {
         addr_min: usize,
         file: &ELFFile,
     ) -> Result<ELFMemory> {
-        use crate::ErrnoSnafu;
         use core::num::NonZeroUsize;
-        use nix::sys::mman;
         use std::fs::File;
+
+        use nix::sys::mman;
+
+        use crate::ErrnoSnafu;
         let len = NonZeroUsize::new(len).unwrap();
         let memory = match &file.context {
             Context::Fd(file) => unsafe {
@@ -498,9 +505,11 @@ impl ELFMemory {
 
     #[inline]
     fn load_segment(&self, phdr: &Phdr, file: &ELFFile) -> Result<()> {
-        use crate::ErrnoSnafu;
         use core::num::NonZeroUsize;
+
         use nix::sys::mman;
+
+        use crate::ErrnoSnafu;
 
         // 映射的起始地址与结束地址都是页对齐的
         let addr_min = self.addr_min;
@@ -529,7 +538,7 @@ impl ELFMemory {
                         )
                         .context(ErrnoSnafu)?
                     };
-                    //将类似bss节的内存区域的值设置为0
+                    // 将类似bss节的内存区域的值设置为0
                     if unlikely(phdr.p_filesz != phdr.p_memsz) {
                         let zero_start = (phdr.p_vaddr + phdr.p_filesz) as usize - addr_min;
                         let zero_end = zero_start + (phdr.p_memsz - phdr.p_filesz) as usize;
@@ -606,8 +615,9 @@ impl ELFMemory {
         match &mut file.context {
             #[cfg(feature = "std")]
             Context::Fd(file) => {
-                use crate::IOSnafu;
                 use std::io::{Read, Seek, SeekFrom};
+
+                use crate::IOSnafu;
                 file.seek(SeekFrom::Start(this_off.try_into().unwrap()))
                     .context(IOSnafu)?;
                 file.read_exact(this_mem).context(IOSnafu)?;
@@ -616,7 +626,7 @@ impl ELFMemory {
                 this_mem.copy_from_slice(&file[this_off..this_off_end]);
             }
         }
-        //将类似bss节的内存区域的值设置为0
+        // 将类似bss节的内存区域的值设置为0
         if unlikely(phdr.p_filesz != phdr.p_memsz) {
             let zero_start = this_max;
             let zero_end = zero_start + (phdr.p_memsz - phdr.p_filesz) as usize;
@@ -629,7 +639,7 @@ impl ELFMemory {
 
 #[derive(Debug)]
 struct ELFGnuHash {
-    //不使用bloom，因此也就不保存bloom的信息
+    // 不使用bloom，因此也就不保存bloom的信息
     nbucket: u32,
     table_start_idx: u32,
     buckets: *const u32,
@@ -657,7 +667,7 @@ impl ELFGnuHash {
             }
 
             #[inline]
-            //字节为单位
+            // 字节为单位
             unsafe fn add(&mut self, count: usize) {
                 self.ptr = self.ptr.add(count);
             }
@@ -734,7 +744,7 @@ impl ELFGnuHash {
 }
 
 impl ELFLibrary {
-    //验证elf头
+    // 验证elf头
     #[inline]
     fn validate_ehdr(ehdr: FileHeader<NativeEndian>) -> Result<()> {
         #[cfg(target_arch = "x86_64")]
@@ -798,7 +808,7 @@ impl ELFLibrary {
                 .get(dynsym.st_name as usize)
                 .map_err(err_convert)?;
 
-            //TODO:使用plt_import来开关对wasi_symbol_map的查找？
+            // TODO:使用plt_import来开关对wasi_symbol_map的查找？
             #[cfg(feature = "wasi")]
             let symbol = if let Some(func_name) = name.strip_prefix("wasi_snapshot_preview1.") {
                 WASI_SYMBOL_MAP.get(func_name)
@@ -859,8 +869,7 @@ impl ELFLibrary {
     }
 
     fn load_library(lib: FileType, engine: &Engine) -> Result<ELFLibrary> {
-        use core::mem::MaybeUninit;
-        use core::num::NonZeroUsize;
+        use core::{mem::MaybeUninit, num::NonZeroUsize};
 
         #[cfg(feature = "std")]
         struct Buf {
@@ -877,13 +886,13 @@ impl ELFLibrary {
                 let phdrs = match &mut file.context {
                     #[cfg(feature = "std")]
                     Context::Fd(file) => {
-                        use crate::IOSnafu;
                         use core::mem::ManuallyDrop;
                         use std::{
                             fs::File,
-                            io::Seek,
-                            io::{Read, SeekFrom},
+                            io::{Read, Seek, SeekFrom},
                         };
+
+                        use crate::IOSnafu;
 
                         let stack_buf = unsafe { &mut *self.stack.as_mut_ptr() };
                         file.read_exact(stack_buf).context(IOSnafu)?;
@@ -895,7 +904,7 @@ impl ELFLibrary {
 
                         ELFLibrary::validate_ehdr(ehdr)?;
 
-                        //获取phdrs
+                        // 获取phdrs
                         let phdrs_num = ehdr.e_phnum as usize;
                         let phdrs_size = (ehdr.e_phentsize * ehdr.e_phnum) as usize;
                         let phdr_start = ehdr.e_phoff as usize;
@@ -944,7 +953,8 @@ impl ELFLibrary {
 
         let mut file = ELFFile::open(lib, engine)?;
 
-        //通常来说ehdr的后面就是phdrs，因此这里假设ehdr后面就是phdrs，会多读8个phdr的大小，若符合假设则可以减少一次系统调用
+        // 通常来说ehdr的后面就是phdrs，因此这里假设ehdr后面就是phdrs，
+        // 会多读8个phdr的大小，若符合假设则可以减少一次系统调用
         #[cfg(feature = "std")]
         let mut buf = Buf {
             stack: MaybeUninit::uninit(),
@@ -1077,7 +1087,7 @@ impl ELFLibrary {
             }
         }
 
-        //检验elfloader需要使用的节是否都存在
+        // 检验elfloader需要使用的节是否都存在
         if unlikely(hash_off == usize::MAX) {
             return elfloader_error("dynamic section does not have DT_GNU_HASH");
         }
@@ -1136,11 +1146,13 @@ impl ELFLibrary {
 #[cfg(feature = "unwinding")]
 pub(crate) mod eh_finder {
 
-    use super::{ELFLibrary, UnwindInfo};
     use alloc::sync::Arc;
+
     use hashbrown::HashTable;
     use spin::RwLock;
     use unwinding::custom_eh_frame_finder::{EhFrameFinder, FrameInfo, FrameInfoKind};
+
+    use super::{ELFLibrary, UnwindInfo};
 
     pub(crate) static mut EH_FINDER: EhFinder = EhFinder::new();
 
