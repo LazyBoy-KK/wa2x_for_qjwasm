@@ -232,9 +232,7 @@ impl Metadata {
                                 },
                                 _ => todo!("unsupportd heap type: {:?}", hty),
                             },
-                            // TODO: ref.func
-                            Operator::RefFunc { .. } => todo!("ref"),
-                            _ => {
+                             Operator::GlobalGet { .. } | Operator::RefFunc { .. } => {
                                 self.offsets.globals.push(VMGlobal::Mut(VMStoredGlobal {
                                     offset: 0,
                                     ty,
@@ -243,6 +241,7 @@ impl Metadata {
                                 }));
                                 continue;
                             }
+                            _ => panic!("Invalid const expression")
                         };
                         VMGlobal::Const(VMConstGlobal { val: init })
                     };

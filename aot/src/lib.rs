@@ -1124,8 +1124,9 @@ impl<'ctx> ModuleContext<'ctx> {
         let mut unreachable_code_visitor = UnreachableCodeVisitor::new();
         while !ops.eof() {
             if self.current().last_block_is_unreachable() {
-                let op = ops.visit_operator(&mut unreachable_code_visitor)??;
-                match op {
+                let op = ops.read()?;
+                let state = unreachable_code_visitor.handle_operator(op)?;
+                match state {
                     Some(UnreachableBlockTerminator::Else) => {
                         let else_block = self.current_mut().enter_else()?;
                         self.builder.position_at_end(else_block);
@@ -1963,6 +1964,9 @@ impl<'ctx> ModuleContext<'ctx> {
                 .unwrap();
             inst.set_volatile(true).unwrap();
         }
+        if self.vmctx.cgopt.enable_volatile_load {
+            inst.set_volatile(true).unwrap();
+        }
         let need_resize = if is64bit { size != 8 } else { size != 4 };
         if need_resize {
             let newty = if is64bit {
@@ -2029,16 +2033,19 @@ impl<'ctx> ModuleContext<'ctx> {
             .builder
             .build_load(ty, ptr, "v128.load")?
             .into_vector_value();
+        let inst = self
+            .last_block()
+            .get_last_instruction()
+            .context("last inst")?;
         let alignment = if !self.vmctx.cgopt.enable_simd_strict_align {
             1u32
         } else {
             2u32.pow(memarg.align as u32)
         };
-        self.last_block()
-            .get_last_instruction()
-            .context("last inst")?
-            .set_alignment(alignment)
-            .unwrap();
+        inst.set_alignment(alignment).unwrap();
+        if self.vmctx.cgopt.enable_volatile_load {
+            inst.set_volatile(true).unwrap();
+        }
         if size != 16 {
             // need resize
             let vec_size = ty.get_size();
@@ -2171,6 +2178,9 @@ impl<'ctx> ModuleContext<'ctx> {
             2u32.pow(memarg.align as u32)
         };
         inst.set_alignment(alignment).unwrap();
+        if self.vmctx.cgopt.enable_volatile_load {
+            inst.set_volatile(true).unwrap();
+        }
         let ty = ty.vec_type(self.ctx.i128_type().get_bit_width() / ty.get_bit_width());
         let val = self.build_v128_splat(val.into(), ty)?;
         self.build_bitcast_and_push_v128(val, "v128.load.splat.bitcast")
@@ -2190,6 +2200,13 @@ impl<'ctx> ModuleContext<'ctx> {
             .builder
             .build_load(int_ty, ptr, "v128.load_lane.val2")?
             .into_int_value();
+        let inst = self
+            .last_block()
+            .get_last_instruction()
+            .context("last inst")?;
+        if self.vmctx.cgopt.enable_volatile_load {
+            inst.set_volatile(true).unwrap();
+        }
         let val = self.builder.build_insert_element(
             val2,
             val1,
@@ -3240,7 +3257,8 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // 2.4.4. Parametric Instructions
 
     fn visit_drop(&mut self) -> Self::Output {
-        self.frame_pop().context("drop").map(|_| ())
+        self.frame_pop().context("drop")?;
+        Ok(())
     }
 
     fn visit_select(&mut self) -> Self::Output {
@@ -3383,11 +3401,14 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self
             .builder
             .build_load(self.ctx.f32_type(), ptr, "f32.load")?;
-        self.last_block()
+        let inst = self
+            .last_block()
             .get_last_instruction()
-            .context("last inst")?
-            .set_alignment(2u32.pow(memarg.align as u32))
-            .unwrap();
+            .context("last inst")?;
+        inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
+        if self.vmctx.cgopt.enable_volatile_load {
+            inst.set_volatile(true).unwrap();
+        }
         let val = Self::basic_value_to_frame(val, ValType::F32)?;
         self.frame_push(val);
         Ok(())
@@ -3398,11 +3419,14 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let val = self
             .builder
             .build_load(self.ctx.f64_type(), ptr, "f64.load")?;
-        self.last_block()
+        let inst = self
+            .last_block()
             .get_last_instruction()
-            .context("last inst")?
-            .set_alignment(2u32.pow(memarg.align as u32))
-            .unwrap();
+            .context("last inst")?;
+        inst.set_alignment(2u32.pow(memarg.align as u32)).unwrap();
+        if self.vmctx.cgopt.enable_volatile_load {
+            inst.set_volatile(true).unwrap();
+        }
         let val = Self::basic_value_to_frame(val, ValType::F64)?;
         self.frame_push(val);
         Ok(())
@@ -6766,6 +6790,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             2u32.pow(memarg.align as u32)
         };
         inst.set_alignment(alignment).unwrap();
+        if self.vmctx.cgopt.enable_volatile_load {
+            inst.set_volatile(true).unwrap();
+        }
         let res = self.ctx.i32_type().vec_type(4).get_undef();
         let zeros = VectorType::const_vector(&[self.ctx.i32_type().const_zero(); 4]);
         let val = self.builder.build_insert_element(
@@ -6803,6 +6830,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             2u32.pow(memarg.align as u32)
         };
         inst.set_alignment(alignment).unwrap();
+        if self.vmctx.cgopt.enable_volatile_load {
+            inst.set_volatile(true).unwrap();
+        }
         let res = self.ctx.i64_type().vec_type(2).get_undef();
         let zeros = VectorType::const_vector(&[self.ctx.i64_type().const_zero(); 2]);
         let val = self.builder.build_insert_element(

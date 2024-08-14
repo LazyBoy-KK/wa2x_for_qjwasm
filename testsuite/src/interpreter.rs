@@ -26,8 +26,7 @@ impl WastInterpreter {
         let mut config = Config::default();
         config.aot_compiler = std::path::PathBuf::from("wasm-llvm");
         config.aot_compiler_args = vec![
-            "--bound-check".into(),
-            "branch".into(),
+            "--enable-volatile-load".into(),
             "--enable-funcref".into(),
         ];
         config.force_linkage = Some(runtime::ImportFuncLinkage::FuncRef);
@@ -161,9 +160,9 @@ impl WastInterpreter {
                 ValType::V128 => results.push(Val::V128(Default::default())),
             }
         }
-        println!("> call {name}: {params:?}");
+        // println!("> call {name}: {params:?}");
         func.call(&mut self.store, &params, &mut results)?;
-        println!("call {name}: {params:?} finished: {results:?}");
+        // println!("call {name}: {params:?} finished: {results:?}");
         Ok(results)
     }
 

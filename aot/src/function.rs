@@ -490,7 +490,7 @@ impl UnreachableCodeVisitor {
         }
     }
 
-    fn handle_operator(&mut self, op: Operator) -> Result<Option<UnreachableBlockTerminator>> {
+    pub fn handle_operator(&mut self, op: Operator) -> Result<Option<UnreachableBlockTerminator>> {
         match op {
             Operator::Block { .. } => self.frame_stack.push(UnreachableBlock::Block),
             Operator::Loop { .. } => self.frame_stack.push(UnreachableBlock::Loop),
@@ -515,20 +515,4 @@ impl UnreachableCodeVisitor {
         }
         Ok(None)
     }
-}
-
-macro_rules! define_visit_operator {
-    ($(@$proposal:ident $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident)*) => {
-        $(
-            fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
-                self.handle_operator(Operator::$op $({ $($arg),* })?)
-            }
-        )*
-    }
-}
-
-impl<'a> VisitOperator<'a> for UnreachableCodeVisitor {
-    type Output = Result<Option<UnreachableBlockTerminator>>;
-
-    wasmparser::for_each_operator!(define_visit_operator);
 }

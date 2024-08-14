@@ -1,12 +1,16 @@
 // Copyright (C) 2023-2024 韩朴宇.  All rights reserved.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+use std::collections::HashSet;
+
 use color_eyre::{
     eyre::{bail, ensure},
     Result,
 };
 use inkwell::context::Context as LLVMContext;
-use wasmparser::{Encoding, FunctionBody, Parser, Payload, TableInit, TypeRef};
+use wasmparser::{
+    Encoding, FunctionBody, Operator, OperatorsReader, Parser, Payload, TableInit, TypeRef,
+};
 
 use crate::{
     driver::{Linkage, ParsedCodeGenOptions},
@@ -393,18 +397,48 @@ impl<'wasm> CoreWasmContext<'wasm> {
     }
 }
 
-struct PreCheckContext {
-    // table.grow $t
-    tables_growable: Vec<u32>,
-    // have ref.func or table.get
+pub struct PreCheckContext {
+    /// have ref.func or table.get
     need_ref_func: bool,
+    /// have table.grow $t
+    tables_growable: HashSet<u32>,
+    /// have table.get
+    tables_get: HashSet<u32>,
+    /// need stable address
+    funcs: HashSet<u32>,
 }
 
 impl PreCheckContext {
     pub fn new() -> Self {
         Self {
-            tables_growable: vec![],
             need_ref_func: false,
+            tables_growable: HashSet::new(),
+            tables_get: HashSet::new(),
+            funcs: HashSet::new(),
+        }
+    }
+
+    pub fn visit_operator(&mut self, mut ops: OperatorsReader) {
+        while !ops.eof() {
+            let op = ops.read()?;
+            match op {
+                Operator::TableGet { table } => {
+                    self.need_ref_func = true;
+                    self.tables_get.insert(table);
+                }
+                Operator::TableAtomicGet { table_index, .. } => {
+                    self.need_ref_func = true;
+                    self.tables_get.insert(table_index);
+                }
+                Operator::TableGrow { table } => {
+                    self.tables_growable.insert(table);
+                }
+                Operator::RefFunc { function_index } => {
+                    self.need_ref_func = true;
+                    self.funcs.insert(function_index);
+                }
+                _ => {}
+            }
         }
     }
 }

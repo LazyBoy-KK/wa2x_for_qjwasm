@@ -87,6 +87,10 @@ pub struct CodeGenOptions {
     /// vmctx don't have dropmaps
     #[arg(long)]
     pub disable_dropmaps: bool,
+    /// set volatile on every memory load instruction
+    // https://github.com/bytecodealliance/wasm-micro-runtime/issues/2773
+    #[arg(long)]
+    pub enable_volatile_load: bool,
     /// Nan canonicalization mode
     #[arg(long, value_enum, default_value_t)]
     pub nan_canon_mode: NanCanonMode,
@@ -110,6 +114,7 @@ pub struct ParsedCodeGenOptions {
     pub enable_fast_memops: bool,
     pub enable_dropcall: bool,
     pub disable_dropmaps: bool,
+    pub enable_volatile_load: bool,
     pub nan_canon_mode: NanCanonMode,
     pub enable_funcref: bool,
 }
@@ -151,6 +156,7 @@ impl From<ParsedCodeGenOptions> for CodeGenOptions {
             enable_fast_memops: value.enable_fast_memops,
             enable_dropcall: value.enable_dropcall,
             disable_dropmaps: value.disable_dropmaps,
+            enable_volatile_load: value.enable_volatile_load,
             nan_canon_mode: value.nan_canon_mode,
             enable_funcref: value.enable_funcref,
         }
@@ -431,6 +437,11 @@ impl CodeGenContext {
         } else {
             false
         };
+        let enable_volatile_load = if codegen_opt.bound_check != MemoryMode::Branch {
+            codegen_opt.enable_volatile_load
+        } else {
+            false
+        };
         let softmmu_pte_size =
             if pointer_width == PointerWidth::Bit32 || codegen_opt.softmmu_use_32bit_pte {
                 PointerWidth::Bit32
@@ -467,6 +478,7 @@ impl CodeGenContext {
             enable_fast_memops: codegen_opt.enable_fast_memops,
             enable_dropcall: codegen_opt.enable_dropcall,
             disable_dropmaps: codegen_opt.disable_dropmaps,
+            enable_volatile_load,
             nan_canon_mode: codegen_opt.nan_canon_mode,
             enable_funcref: codegen_opt.enable_funcref,
         };
