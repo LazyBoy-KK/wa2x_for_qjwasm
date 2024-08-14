@@ -40,7 +40,7 @@ use inkwell::{
     },
     values::{
         BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatMathValue, FloatValue,
-        FunctionValue, IntValue, PointerValue, VectorValue,
+        FunctionValue, IntValue, MetadataValue, PointerValue, VectorValue,
     },
     AddressSpace, AtomicOrdering, AtomicRMWBinOp, FloatPredicate, IntPredicate,
 };
@@ -158,6 +158,12 @@ pub struct ModuleContext<'ctx> {
     pub(crate) vmctx: VMContext<'ctx>,
     pub(crate) current: usize,
     pub(crate) builtins: Builtin<'ctx>,
+    pub(crate) metadatas: Metadata<'ctx>,
+}
+
+#[derive(Debug, Default)]
+pub struct Metadata<'ctx> {
+    branch_weights: OnceCell<MetadataValue<'ctx>>,
 }
 
 impl<'a, 'ctx> ModuleContext<'ctx> {
@@ -231,6 +237,7 @@ impl<'ctx> ModuleContext<'ctx> {
             vmctx,
             current: 0,
             builtins: Builtin::default(),
+            metadatas: Metadata::default(),
         }
     }
 
@@ -1814,15 +1821,23 @@ impl<'ctx> ModuleContext<'ctx> {
         }
     }
 
-    // TODO: set unlikely attribute to trap branch
     fn trap_if(&mut self, val: IntValue<'ctx>, reason: TrapEnum) -> Result<()> {
+        let branch_weight = self.metadatas.branch_weights.get_or_init(|| {
+            let branch_weight = self.ctx.metadata_string("branch_weights");
+            let weight1 = self.ctx.i32_type().const_zero();
+            let weight2 = self.ctx.i32_type().const_int(1, false);
+            self.ctx
+                .metadata_node(&[branch_weight.into(), weight1.into(), weight2.into()])
+        });
         let fail_block = self
             .ctx
             .insert_basic_block_after(self.last_block(), "check_fail");
         let this_name = format!("b{}{}", self.block_depth(), self.last_frame_name());
         let then_block = self.ctx.insert_basic_block_after(fail_block, &this_name);
-        self.builder
+        let branch = self.builder
             .build_conditional_branch(val, fail_block, then_block)?;
+        let kind_id = self.ctx.get_kind_id("prof");
+        branch.set_metadata(*branch_weight, kind_id).unwrap();
         self.builder.position_at_end(fail_block);
         self.build_trap(reason)?;
         self.builder.position_at_end(then_block);

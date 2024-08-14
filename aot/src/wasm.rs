@@ -418,7 +418,7 @@ impl PreCheckContext {
         }
     }
 
-    pub fn visit_operator(&mut self, mut ops: OperatorsReader) {
+    pub fn visit_operator(&mut self, mut ops: OperatorsReader) -> Result<()> {
         while !ops.eof() {
             let op = ops.read()?;
             match op {
@@ -440,5 +440,6 @@ impl PreCheckContext {
                 _ => {}
             }
         }
+        Ok(())
     }
 }

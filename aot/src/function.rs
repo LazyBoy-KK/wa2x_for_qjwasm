@@ -10,7 +10,7 @@ use inkwell::{
         BasicValueEnum, FloatValue, FunctionValue, IntValue, PhiValue, PointerValue, VectorValue,
     },
 };
-use wasmparser::{FuncType, Operator, RefType, ValType, VisitOperator};
+use wasmparser::{FuncType, Operator, RefType, ValType};
 
 use crate::{ensure, ModuleContext};
 

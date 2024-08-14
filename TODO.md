@@ -2,11 +2,11 @@
 
 ## pass ratio of testsuite
 
-total pass tatio: 54156/54238 = 99.8%
+total pass tatio: 54199/54238 = 99.9%
 
 | item                                  | pass | total | status                    |
 | ------------------------------------- | ---- | ----- | ------------------------- |
-| address.wast                          | 232  | 260   | DCE?                      |
+| address.wast                          | 260  | 260   | pass                      |
 | align.wast                            | 162  | 162   | pass                      |
 | atomic.wast                           | 314  | 314   | pass                      |
 | atomic_wait_notify.wast               | 21   | 21    | pass                      |
@@ -88,7 +88,7 @@ total pass tatio: 54156/54238 = 99.8%
 | table_set.wast                        | 26   | 26    | pass                      |
 | table_size.wast                       | 39   | 39    | pass                      |
 | token.wast                            | 58   | 58    | pass                      |
-| traps.wast                            | 22   | 36    | DCE?                      |
+| traps.wast                            | 36   | 36    | pass                      |
 | type.wast                             | 3    | 3     | pass                      |
 | unreachable.wast                      | 64   | 64    | pass                      |
 | unreached-invalid.wast                | 118  | 118   | pass                      |
@@ -98,7 +98,7 @@ total pass tatio: 54156/54238 = 99.8%
 | utf8-import-field.wast                | 176  | 176   | pass                      |
 | utf8-import-module.wast               | 176  | 176   | pass                      |
 | utf8-invalid-encoding.wast            | 176  | 176   | pass                      |
-| simd_address.wast                     | 48   | 49    | DCE?                      |
+| simd_address.wast                     | 49   | 49    | pass                      |
 | simd_align.wast                       | 100  | 100   | pass                      |
 | simd_bit_shift.wast                   | 252  | 252   | pass                      |
 | simd_bitwise.wast                     | 169  | 169   | pass                      |
@@ -157,52 +157,6 @@ total pass tatio: 54156/54238 = 99.8%
 | simd_store64_lane.wast                | 16   | 16    | pass                      |
 
 ## issue found by testsuite
-
-### DCE: address.wast traps.wast
-
-traps in dead code removed by optimization
-
- * https://github.com/bytecodealliance/wasm-micro-runtime/issues/2773
-
-working with --bound-check=branch but --bound-check=hardware do not
-
-### stack limit check
-
-* call.wast, call_indirect.wast
-
-Those functions will stack overflow
-
-```wasm
-(module
-(func $runaway (export "runaway") (call $runaway))
-(func $mutual-runaway1 (export "mutual-runaway") (call $mutual-runaway2))
-(func $mutual-runaway2 (call $mutual-runaway1))
-(func $runaway (export "runaway") (call_indirect (type $proc) (i32.const 16)))
-(func $mutual-runaway1 (export "mutual-runaway") (call_indirect (type $proc) (i32.const 18)))
-(func $mutual-runaway2 (call_indirect (type $proc) (i32.const 17)))
-)
-```
-
-* fac.wast
-
-Recursive function call
-
-```wasm
-(module
-  ;; Recursive factorial
-  (func (export "fac-rec") (param i64) (result i64)
-    (if (result i64) (i64.eq (local.get 0) (i64.const 0))
-      (then (i64.const 1))
-      (else
-        (i64.mul (local.get 0) (call 0 (i64.sub (local.get 0) (i64.const 1))))
-      )
-    )
-  )
-)
-(assert_exhaustion (invoke "fac-rec" (i64.const 1073741824)) "call stack exhausted")
-```
-
-* skip-stack-guard-page.wast
 
 ### Ref as value
 
@@ -405,6 +359,44 @@ Shadow byte legend (one shadow byte represents 8 application bytes):
   Right alloca redzone:    cb
 ==1107735==ABORTING
 ```
+
+### stack limit check
+
+* call.wast, call_indirect.wast
+
+Those functions will stack overflow
+
+```wasm
+(module
+(func $runaway (export "runaway") (call $runaway))
+(func $mutual-runaway1 (export "mutual-runaway") (call $mutual-runaway2))
+(func $mutual-runaway2 (call $mutual-runaway1))
+(func $runaway (export "runaway") (call_indirect (type $proc) (i32.const 16)))
+(func $mutual-runaway1 (export "mutual-runaway") (call_indirect (type $proc) (i32.const 18)))
+(func $mutual-runaway2 (call_indirect (type $proc) (i32.const 17)))
+)
+```
+
+* fac.wast
+
+Recursive function call
+
+```wasm
+(module
+  ;; Recursive factorial
+  (func (export "fac-rec") (param i64) (result i64)
+    (if (result i64) (i64.eq (local.get 0) (i64.const 0))
+      (then (i64.const 1))
+      (else
+        (i64.mul (local.get 0) (call 0 (i64.sub (local.get 0) (i64.const 1))))
+      )
+    )
+  )
+)
+(assert_exhaustion (invoke "fac-rec" (i64.const 1073741824)) "call stack exhausted")
+```
+
+* skip-stack-guard-page.wast
 
 ### rewrite init_vmctx
 
