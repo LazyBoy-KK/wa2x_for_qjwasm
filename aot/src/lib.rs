@@ -1834,6 +1834,16 @@ impl<'ctx> ModuleContext<'ctx> {
         })
     }
 
+    pub(crate) fn get_branch_weights_metadata(&self) -> MetadataValue<'ctx> {
+        *self.metadatas.branch_weights.get_or_init(|| {
+            let branch_weight = self.ctx.metadata_string("branch_weights");
+            let weight1 = self.ctx.i32_type().const_zero();
+            let weight2 = self.ctx.i32_type().const_int(1, false);
+            self.ctx
+                .metadata_node(&[branch_weight.into(), weight1.into(), weight2.into()])
+        })
+    }
+
     pub(crate) fn get_i32_to_i1(&mut self) -> Result<IntValue<'ctx>> {
         let val = self.frame_pop().context("i32 to i1")?.get_i32()?;
         if val.get_type().get_bit_width() == 1 {
@@ -1850,13 +1860,7 @@ impl<'ctx> ModuleContext<'ctx> {
     }
 
     fn trap_if(&mut self, val: IntValue<'ctx>, reason: TrapEnum) -> Result<()> {
-        let branch_weight = self.metadatas.branch_weights.get_or_init(|| {
-            let branch_weight = self.ctx.metadata_string("branch_weights");
-            let weight1 = self.ctx.i32_type().const_zero();
-            let weight2 = self.ctx.i32_type().const_int(1, false);
-            self.ctx
-                .metadata_node(&[branch_weight.into(), weight1.into(), weight2.into()])
-        });
+        let branch_weight = self.get_branch_weights_metadata();
         let fail_block = self
             .ctx
             .insert_basic_block_after(self.last_block(), "check_fail");
@@ -1866,7 +1870,7 @@ impl<'ctx> ModuleContext<'ctx> {
             .builder
             .build_conditional_branch(val, fail_block, then_block)?;
         let kind_id = self.ctx.get_kind_id("prof");
-        branch.set_metadata(*branch_weight, kind_id).unwrap();
+        branch.set_metadata(branch_weight, kind_id).unwrap();
         self.builder.position_at_end(fail_block);
         self.build_trap(reason)?;
         self.builder.position_at_end(then_block);
@@ -1933,6 +1937,7 @@ impl<'ctx> ModuleContext<'ctx> {
         let is_nan = self
             .builder
             .build_float_compare(FloatPredicate::UNO, val, val, "is_nan")?;
+        let branch_weight = self.get_branch_weights_metadata();
 
         let new_intval = match self.vmctx.cgopt.nan_canon_mode {
             NanCanonMode::Full => {
@@ -1969,9 +1974,15 @@ impl<'ctx> ModuleContext<'ctx> {
         let new_float = self
             .builder
             .build_bit_cast(new_intval, float_bty, "int_to_float")?;
-        Ok(self
+        let res = self
             .builder
-            .build_select(is_nan, new_float, val.into(), "canon_nan")?)
+            .build_select(is_nan, new_float, val.into(), "canon_nan")?;
+        let inst = self
+            .last_block()
+            .get_last_instruction()
+            .context("last inst")?;
+        inst.set_metadata(branch_weight, self.ctx.get_kind_id("prof")).unwrap();
+        Ok(res)
     }
 
     fn check_memalign(&mut self, ptr: IntValue<'ctx>, align: u8) -> Result<()> {
