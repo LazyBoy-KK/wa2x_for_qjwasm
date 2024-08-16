@@ -7,7 +7,8 @@ use color_eyre::eyre::{bail, Result};
 use inkwell::{
     basic_block::BasicBlock,
     values::{
-        BasicValueEnum, FloatValue, FunctionValue, IntValue, PhiValue, PointerValue, VectorValue,
+        BasicValueEnum, FloatValue, FunctionValue, InstructionValue, IntValue, PhiValue,
+        PointerValue, VectorValue,
     },
 };
 use wasmparser::{FuncType, Operator, RefType, ValType};
@@ -186,6 +187,26 @@ impl<'ctx> Display for BlockInstType<'ctx> {
 }
 
 #[derive(PartialEq, Eq, Clone, Hash, Debug)]
+pub struct SwitchInst<'ctx> {
+    pub(crate) inst: InstructionValue<'ctx>,
+    // u32::MAX means default
+    pub(crate) br_idx: u32,
+    pub(crate) total: u32,
+}
+
+#[derive(PartialEq, Eq, Clone, Hash, Debug)]
+pub struct CondBranch<'ctx> {
+    pub(crate) inst: InstructionValue<'ctx>,
+    pub(crate) is_then: bool,
+}
+
+#[derive(PartialEq, Eq, Clone, Hash, Debug)]
+pub enum BrInst<'ctx> {
+    Branch(CondBranch<'ctx>),
+    Switch(SwitchInst<'ctx>),
+}
+
+#[derive(PartialEq, Eq, Clone, Hash, Debug)]
 pub struct BlockFrameItem<'ctx> {
     pub(crate) inst: BlockInstType<'ctx>,
     /// block type
@@ -194,6 +215,8 @@ pub struct BlockFrameItem<'ctx> {
     blocks: Vec<BasicBlock<'ctx>>,
     /// last basic block is unreachable block
     unreachable: bool,
+    /// conditional branch need to be weighted when jump into last basic block
+    pub(crate) br_inst: Vec<BrInst<'ctx>>,
 }
 
 pub struct FunctionContext<'ctx> {
@@ -223,6 +246,7 @@ impl<'ctx> FunctionContext<'ctx> {
             ty: ty.clone(),
             blocks: vec![entry_block],
             unreachable: false,
+            br_inst: vec![],
         };
         FunctionContext {
             locals: vec![],
@@ -309,16 +333,21 @@ impl<'ctx> FunctionContext<'ctx> {
                 ty,
                 blocks: vec![this_block],
                 unreachable: false,
+                br_inst: vec![],
             })),
         );
-        self.get_block_frame_mut(0).unwrap().blocks.push(then_block);
+        let frame_item = self.get_block_frame_mut(0).unwrap();
+        frame_item.blocks.push(then_block);
+        frame_item.br_inst.clear();
         self.block_stack.push(frame_index);
         Ok(())
     }
 
     /// This function append new llvm basic block to block of top wasm frame
     pub fn append_basic_block_to_frame(&mut self, block: BasicBlock<'ctx>) {
-        self.get_block_frame_mut(0).unwrap().blocks.push(block);
+        let frame_item = self.get_block_frame_mut(0).unwrap();
+        frame_item.blocks.push(block);
+        frame_item.br_inst.clear();
     }
 
     pub fn enter_unreachable_state(&mut self) {
@@ -358,6 +387,7 @@ impl<'ctx> FunctionContext<'ctx> {
         let if_blocks = std::mem::take(&mut frame.blocks);
         let if_block = if_blocks.last().unwrap().to_owned();
         let if_unreachable = std::mem::replace(&mut frame.unreachable, false);
+        frame.br_inst.clear();
         let BlockInstType::If {
             params,
             results,

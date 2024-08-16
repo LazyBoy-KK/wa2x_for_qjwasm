@@ -23,8 +23,8 @@ pub use driver::{
     ParsedCodeGenOptions, PointerWidth, VMContextMode,
 };
 use function::{
-    BlockFrameItem, BlockInstType, FrameValue, FunctionContext, RefValue,
-    UnreachableBlockTerminator, UnreachableCodeVisitor,
+    BlockFrameItem, BlockInstType, BrInst, CondBranch, FrameValue, FunctionContext, RefValue,
+    SwitchInst, UnreachableBlockTerminator, UnreachableCodeVisitor,
 };
 pub use inkwell;
 use inkwell::{
@@ -76,6 +76,12 @@ pub struct Builtin<'ctx> {
     atomic_wait32: OnceCell<FunctionValue<'ctx>>,
     /// fn wa2x_atomic_wait64(vmctx: *mut VMContext, addr: *const u64, expected: u64, timeout: i64) -> u32
     atomic_wait64: OnceCell<FunctionValue<'ctx>>,
+}
+
+#[derive(Debug, Default)]
+pub struct Metadata<'ctx> {
+    branch_weights_0_1: OnceCell<MetadataValue<'ctx>>,
+    branch_weights_1_0: OnceCell<MetadataValue<'ctx>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -159,11 +165,6 @@ pub struct ModuleContext<'ctx> {
     pub(crate) current: usize,
     pub(crate) builtins: Builtin<'ctx>,
     pub(crate) metadatas: Metadata<'ctx>,
-}
-
-#[derive(Debug, Default)]
-pub struct Metadata<'ctx> {
-    branch_weights: OnceCell<MetadataValue<'ctx>>,
 }
 
 impl<'a, 'ctx> ModuleContext<'ctx> {
@@ -1420,7 +1421,7 @@ impl<'ctx> ModuleContext<'ctx> {
             .enter_block(inst, ty, this_block, then_block)
     }
 
-    pub(crate) fn add_br_target(&self, relative_depth: u32) -> Result<BasicBlock> {
+    pub(crate) fn add_br_target(&self, relative_depth: u32) -> Result<BasicBlock<'ctx>> {
         if !self.current().last_block_is_unreachable() {
             let incoming_block = self.last_block();
             let ty = self.current().get_block_frame_ty(relative_depth)?;
@@ -1834,13 +1835,23 @@ impl<'ctx> ModuleContext<'ctx> {
         })
     }
 
-    pub(crate) fn get_branch_weights_metadata(&self) -> MetadataValue<'ctx> {
-        *self.metadatas.branch_weights.get_or_init(|| {
+    pub(crate) fn get_branch_weights_0_1_metadata(&self) -> MetadataValue<'ctx> {
+        *self.metadatas.branch_weights_0_1.get_or_init(|| {
             let branch_weight = self.ctx.metadata_string("branch_weights");
             let weight1 = self.ctx.i32_type().const_zero();
             let weight2 = self.ctx.i32_type().const_int(1, false);
             self.ctx
                 .metadata_node(&[branch_weight.into(), weight1.into(), weight2.into()])
+        })
+    }
+
+    pub(crate) fn get_branch_weights_1_0_metadata(&self) -> MetadataValue<'ctx> {
+        *self.metadatas.branch_weights_1_0.get_or_init(|| {
+            let branch_weight = self.ctx.metadata_string("branch_weights");
+            let weight1 = self.ctx.i32_type().const_zero();
+            let weight2 = self.ctx.i32_type().const_int(1, false);
+            self.ctx
+                .metadata_node(&[branch_weight.into(), weight2.into(), weight1.into()])
         })
     }
 
@@ -1860,7 +1871,7 @@ impl<'ctx> ModuleContext<'ctx> {
     }
 
     fn trap_if(&mut self, val: IntValue<'ctx>, reason: TrapEnum) -> Result<()> {
-        let branch_weight = self.get_branch_weights_metadata();
+        let branch_weight = self.get_branch_weights_0_1_metadata();
         let fail_block = self
             .ctx
             .insert_basic_block_after(self.last_block(), "check_fail");
@@ -1937,7 +1948,7 @@ impl<'ctx> ModuleContext<'ctx> {
         let is_nan = self
             .builder
             .build_float_compare(FloatPredicate::UNO, val, val, "is_nan")?;
-        let branch_weight = self.get_branch_weights_metadata();
+        let branch_weight = self.get_branch_weights_0_1_metadata();
 
         let new_intval = match self.vmctx.cgopt.nan_canon_mode {
             NanCanonMode::Full => {
@@ -1981,7 +1992,8 @@ impl<'ctx> ModuleContext<'ctx> {
             .last_block()
             .get_last_instruction()
             .context("last inst")?;
-        inst.set_metadata(branch_weight, self.ctx.get_kind_id("prof")).unwrap();
+        inst.set_metadata(branch_weight, self.ctx.get_kind_id("prof"))
+            .unwrap();
         Ok(res)
     }
 
@@ -2875,6 +2887,43 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     fn visit_unreachable(&mut self) -> Self::Output {
         self.build_trap(TrapEnum::UnreachableCodeReached)?;
         self.current_mut().enter_unreachable_state();
+        let kind_id = self.ctx.get_kind_id("prof");
+        for br_inst in &self.get_block_frame(0)?.br_inst {
+            match br_inst {
+                BrInst::Branch(br) => {
+                    let branch_weights = if br.is_then {
+                        self.get_branch_weights_0_1_metadata()
+                    } else {
+                        self.get_branch_weights_1_0_metadata()
+                    };
+                    br.inst.set_metadata(branch_weights, kind_id).unwrap();
+                }
+                BrInst::Switch(switch) => {
+                    let idx = if switch.br_idx == u32::MAX {
+                        1
+                    } else {
+                        switch.br_idx + 2
+                    };
+                    if let Some(meta) = switch.inst.get_metadata(kind_id) {
+                        let mut node_value = meta.get_node_values();
+                        node_value[idx as usize] = self.ctx.i32_type().const_zero().into();
+                        let metadata = self.ctx.metadata_node(&node_value);
+                        meta.replace_all_uses_with(&metadata);
+                    } else {
+                        let branch_weights = self.ctx.metadata_string("branch_weights");
+                        let mut values: Vec<BasicMetadataValueEnum> =
+                            vec![
+                                self.ctx.i32_type().const_int(1u64, false).into();
+                                switch.total as usize
+                            ];
+                        values.insert(0, branch_weights.into());
+                        values[idx as usize] = self.ctx.i32_type().const_zero().into();
+                        let metadata = self.ctx.metadata_node(&values);
+                        switch.inst.set_metadata(metadata, kind_id).unwrap();
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2897,7 +2946,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                     .builder
                     .build_phi(self.map_wasm_type(result[i]), &name)?;
                 match &mut self.get_block_frame_mut(0)?.inst {
-                    BlockInstType::Block { results: result } => result.push(phi),
+                    BlockInstType::Block {
+                        results: result, ..
+                    } => result.push(phi),
                     _ => unreachable!(),
                 }
             }
@@ -3031,9 +3082,22 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let target_block = self.add_br_target(relative_depth)?;
         let else_name = format!("b{}{}", self.block_depth() - 1, self.last_frame_name());
         let else_block = self.ctx.insert_basic_block_after(current_block, &else_name);
-        self.builder
+        let inst = self
+            .builder
             .build_conditional_branch(cond, target_block, else_block)?;
         self.append_basic_block_to_frame(else_block);
+        self.get_block_frame_mut(0)?
+            .br_inst
+            .push(BrInst::Branch(CondBranch {
+                inst,
+                is_then: false,
+            }));
+        self.get_block_frame_mut(relative_depth + 1)?
+            .br_inst
+            .push(BrInst::Branch(CondBranch {
+                inst,
+                is_then: true,
+            }));
         self.builder.position_at_end(else_block);
         Ok(())
     }
@@ -3049,7 +3113,24 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         }
         let default_depth = targets.default();
         let else_block = self.add_br_target(default_depth)?;
-        self.builder.build_switch(val, else_block, &cases)?;
+        let inst = self.builder.build_switch(val, else_block, &cases)?;
+        for (idx, depth) in targets.targets().enumerate() {
+            let depth = depth?;
+            self.get_block_frame_mut(depth)?
+                .br_inst
+                .push(BrInst::Switch(SwitchInst {
+                    inst,
+                    br_idx: idx as u32,
+                    total: (cases.len() + 1) as u32,
+                }));
+        }
+        self.get_block_frame_mut(default_depth)?
+            .br_inst
+            .push(BrInst::Switch(SwitchInst {
+                inst,
+                br_idx: u32::MAX,
+                total: (cases.len() + 1) as u32,
+            }));
         self.current_mut().enter_unreachable_state();
         Ok(())
     }
@@ -3198,8 +3279,12 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                 .insert_basic_block_after(self.last_block(), "call_indirect_type_mismatch");
             let this_name = format!("b{}{}", self.block_depth(), self.last_frame_name());
             let then_block = self.ctx.insert_basic_block_after(fail_block, &this_name);
-            self.builder
+            let inst = self
+                .builder
                 .build_conditional_branch(ty_neq, fail_block, then_block)?;
+            let branch_weight = self.get_branch_weights_0_1_metadata();
+            inst.set_metadata(branch_weight, self.ctx.get_kind_id("prof"))
+                .unwrap();
             self.builder.position_at_end(fail_block);
             let ty_is_null = self.builder.build_int_compare(
                 IntPredicate::EQ,
