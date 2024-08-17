@@ -689,10 +689,14 @@ impl Instance {
         let mut raw_instance = InstanceInner::new(module.to_owned());
         match unsafe { Self::init(store, imports, raw_instance, true) } {
             Ok(handle) => Ok(Instance(store.insert(handle))),
-            Err(e) => {
-                unsafe {
-                    raw_instance.as_mut().drop_manually();
-                    InstanceInner::dealloc(raw_instance.as_ptr())
+            Err((inst, e)) => {
+                if let Some(inst) = inst {
+                    store.insert(inst);
+                } else {
+                    unsafe {
+                        raw_instance.as_mut().drop_manually();
+                        InstanceInner::dealloc(raw_instance.as_ptr())
+                    }
                 }
                 Err(e)
             }
@@ -704,13 +708,52 @@ impl Instance {
         imports: &[Extern],
         mut instance: NonNull<InstanceInner>,
         type_check: bool,
-    ) -> Result<InstanceHandle> {
+    ) -> core::result::Result<InstanceHandle, (Option<InstanceHandle>, Box<Error>)> {
         let module = instance.as_ref().module();
         let inst = instance.as_mut();
+        let (imports, import_table) =
+            Self::init_imports(store, imports, inst, type_check).map_err(|e| (None, e))?;
+        let res = inst.init_vmctx();
+        let exports_len = module.metadata().exports.len();
+        let inst = InstanceHandle {
+            instance: SendSyncPtr::new(instance),
+            imports,
+            exports: vec![None; exports_len],
+        };
+        match res {
+            Err(res) => {
+                // https://github.com/WebAssembly/bulk-memory-operations/pull/62
+                // Initialized segments persist after instantiation failure
+                // if the module has an import memory, and the import memory has been initialized by
+                // data segments of this module, and the module failed to instantiate, the data should
+                // be still in the memory.
+                // But if the module has an import table, and the import table has been initialized by
+                // elem segments of this module, and the module failed to instantiate, the table contains
+                // function from this instance, and tis instance should not be dropped.
+                if import_table {
+                    return Err((Some(inst), res));
+                } else {
+                    return Err((None, res));
+                }
+            }
+            Ok(_) => Ok(inst),
+        }
+    }
+
+    /// result: (imports, have import table)
+    #[inline]
+    unsafe fn init_imports(
+        store: &mut StoreArena,
+        imports: &[Extern],
+        inst: &mut InstanceInner,
+        type_check: bool,
+    ) -> Result<(Vec<Extern>, bool)> {
+        let module = inst.module();
         if module.metadata().imports.len() != imports.len() {
             return Error::unresolved_import();
         }
         let mut imports = imports.to_owned();
+        let mut import_table = false;
         for (import, item) in imports.iter_mut().zip(&module.metadata().imports) {
             match item.ty {
                 ExternalKind::Global => {
@@ -830,17 +873,12 @@ impl Instance {
                         VMRawTableInstance::ExternRefIndirect(t) => inst.init_import_table(ty, t),
                         _ => unreachable!(),
                     };
+                    import_table = true;
                 }
                 ExternalKind::Tag => todo!("wasm exception"),
             }
         }
-        inst.init_vmctx()?;
-        let exports_len = module.metadata().exports.len();
-        Ok(InstanceHandle {
-            instance: SendSyncPtr::new(instance),
-            imports,
-            exports: vec![None; exports_len],
-        })
+        Ok((imports, import_table))
     }
 
     pub fn exports<'a, T: 'a>(

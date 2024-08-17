@@ -45,7 +45,7 @@ impl WastInterpreter {
     fn module_handler(&mut self, id: Option<Id>, mut module: QuoteWat) -> Result<()> {
         let src = module.encode()?;
         std::fs::write("/tmp/test.wasm", &src)?;
-        let core_module = Module::new(&self.engine, &src)?;
+        let core_module = Module::from_file(&self.engine, "/tmp/test.wasm")?;
         // core_module.serialize("/tmp/testsuite.so");
         let instance = self.linker.instantiate(&mut self.store, &core_module)?;
         if let Some(id) = id {

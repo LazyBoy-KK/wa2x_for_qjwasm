@@ -182,7 +182,7 @@
 
 (assert_trap (invoke $Mt "call" (i32.const 20)) "undefined element")
 (assert_trap (invoke $Nt "Mt.call" (i32.const 20)) "undefined element")
-;; (assert_trap (invoke $Nt "call" (i32.const 7)) "undefined element")
+(assert_trap (invoke $Nt "call" (i32.const 7)) "undefined element")
 (assert_trap (invoke $Nt "call Mt.call" (i32.const 20)) "undefined element")
 
 (assert_return (invoke $Nt "call" (i32.const 3)) (i32.const -4))
@@ -259,7 +259,7 @@
   )
   "unknown import"
 )
-;; (assert_trap (invoke $Mt "call" (i32.const 7)) "uninitialized element")
+(assert_trap (invoke $Mt "call" (i32.const 7)) "uninitialized element")
 
 ;; Unlike in the v1 spec, active element segments stored before an
 ;; out-of-bounds access persist after the instantiation failure.
@@ -272,7 +272,7 @@
   )
   "out of bounds table access"
 )
-;; (assert_return (invoke $Mt "call" (i32.const 7)) (i32.const 0))
+(assert_return (invoke $Mt "call" (i32.const 7)) (i32.const 0))
 (assert_trap (invoke $Mt "call" (i32.const 8)) "uninitialized element")
 
 (assert_trap
@@ -337,40 +337,40 @@
 (assert_return (invoke $Nm "Mm.load" (i32.const 12)) (i32.const 2))
 (assert_return (invoke $Nm "load" (i32.const 12)) (i32.const 0xf2))
 
-;; (module $Om
-;;   (memory (import "Mm" "mem") 1)
-;;   (data (i32.const 5) "\a0\a1\a2\a3\a4\a5\a6\a7")
+(module $Om
+  (memory (import "Mm" "mem") 1)
+  (data (i32.const 5) "\a0\a1\a2\a3\a4\a5\a6\a7")
 
-;;   (func (export "load") (param $a i32) (result i32)
-;;     (i32.load8_u (local.get 0))
-;;   )
-;; )
+  (func (export "load") (param $a i32) (result i32)
+    (i32.load8_u (local.get 0))
+  )
+)
 
 (assert_return (invoke $Mm "load" (i32.const 12)) (i32.const 0xa7))
 (assert_return (invoke $Nm "Mm.load" (i32.const 12)) (i32.const 0xa7))
 (assert_return (invoke $Nm "load" (i32.const 12)) (i32.const 0xf2))
 (assert_return (invoke $Om "load" (i32.const 12)) (i32.const 0xa7))
 
-;; (module
-;;   (memory (import "Mm" "mem") 0)
-;;   (data (i32.const 0xffff) "a")
-;; )
+(module
+  (memory (import "Mm" "mem") 0)
+  (data (i32.const 0xffff) "a")
+)
 
-;; (assert_trap
-;;   (module
-;;     (memory (import "Mm" "mem") 0)
-;;     (data (i32.const 0x10000) "a")
-;;   )
-;;   "out of bounds memory access"
-;; )
+(assert_trap
+  (module
+    (memory (import "Mm" "mem") 0)
+    (data (i32.const 0x10000) "a")
+  )
+  "out of bounds memory access"
+)
 
-;; (module $Pm
-;;   (memory (import "Mm" "mem") 1 8)
+(module $Pm
+  (memory (import "Mm" "mem") 1 8)
 
-;;   (func (export "grow") (param $a i32) (result i32)
-;;     (memory.grow (local.get 0))
-;;   )
-;; )
+  (func (export "grow") (param $a i32) (result i32)
+    (memory.grow (local.get 0))
+  )
+)
 
 (assert_return (invoke $Pm "grow" (i32.const 0)) (i32.const 1))
 (assert_return (invoke $Pm "grow" (i32.const 2)) (i32.const 1))
@@ -381,41 +381,41 @@
 (assert_return (invoke $Pm "grow" (i32.const 1)) (i32.const -1))
 (assert_return (invoke $Pm "grow" (i32.const 0)) (i32.const 5))
 
-;; (assert_unlinkable
-;;   (module
-;;     (func $host (import "spectest" "print"))
-;;     (memory (import "Mm" "mem") 1)
-;;     (table (import "Mm" "tab") 0 funcref)  ;; does not exist
-;;     (data (i32.const 0) "abc")
-;;   )
-;;   "unknown import"
-;; )
+(assert_unlinkable
+  (module
+    (func $host (import "spectest" "print"))
+    (memory (import "Mm" "mem") 1)
+    (table (import "Mm" "tab") 0 funcref)  ;; does not exist
+    (data (i32.const 0) "abc")
+  )
+  "unknown import"
+)
 (assert_return (invoke $Mm "load" (i32.const 0)) (i32.const 0))
 
 ;; Unlike in v1 spec, active data segments written before an
 ;; out-of-bounds access persist after the instantiation failure.
-;; (assert_trap
-;;   (module
-;;     ;; Note: the memory is 5 pages large by the time we get here.
-;;     (memory (import "Mm" "mem") 1)
-;;     (data (i32.const 0) "abc")
-;;     (data (i32.const 327670) "zzzzzzzzzzzzzzzzzz") ;; (partially) out of bounds
-;;   )
-;;   "out of bounds memory access"
-;; )
+(assert_trap
+  (module
+    ;; Note: the memory is 5 pages large by the time we get here.
+    (memory (import "Mm" "mem") 1)
+    (data (i32.const 0) "abc")
+    (data (i32.const 327670) "zzzzzzzzzzzzzzzzzz") ;; (partially) out of bounds
+  )
+  "out of bounds memory access"
+)
 (assert_return (invoke $Mm "load" (i32.const 0)) (i32.const 97))
 (assert_return (invoke $Mm "load" (i32.const 327670)) (i32.const 0))
 
-;; (assert_trap
-;;   (module
-;;     (memory (import "Mm" "mem") 1)
-;;     (data (i32.const 0) "abc")
-;;     (table 0 funcref)
-;;     (func)
-;;     (elem (i32.const 0) 0)  ;; out of bounds
-;;   )
-;;   "out of bounds table access"
-;; )
+(assert_trap
+  (module
+    (memory (import "Mm" "mem") 1)
+    (data (i32.const 0) "abc")
+    (table 0 funcref)
+    (func)
+    (elem (i32.const 0) 0)  ;; out of bounds
+  )
+  "out of bounds table access"
+)
 (assert_return (invoke $Mm "load" (i32.const 0)) (i32.const 97))
 
 ;; Store is modified if the start function traps.
@@ -432,22 +432,22 @@
 )
 (register "Ms" $Ms)
 
-;; (assert_trap
-;;   (module
-;;     (import "Ms" "memory" (memory 1))
-;;     (import "Ms" "table" (table 1 funcref))
-;;     (data (i32.const 0) "hello")
-;;     (elem (i32.const 0) $f)
-;;     (func $f (result i32)
-;;       (i32.const 0xdead)
-;;     )
-;;     (func $main
-;;       (unreachable)
-;;     )
-;;     (start $main)
-;;   )
-;;   "unreachable"
-;; )
+(assert_trap
+  (module
+    (import "Ms" "memory" (memory 1))
+    (import "Ms" "table" (table 1 funcref))
+    (data (i32.const 0) "hello")
+    (elem (i32.const 0) $f)
+    (func $f (result i32)
+      (i32.const 0xdead)
+    )
+    (func $main
+      (unreachable)
+    )
+    (start $main)
+  )
+  "unreachable"
+)
 
 (assert_return (invoke $Ms "get memory[0]") (i32.const 104))  ;; 'h'
 (assert_return (invoke $Ms "get table[0]") (i32.const 0xdead))
