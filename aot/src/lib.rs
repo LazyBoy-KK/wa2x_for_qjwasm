@@ -290,6 +290,8 @@ impl<'ctx> ModuleContext<'ctx> {
             Some(inkwell::module::Linkage::External),
         );
         utils::set_dso_local(func, true);
+        let probe_stack = self.ctx.create_string_attribute("probe-stack", "inline-asm");
+        func.add_attribute(AttributeLoc::Function, probe_stack);
 
         let block = self.ctx.append_basic_block(func, "entry");
         self.builder.position_at_end(block);
@@ -399,6 +401,8 @@ impl<'ctx> ModuleContext<'ctx> {
             Some(inkwell::module::Linkage::External),
         );
         utils::set_dso_local(func, true);
+        let probe_stack = self.ctx.create_string_attribute("probe-stack", "inline-asm");
+        func.add_attribute(AttributeLoc::Function, probe_stack);
 
         let block = self.ctx.append_basic_block(func, "entry");
         self.builder.position_at_end(block);
@@ -1041,6 +1045,12 @@ impl<'ctx> ModuleContext<'ctx> {
             let strictfp = self.ctx.create_enum_attribute(strictfp, 0);
             ptr.add_attribute(AttributeLoc::Function, strictfp);
         }
+        let probe_stack = self.ctx.create_string_attribute("probe-stack", "inline-asm");
+        ptr.add_attribute(AttributeLoc::Function, probe_stack);
+        if self.vmctx.cgopt.disable_tail_call {
+            let probe_stack = self.ctx.create_string_attribute("disable-tail-calls", "true");
+            ptr.add_attribute(AttributeLoc::Function, probe_stack);
+        }
         let block = self.ctx.append_basic_block(ptr, "entry");
         let return_block = self.ctx.append_basic_block(ptr, "return");
         self.builder.position_at_end(return_block);
@@ -1180,6 +1190,12 @@ impl<'ctx> ModuleContext<'ctx> {
             let strictfp = Attribute::get_named_enum_kind_id("strictfp");
             let strictfp = self.ctx.create_enum_attribute(strictfp, 0);
             ptr.add_attribute(AttributeLoc::Function, strictfp);
+        }
+        let probe_stack = self.ctx.create_string_attribute("probe-stack", "inline-asm");
+        ptr.add_attribute(AttributeLoc::Function, probe_stack);
+        if self.vmctx.cgopt.disable_tail_call {
+            let probe_stack = self.ctx.create_string_attribute("disable-tail-calls", "true");
+            ptr.add_attribute(AttributeLoc::Function, probe_stack);
         }
         let block = self.ctx.append_basic_block(ptr, "entry");
         self.builder.position_at_end(block);

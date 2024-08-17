@@ -94,6 +94,9 @@ pub struct CodeGenOptions {
     /// Nan canonicalization mode
     #[arg(long, value_enum, default_value_t)]
     pub nan_canon_mode: NanCanonMode,
+    /// Disable tail call optimization
+    #[arg(long)]
+    pub disable_tail_call: bool,
     /// enable reference types support
     /// include ref.func, table.get
     #[arg(long)]
@@ -116,6 +119,7 @@ pub struct ParsedCodeGenOptions {
     pub disable_dropmaps: bool,
     pub enable_volatile_load: bool,
     pub nan_canon_mode: NanCanonMode,
+    pub disable_tail_call: bool,
     pub enable_funcref: bool,
 }
 
@@ -158,6 +162,7 @@ impl From<ParsedCodeGenOptions> for CodeGenOptions {
             disable_dropmaps: value.disable_dropmaps,
             enable_volatile_load: value.enable_volatile_load,
             nan_canon_mode: value.nan_canon_mode,
+            disable_tail_call: value.disable_tail_call,
             enable_funcref: value.enable_funcref,
         }
     }
@@ -480,6 +485,7 @@ impl CodeGenContext {
             disable_dropmaps: codegen_opt.disable_dropmaps,
             enable_volatile_load,
             nan_canon_mode: codegen_opt.nan_canon_mode,
+            disable_tail_call: codegen_opt.disable_tail_call,
             enable_funcref: codegen_opt.enable_funcref,
         };
         if opt.pointer_width == PointerWidth::Bit32 && opt.memory_mode == MemoryMode::Hardware {

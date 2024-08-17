@@ -27,7 +27,10 @@ impl WastInterpreter {
         config.aot_compiler = std::path::PathBuf::from("wasm-llvm");
         config.aot_compiler_args = vec![
             "--enable-volatile-load".into(),
+            "--disable-tail-call".into(),
             "--enable-funcref".into(),
+            // "--mattr=-avx,-avx2".into(),
+            "--mcpu=x86-64-v2".into(),
         ];
         config.force_linkage = Some(runtime::ImportFuncLinkage::FuncRef);
         let engine = Engine::new(config)?;
@@ -45,8 +48,8 @@ impl WastInterpreter {
     fn module_handler(&mut self, id: Option<Id>, mut module: QuoteWat) -> Result<()> {
         let src = module.encode()?;
         std::fs::write("/tmp/test.wasm", &src)?;
-        let core_module = Module::from_file(&self.engine, "/tmp/test.wasm")?;
-        // core_module.serialize("/tmp/testsuite.so");
+        let core_module = Module::new(&self.engine, &src)?;
+        // let core_module = Module::from_file(&self.engine, "/tmp/test.wasm")?;
         let instance = self.linker.instantiate(&mut self.store, &core_module)?;
         if let Some(id) = id {
             self.linker.instance(&mut self.store, id.name(), instance)?;
