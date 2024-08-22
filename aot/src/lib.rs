@@ -290,7 +290,9 @@ impl<'ctx> ModuleContext<'ctx> {
             Some(inkwell::module::Linkage::External),
         );
         utils::set_dso_local(func, true);
-        let probe_stack = self.ctx.create_string_attribute("probe-stack", "inline-asm");
+        let probe_stack = self
+            .ctx
+            .create_string_attribute("probe-stack", "inline-asm");
         func.add_attribute(AttributeLoc::Function, probe_stack);
 
         let block = self.ctx.append_basic_block(func, "entry");
@@ -401,7 +403,9 @@ impl<'ctx> ModuleContext<'ctx> {
             Some(inkwell::module::Linkage::External),
         );
         utils::set_dso_local(func, true);
-        let probe_stack = self.ctx.create_string_attribute("probe-stack", "inline-asm");
+        let probe_stack = self
+            .ctx
+            .create_string_attribute("probe-stack", "inline-asm");
         func.add_attribute(AttributeLoc::Function, probe_stack);
 
         let block = self.ctx.append_basic_block(func, "entry");
@@ -1045,10 +1049,14 @@ impl<'ctx> ModuleContext<'ctx> {
             let strictfp = self.ctx.create_enum_attribute(strictfp, 0);
             ptr.add_attribute(AttributeLoc::Function, strictfp);
         }
-        let probe_stack = self.ctx.create_string_attribute("probe-stack", "inline-asm");
+        let probe_stack = self
+            .ctx
+            .create_string_attribute("probe-stack", "inline-asm");
         ptr.add_attribute(AttributeLoc::Function, probe_stack);
         if self.vmctx.cgopt.disable_tail_call {
-            let probe_stack = self.ctx.create_string_attribute("disable-tail-calls", "true");
+            let probe_stack = self
+                .ctx
+                .create_string_attribute("disable-tail-calls", "true");
             ptr.add_attribute(AttributeLoc::Function, probe_stack);
         }
         let block = self.ctx.append_basic_block(ptr, "entry");
@@ -1191,10 +1199,14 @@ impl<'ctx> ModuleContext<'ctx> {
             let strictfp = self.ctx.create_enum_attribute(strictfp, 0);
             ptr.add_attribute(AttributeLoc::Function, strictfp);
         }
-        let probe_stack = self.ctx.create_string_attribute("probe-stack", "inline-asm");
+        let probe_stack = self
+            .ctx
+            .create_string_attribute("probe-stack", "inline-asm");
         ptr.add_attribute(AttributeLoc::Function, probe_stack);
         if self.vmctx.cgopt.disable_tail_call {
-            let probe_stack = self.ctx.create_string_attribute("disable-tail-calls", "true");
+            let probe_stack = self
+                .ctx
+                .create_string_attribute("disable-tail-calls", "true");
             ptr.add_attribute(AttributeLoc::Function, probe_stack);
         }
         let block = self.ctx.append_basic_block(ptr, "entry");
@@ -1850,7 +1862,8 @@ impl<'ctx> ModuleContext<'ctx> {
             .insert_basic_block_after(self.last_block(), "check_fail");
         let this_name = format!("b{}{}", self.block_depth(), self.last_frame_name());
         let then_block = self.ctx.insert_basic_block_after(fail_block, &this_name);
-        let branch = self.builder
+        let branch = self
+            .builder
             .build_conditional_branch(val, fail_block, then_block)?;
         let kind_id = self.ctx.get_kind_id("prof");
         branch.set_metadata(*branch_weight, kind_id).unwrap();
@@ -2348,7 +2361,6 @@ impl<'ctx> ModuleContext<'ctx> {
         Ok(())
     }
 
-    // TODO: use llvm.x86.sse2.packs(u)swb.128 on x86
     fn build_v128_narrow(
         &mut self,
         from: IntType<'ctx>,
@@ -2366,7 +2378,10 @@ impl<'ctx> ModuleContext<'ctx> {
         let from_vec = from.vec_type(from_size);
         let val2 = self.build_pop_v128_and_bitcast(from_vec, "v128.narrow.val2")?;
         let val1 = self.build_pop_v128_and_bitcast(from_vec, "v128.narrow.val1")?;
-        let val = if self.vmctx.cgopt.is_x86() {
+        let val = if self.vmctx.cgopt.is_x86()
+            && self.vmctx.cgopt.has_feature("sse4.1")
+            && self.vmctx.cgopt.has_feature("sse2")
+        {
             let intrinsic = if from.get_bit_width() == 16 {
                 if signed {
                     "llvm.x86.sse2.packsswb.128"
@@ -7219,7 +7234,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             const_vec,
             "i8x16.swizzle.icmp",
         )?;
-        let res = if self.vmctx.cgopt.is_x86() {
+        let res = if self.vmctx.cgopt.is_x86() && self.vmctx.cgopt.has_feature("ssse3") {
             let lane =
                 VectorType::const_vector(&[self.ctx.i8_type().const_int(0x80u64, false); 16]);
             let mask = self

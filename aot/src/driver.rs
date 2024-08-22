@@ -121,6 +121,7 @@ pub struct ParsedCodeGenOptions {
     pub nan_canon_mode: NanCanonMode,
     pub disable_tail_call: bool,
     pub enable_funcref: bool,
+    pub features: String,
 }
 
 impl ParsedCodeGenOptions {
@@ -144,6 +145,11 @@ impl ParsedCodeGenOptions {
             self.arch,
             Architecture::Aarch64 | Architecture::Aarch64_Ilp32
         )
+    }
+
+    pub fn has_feature(&self, feature: &str) -> bool {
+        let feature = format!("+{feature}");
+        self.features.contains(&feature)
     }
 }
 
@@ -385,7 +391,6 @@ pub struct CodeGenContext {
     pub triple: TargetTriple,
     pub format: Format,
     pub os: EnvOs,
-    pub features: String,
     pub tmpdir: Option<PathBuf>,
     pub linker: Option<String>,
     pub ldflags: Vec<String>,
@@ -401,9 +406,29 @@ impl CodeGenContext {
         } else {
             (utils::get_default_target_triple(), EnvOs::host())
         };
+        let triple_string = triple.as_str().to_string_lossy();
+        let arch = if triple_string.starts_with("x86_64") {
+            Architecture::X86_64
+        } else if triple_string.starts_with("riscv32") {
+            Architecture::Riscv32
+        } else if triple_string.starts_with("riscv64") {
+            Architecture::Riscv64
+        } else if triple_string.starts_with("loongarch64") {
+            Architecture::LoongArch64
+        } else if triple_string.starts_with("aarch64") || triple_string.starts_with("arm64") {
+            Architecture::Aarch64
+        } else if triple_string.starts_with("arm") || triple_string.starts_with("thumb") {
+            Architecture::Arm
+        } else if triple_string.starts_with("i386") {
+            Architecture::I386
+        } else {
+            todo!("Unknown triple: {}", triple) // mips, power, sparc
+        };
         let features = compile_opt.features.unwrap_or_else(|| {
             if compile_opt.cpu.is_none() && compile_opt.target.is_none() {
                 utils::get_host_cpu_features()
+            } else if arch == Architecture::X86_64 || arch == Architecture::X86_64_X32 {
+                format!("+x87,+cx8,+mmx,+fxsr,+cmov,+sse,+sse2,+64bit,+sahf,+popcnt,+crc32,+sse3,+sse4.1,+ssse3,+sse4.2,+cx16")
             } else {
                 String::new()
             }
@@ -415,7 +440,6 @@ impl CodeGenContext {
                 String::new()
             }
         });
-        let triple_string = triple.as_str().to_string_lossy();
         log::debug!("Target triple: {}", triple_string);
         log::debug!("Target CPU: {}", cpu);
         log::debug!("Target features: {}", features);
@@ -453,23 +477,6 @@ impl CodeGenContext {
             } else {
                 PointerWidth::Bit64
             };
-        let arch = if triple_string.starts_with("x86_64") {
-            Architecture::X86_64
-        } else if triple_string.starts_with("riscv32") {
-            Architecture::Riscv32
-        } else if triple_string.starts_with("riscv64") {
-            Architecture::Riscv64
-        } else if triple_string.starts_with("loongarch64") {
-            Architecture::LoongArch64
-        } else if triple_string.starts_with("aarch64") || triple_string.starts_with("arm64") {
-            Architecture::Aarch64
-        } else if triple_string.starts_with("arm") || triple_string.starts_with("thumb") {
-            Architecture::Arm
-        } else if triple_string.starts_with("i386") {
-            Architecture::I386
-        } else {
-            todo!("Unknown triple: {}", triple) // mips, power, sparc
-        };
         let opt = ParsedCodeGenOptions {
             arch,
             force_linkage: codegen_opt.force_linkage,
@@ -487,6 +494,7 @@ impl CodeGenContext {
             nan_canon_mode: codegen_opt.nan_canon_mode,
             disable_tail_call: codegen_opt.disable_tail_call,
             enable_funcref: codegen_opt.enable_funcref,
+            features
         };
         if opt.pointer_width == PointerWidth::Bit32 && opt.memory_mode == MemoryMode::Hardware {
             bail!("32bit CPU don't support hardware bround check")
@@ -498,7 +506,6 @@ impl CodeGenContext {
             triple,
             format: compile_opt.format,
             os,
-            features,
             tmpdir: compile_opt.tmpdir,
             linker: compile_opt.linker,
             ldflags,
@@ -586,12 +593,12 @@ impl CodeGenContext {
         if self.opt.is_riscv() {
             // Note: https://github.com/riscv-non-isa/riscv-elf-psabi-doc/blob/v1.0/riscv-elf.adoc#elf-object-files
             let mut e_flags = 0;
-            if self.features.contains("+c") {
+            if self.opt.features.contains("+c") {
                 e_flags |= elf::EF_RISCV_RVC;
             }
-            if self.features.contains("+d") {
+            if self.opt.features.contains("+d") {
                 e_flags |= elf::EF_RISCV_FLOAT_ABI_DOUBLE
-            } else if self.features.contains("+f") {
+            } else if self.opt.features.contains("+f") {
                 e_flags |= elf::EF_RISCV_FLOAT_ABI_SINGLE
             } else {
                 e_flags |= elf::EF_RISCV_FLOAT_ABI_SOFT
