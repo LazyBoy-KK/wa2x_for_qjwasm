@@ -25,7 +25,7 @@ fn map_err(e: Box<dyn Any + Send>) -> Box<Error> {
                 {
                     use nix::sys::signal;
                     match reason {
-                        TrapEnum::MemoryOutOfBounds => {
+                        TrapEnum::MemoryOutOfBounds | TrapEnum::StackOverflow => {
                             let mut sigset = signal::SigSet::empty();
                             sigset.add(signal::SIGSEGV);
                             sigset.add(signal::SIGBUS);

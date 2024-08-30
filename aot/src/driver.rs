@@ -105,7 +105,10 @@ pub struct CodeGenOptions {
 
 #[derive(Debug, Clone)]
 pub struct ParsedCodeGenOptions {
+    /// target architecture
     pub arch: Architecture,
+    /// target features
+    pub features: String,
     pub force_linkage: Option<Linkage>,
     pub vmctx_mode: VMContextMode,
     pub memory_mode: MemoryMode,
@@ -121,7 +124,6 @@ pub struct ParsedCodeGenOptions {
     pub nan_canon_mode: NanCanonMode,
     pub disable_tail_call: bool,
     pub enable_funcref: bool,
-    pub features: String,
 }
 
 impl ParsedCodeGenOptions {
@@ -246,12 +248,49 @@ pub enum Linkage {
 
 #[derive(Debug, PartialEq, Eq, ValueEnum, Clone, Copy, Default)]
 pub enum VMContextMode {
-    /// use rdi/a0 as pointer register to vmctx struct
+    /// pass the address to vmctx struct as first parameter of functions
     #[default]
     FirstParam,
-    /// use fs/tp as pointer register to vmctx struct
+    /// use thread local pointer register as address to vmctx struct
+    /// 
+    /// On x86_64, the register is `fs`, the CPU need FSGSBASE feature to
+    /// write fs register on user mode. 
+    /// Intel Ivybridge (3rd gen Core-I series), Goldmont(Apollo Lake), AMD Steamroller, Zen and later support it.
+    /// 
+    /// It also need kernel support to allow this instruction, otherwise it will cause a #UD exception.
+    /// See https://www.kernel.org/doc/html/v6.10/arch/x86/x86_64/fsgs.html#fsgsbase-instructions-enablement
+    /// The upstream kernel suport it since 5.9, Linux 5.4 and 4.9 don't support it.
+    /// See https://github.com/gregkh/linux/commit/4da9f3302615f4191814f826054846bf843e24fa
+    /// 
+    /// See also https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/best-practices/guidance-enabling-fsgsbase.html
+    /// 
+    /// On AArch64, the register is `tpidr_el0`, EL0 Read/Write Software Thread ID Register
+    /// See https://developer.arm.com/documentation/ddi0595/2021-06/AArch64-Registers/TPIDR-EL0--EL0-Read-Write-Software-Thread-ID-Register
+    /// It should be supported on all AArch64 CPUs and kernels.
+    /// 
+    /// On Arm32, the register is `TPIDRURW`, User Read/Write Thread ID Register
+    /// See https://developer.arm.com/documentation/ddi0406/c/System-Level-Architecture/System-Control-Registers-in-a-VMSA-implementation/VMSA-System-control-registers-descriptions--in-register-order/TPIDRURW--User-Read-Write-Thread-ID-Register--VMSA?lang=en
+    /// It need ARMv6k and later CPU, but we don't have ARMv6k hardware to test it.
+    /// All ARMv7a CPU should support it.
+    /// 
+    /// This commit in Linux 3.11 is needed to support run it on Arm32 kernel
+    /// https://github.com/gregkh/linux/commit/a4780adeefd042482f624f5e0d577bf9cdcbb760
+    /// This commit in Linux 4.2 is needed to support run Arm32 code on AArch64 kernel
+    /// https://github.com/gregkh/linux/commit/d00a3810c16207d2541b7796a73cca5a24ea3742
+    /// 
+    /// On RISC-V, the register is `tp`, the thread pointer register, also known as x4 register
+    // LLVM Features
+    // X86: +fsgsbase
+    // Arm: +read-tp-tpidrurw
+    // GCC docs:-mtp=name Specify the access model for the thread local storage pointer. 
+    // The model ‘soft’ generates calls to __aeabi_read_tp. Other accepted models are ‘tpidrurw’,
+    // ‘tpidruro’ and ‘tpidrprw’ which fetch the thread pointer from the corresponding system register directly 
+    // (supported from the arm6k architecture and later). These system registers are accessed through the CP15 
+    // co-processor interface and the argument ‘cp15’ is also accepted as a convenience alias of ‘tpidruro’.
+    //  The argument ‘auto’ uses the best available method for the selected processor. The default setting is ‘auto’.
+    // 
     ThreadLocal,
-    /// use gs/gp as pointer register to vmctx struct
+    /// use global pointer register as address to vmctx struct
     GlobalPointer,
 }
 
@@ -428,7 +467,7 @@ impl CodeGenContext {
             if compile_opt.cpu.is_none() && compile_opt.target.is_none() {
                 utils::get_host_cpu_features()
             } else if arch == Architecture::X86_64 || arch == Architecture::X86_64_X32 {
-                format!("+x87,+cx8,+mmx,+fxsr,+cmov,+sse,+sse2,+64bit,+sahf,+popcnt,+crc32,+sse3,+sse4.1,+ssse3,+sse4.2,+cx16")
+                format!("+cx8,+fxsr,+cmov,+sse,+sse2,+64bit,+sahf,+popcnt,+crc32,+sse3,+sse4.1,+ssse3,+sse4.2,+cx16")
             } else {
                 String::new()
             }
@@ -479,6 +518,7 @@ impl CodeGenContext {
             };
         let opt = ParsedCodeGenOptions {
             arch,
+            features,
             force_linkage: codegen_opt.force_linkage,
             vmctx_mode: codegen_opt.vmctx_mode,
             memory_mode: codegen_opt.bound_check,
@@ -494,10 +534,16 @@ impl CodeGenContext {
             nan_canon_mode: codegen_opt.nan_canon_mode,
             disable_tail_call: codegen_opt.disable_tail_call,
             enable_funcref: codegen_opt.enable_funcref,
-            features
         };
         if opt.pointer_width == PointerWidth::Bit32 && opt.memory_mode == MemoryMode::Hardware {
             bail!("32bit CPU don't support hardware bround check")
+        }
+        if opt.vmctx_mode == VMContextMode::ThreadLocal
+            && !(opt.is_aarch64()
+                || opt.is_riscv()
+                || (opt.arch == Architecture::X86_64 && os == EnvOs::Linux))
+        {
+            bail!("Only x86_64 Linux, AArch64 Linux or RISC-V support thread local mode")
         }
         Ok(Self {
             opt_level: compile_opt.level,

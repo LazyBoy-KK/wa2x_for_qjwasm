@@ -13,7 +13,8 @@ pub(crate) use memory::MAX_MEM;
 pub(crate) use memory::PAGE_SIZE;
 pub use memory::*;
 
-#[derive(Default, Debug)]
+#[derive(Debug, educe::Educe)]
+#[educe(Default)]
 pub struct Config {
     #[cfg(any(feature = "jit", feature = "external_aot"))]
     pub(crate) enable_cache: bool,
@@ -29,6 +30,8 @@ pub struct Config {
     pub aot_compiler_args: Vec<String>,
     #[cfg(any(feature = "jit", feature = "external_aot"))]
     pub force_linkage: Option<ImportFuncLinkage>,
+    #[educe(Default(expression = 1024 * 128))]
+    pub stack_size: u32,
 }
 
 #[derive(Clone)]

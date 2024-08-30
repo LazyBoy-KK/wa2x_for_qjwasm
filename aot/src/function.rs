@@ -186,17 +186,24 @@ impl<'ctx> Display for BlockInstType<'ctx> {
     }
 }
 
+/// Used in br_table wasm instruction
 #[derive(PartialEq, Eq, Clone, Hash, Debug)]
 pub struct SwitchInst<'ctx> {
+    /// the llvm switch instruction
     pub(crate) inst: InstructionValue<'ctx>,
-    // u32::MAX means default
-    pub(crate) br_idx: u32,
+    /// None means default branch
+    pub(crate) br_idx: Option<u32>,
+    /// total number of branches + 1 (default branch)
     pub(crate) total: u32,
 }
 
+/// Used in br_if wasm instruction
 #[derive(PartialEq, Eq, Clone, Hash, Debug)]
 pub struct CondBranch<'ctx> {
+    /// the llvm conditional branch instruction
     pub(crate) inst: InstructionValue<'ctx>,
+    /// true: jump target
+    /// false: fallthrough target
     pub(crate) is_then: bool,
 }
 
@@ -274,7 +281,7 @@ impl<'ctx> FunctionContext<'ctx> {
     ) -> Result<&'a mut BlockFrameItem<'ctx>> {
         ensure!(
             (depth as usize) < self.block_stack.len(),
-            "depth out of bound"
+            "depth out of bound: {} of {:?}", depth, self.block_stack
         );
         let frame = self.block_stack[self.block_stack.len() - (depth as usize + 1)];
         self.frames.get_mut(frame).unwrap().as_block_mut()

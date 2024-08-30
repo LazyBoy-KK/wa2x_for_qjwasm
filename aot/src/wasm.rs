@@ -9,17 +9,19 @@ use color_eyre::{
 };
 use inkwell::context::Context as LLVMContext;
 use wasmparser::{
-    Encoding, FunctionBody, Operator, OperatorsReader, Parser, Payload, TableInit, TypeRef,
+    ConstExpr, Encoding, ExternalKind, FunctionBody, Operator, OperatorsReader, Parser, Payload,
+    RefType, TableInit, TypeRef, ValType,
 };
 
 use crate::{
     driver::{Linkage, ParsedCodeGenOptions},
-    AOTData, AOTElem, ModuleContext, VMContextMode,
+    AOTData, AOTElem, AOTGlobal, AOTTable, ModuleContext,
 };
 
 pub struct CoreWasmContext<'wasm> {
     llvm: ModuleContext<'wasm>,
     encoding: Encoder<'wasm>,
+    check: PreCheckContext,
     functions: Vec<FunctionBody<'wasm>>,
     func_count: u32,
     global_count: u32,
@@ -72,6 +74,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
         Self {
             llvm: ModuleContext::new(llvm_ctx, opt, module_name),
             encoding: Encoder::default(),
+            check: PreCheckContext::new(),
             functions: vec![],
             func_count: 0,
             global_count: 0,
@@ -165,6 +168,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
                         }
                         TypeRef::Table(table) => {
                             self.llvm.create_import_table(&table)?;
+                            self.check.tables_growable.insert(self.table_count);
                             self.table_count += 1;
                             wasm_encoder::EntityType::Table(table.try_into().unwrap())
                         }
@@ -225,6 +229,10 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 for global in globals {
                     let global = global?;
                     self.llvm.create_global(&global)?;
+                    if global.ty.content_type == ValType::FUNCREF {
+                        self.check
+                            .visit_global_const_expr(global.init_expr.clone())?;
+                    }
                     self.global_count += 1;
                     self.encoding
                         .globals
@@ -236,6 +244,9 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 for export in exports {
                     let export = export?;
                     self.llvm.setup_export(&export)?;
+                    if export.kind == ExternalKind::Table {
+                        self.check.tables_growable.insert(export.index);
+                    }
                     self.encoding
                         .exports
                         .export(export.name, export.kind.into(), export.index);
@@ -286,7 +297,12 @@ impl<'wasm> CoreWasmContext<'wasm> {
                                 wasmparser::ElementItems::Expressions(ty, exprs) => {
                                     encoding_exprs = vec![];
                                     for e in exprs {
-                                        encoding_exprs.push(e?.try_into()?)
+                                        let e = e?;
+                                        self.check.visit_elem_const_expr(
+                                            e.clone(),
+                                            &self.llvm.vmctx.globals,
+                                        )?;
+                                        encoding_exprs.push(e.try_into()?)
                                     }
                                     len = encoding_exprs.len() as u32;
                                     wasm_encoder::Elements::Expressions(
@@ -368,31 +384,36 @@ impl<'wasm> CoreWasmContext<'wasm> {
     }
 
     fn compile(&mut self) -> Result<()> {
+        for func in &self.functions {
+            let ops = func.get_operators_reader()?;
+            self.check.visit_operator(ops.clone())?;
+        }
+        self.check.fill_table(&self.llvm.vmctx.tables);
+        if self.check.need_ref_func {
+            bail!("ref.func is not supported, pass --enable-funcref to enable it");
+        }
         self.llvm.finish_vmctx_setup()?;
-        // TODO: currently array call trampline will be generated only if vmctx mode is first param
-        if self.llvm.vmctx.cgopt.vmctx_mode == VMContextMode::FirstParam {
-            let mut have_wtoa = vec![false; self.llvm.types.len()];
-            for (i, fty) in self.llvm.types.iter().enumerate() {
-                // wasm to array trampoline will be generated for all type
-                // host can get export function and non export function from table
-                self.llvm.create_array_to_wasm_trampoline(i, fty)?;
+        let mut have_wtoa = vec![false; self.llvm.types.len()];
+        for (i, fty) in self.llvm.types.iter().enumerate() {
+            // wasm to array trampoline will be generated for all type
+            // host can get export function and non export function from table
+            self.llvm.create_array_to_wasm_trampoline(i, fty)?;
+        }
+        for impfunc in self.llvm.vmctx.import_funcs.iter() {
+            if impfunc.linkage == Linkage::FuncRef {
+                // wasm to array trampoline will be generated if a type is used in import function
+                // host can set function value for func table, but array call don't work because
+                // js api don't declare the wasm type for js function
+                have_wtoa[impfunc.ty_index.get()] = true;
             }
-            for impfunc in self.llvm.vmctx.import_funcs.iter() {
-                if impfunc.linkage == Linkage::FuncRef {
-                    // wasm to array trampoline will be generated if a type is used in import function
-                    // host can set function value for func table, but array call don't work because
-                    // js api don't declare the wasm type for js function
-                    have_wtoa[impfunc.ty_index.get()] = true;
-                }
-            }
-            for (idx, (have, ty)) in have_wtoa
-                .into_iter()
-                .zip(self.llvm.types.iter())
-                .enumerate()
-            {
-                if have {
-                    self.llvm.create_wasm_to_array_trampoline(idx, ty)?;
-                }
+        }
+        for (idx, (have, ty)) in have_wtoa
+            .into_iter()
+            .zip(self.llvm.types.iter())
+            .enumerate()
+        {
+            if have {
+                self.llvm.create_wasm_to_array_trampoline(idx, ty)?;
             }
         }
         self.llvm.compile_init_function()?;
@@ -419,10 +440,11 @@ impl<'wasm> CoreWasmContext<'wasm> {
     }
 }
 
+#[derive(Debug, Default)]
 pub struct PreCheckContext {
     /// have ref.func or table.get
     need_ref_func: bool,
-    /// have table.grow $t
+    /// have table.grow $t or import or export
     tables_growable: HashSet<u32>,
     /// have table.get
     tables_get: HashSet<u32>,
@@ -432,12 +454,44 @@ pub struct PreCheckContext {
 
 impl PreCheckContext {
     pub fn new() -> Self {
-        Self {
-            need_ref_func: false,
-            tables_growable: HashSet::new(),
-            tables_get: HashSet::new(),
-            funcs: HashSet::new(),
+        Self::default()
+    }
+
+    pub fn visit_global_const_expr<'wasm>(&mut self, expr: ConstExpr<'wasm>) -> Result<()> {
+        let mut ops = expr.get_operators_reader();
+        while !ops.eof() {
+            let op = ops.read()?;
+            match op {
+                Operator::RefFunc { function_index } => {
+                    self.need_ref_func = true;
+                    self.funcs.insert(function_index);
+                }
+                _ => {}
+            }
         }
+        Ok(())
+    }
+
+    pub fn visit_elem_const_expr<'wasm>(
+        &mut self,
+        expr: ConstExpr<'wasm>,
+        global: &[AOTGlobal],
+    ) -> Result<()> {
+        let mut ops = expr.get_operators_reader();
+        while !ops.eof() {
+            let op = ops.read()?;
+            match op {
+                Operator::GlobalGet { global_index } => {
+                    if let AOTGlobal::Defined(global) = &global[global_index as usize] {
+                        if global.ty.as_reference_type() == Some(RefType::FUNCREF) {
+                            self.need_ref_func = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     pub fn visit_operator(&mut self, mut ops: OperatorsReader) -> Result<()> {
@@ -445,11 +499,9 @@ impl PreCheckContext {
             let op = ops.read()?;
             match op {
                 Operator::TableGet { table } => {
-                    self.need_ref_func = true;
                     self.tables_get.insert(table);
                 }
                 Operator::TableAtomicGet { table_index, .. } => {
-                    self.need_ref_func = true;
                     self.tables_get.insert(table_index);
                 }
                 Operator::TableGrow { table } => {
@@ -463,5 +515,20 @@ impl PreCheckContext {
             }
         }
         Ok(())
+    }
+
+    pub fn fill_table(&mut self, table: &[AOTTable]) {
+        let mut to_remove = vec![];
+        for t in &self.tables_get {
+            if table[*t as usize].ty != RefType::FUNCREF {
+                to_remove.push(*t);
+            }
+        }
+        for t in to_remove {
+            self.tables_get.remove(&t);
+        }
+        if !self.tables_get.is_empty() {
+            self.need_ref_func = true;
+        }
     }
 }

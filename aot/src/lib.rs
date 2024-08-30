@@ -676,6 +676,7 @@ impl<'ctx> ModuleContext<'ctx> {
         self.vmctx.tables.push(AOTTable {
             index: VmctxOffset::undef(),
             len_ptr: VmctxOffset::undef(),
+            // TODO: set indirect to false when possible
             indirect: resizable,
             initial: table.ty.initial.try_into().unwrap(),
             ty: table.ty.element_type,
@@ -705,7 +706,6 @@ impl<'ctx> ModuleContext<'ctx> {
                     index < self.vmctx.tables.len(),
                     "export table index out of bound"
                 );
-                // TODO: table.grow check
                 self.vmctx.tables[index].indirect = true;
             }
             _ => bail!("Tag is not supported"),
@@ -2899,10 +2899,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                     br.inst.set_metadata(branch_weights, kind_id).unwrap();
                 }
                 BrInst::Switch(switch) => {
-                    let idx = if switch.br_idx == u32::MAX {
-                        1
-                    } else {
-                        switch.br_idx + 2
+                    let idx = match switch.br_idx {
+                        None => 1,
+                        Some(idx) => idx + 2,
                     };
                     if let Some(meta) = switch.inst.get_metadata(kind_id) {
                         let mut node_value = meta.get_node_values();
@@ -2946,9 +2945,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                     .builder
                     .build_phi(self.map_wasm_type(result[i]), &name)?;
                 match &mut self.get_block_frame_mut(0)?.inst {
-                    BlockInstType::Block {
-                        results: result, ..
-                    } => result.push(phi),
+                    BlockInstType::Block { results: result } => result.push(phi),
                     _ => unreachable!(),
                 }
             }
@@ -3092,7 +3089,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                 inst,
                 is_then: false,
             }));
-        self.get_block_frame_mut(relative_depth + 1)?
+        self.get_block_frame_mut(relative_depth)?
             .br_inst
             .push(BrInst::Branch(CondBranch {
                 inst,
@@ -3120,7 +3117,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                 .br_inst
                 .push(BrInst::Switch(SwitchInst {
                     inst,
-                    br_idx: idx as u32,
+                    br_idx: Some(idx as u32),
                     total: (cases.len() + 1) as u32,
                 }));
         }
@@ -3128,7 +3125,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
             .br_inst
             .push(BrInst::Switch(SwitchInst {
                 inst,
-                br_idx: u32::MAX,
+                br_idx: None,
                 total: (cases.len() + 1) as u32,
             }));
         self.current_mut().enter_unreachable_state();
@@ -5875,6 +5872,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // wasm 2.0 reference_types
     // TODO: ref.func
     fn visit_ref_func(&mut self, function_index: u32) -> Self::Output {
+        if !self.vmctx.cgopt.enable_funcref {
+            bail!("ref.func is not supported, pass --enable-funcref to enable it");
+        }
         if (function_index as usize) < self.vmctx.import_funcs.len() {
             let import_func = self.vmctx.import_funcs[function_index as usize].clone();
             if import_func.linkage == Linkage::FuncRef {}
@@ -6075,6 +6075,9 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                 .build_int_z_extend(index, self.ctx.i64_type(), "table.get.index64")?;
         let table_ty = self.vmctx.tables[table as usize].ty;
         let val = if table_ty == RefType::FUNCREF {
+            if !self.vmctx.cgopt.enable_funcref {
+                bail!("table.get for funcref table is not supported, pass --enable-funcref to enable it");
+            }
             let table_item_ptr = unsafe {
                 self.builder
                     .build_gep(self.vmctx.funcref, table_ptr, &[index], "table.get.ptr")?

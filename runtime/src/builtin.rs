@@ -54,6 +54,7 @@ impl Display for TrapEnum {
             TrapEnum::IndirectCallToNull => f.write_str("uninitialized element"),
             TrapEnum::BadSignature => f.write_str("indirect call type mismatch"),
             TrapEnum::UnreachableCodeReached => f.write_str("unreachable"),
+            TrapEnum::StackOverflow => f.write_str("call stack exhausted"),
             TrapEnum::HeapMisaligned => f.write_str("unaligned atomic"),
             TrapEnum::IntegerOverflow => f.write_str("integer overflow"),
             TrapEnum::IntegerDivisionByZero => f.write_str("integer divide by zero"),
@@ -61,7 +62,6 @@ impl Display for TrapEnum {
             TrapEnum::AtomicWaitNonSharedMemory => {
                 f.write_str("atomic wait on non-shared memory, expected shared memory")
             }
-            _ => panic!("unknown trap: {self:?}"),
         }
     }
 }
@@ -74,6 +74,7 @@ impl From<TrapCode> for TrapEnum {
             3 => TrapEnum::IndirectCallToNull,
             4 => TrapEnum::BadSignature,
             5 => TrapEnum::UnreachableCodeReached,
+            6 => TrapEnum::StackOverflow,
             7 => TrapEnum::HeapMisaligned,
             8 => TrapEnum::IntegerOverflow,
             9 => TrapEnum::IntegerDivisionByZero,

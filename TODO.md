@@ -2,7 +2,7 @@
 
 ## pass ratio of testsuite
 
-total pass tatio: 54200/54238 = 99.9%
+total pass tatio: 54224/54260 = 99.93%
 
 | item                                  | pass | total | status                    |
 | ------------------------------------- | ---- | ----- | ------------------------- |
@@ -11,7 +11,7 @@ total pass tatio: 54200/54238 = 99.9%
 | atomic.wast                           | 314  | 314   | pass                      |
 | atomic_wait_notify.wast               | 21   | 21    | pass                      |
 | binary-leb128.wast                    | 91   | 91    | pass                      |
-| binary.wast                           | 112  | 112   | pass                      |
+| binary.wast                           | 134  | 134   | pass                      |
 | block.wast                            | 223  | 223   | pass                      |
 | br.wast                               | 97   | 97    | pass                      |
 | br_if.wast                            | 118  | 118   | pass                      |
@@ -105,16 +105,16 @@ total pass tatio: 54200/54238 = 99.9%
 | simd_boolean.wast                     | 277  | 277   | pass                      |
 | simd_const.wast                       | 757  | 757   | pass                      |
 | simd_conversions.wast                 | 282  | 282   | pass                      |
+| simd_f32x4.wast                       | 790  | 790   | pass                      |
 | simd_f32x4_arith.wast                 | 1822 | 1822  | pass                      |
 | simd_f32x4_cmp.wast                   | 2607 | 2607  | pass                      |
 | simd_f32x4_pmin_pmax.wast             | 3887 | 3887  | pass                      |
 | simd_f32x4_rounding.wast              | 201  | 201   | pass                      |
-| simd_f32x4.wast                       | 790  | 790   | pass                      |
+| simd_f64x2.wast                       | 803  | 803   | pass                      |
 | simd_f64x2_arith.wast                 | 1825 | 1825  | pass                      |
 | simd_f64x2_cmp.wast                   | 2685 | 2685  | pass                      |
 | simd_f64x2_pmin_pmax.wast             | 3887 | 3887  | pass                      |
 | simd_f64x2_rounding.wast              | 201  | 201   | pass                      |
-| simd_f64x2.wast                       | 803  | 803   | pass                      |
 | simd_i16x8_arith.wast                 | 194  | 194   | pass                      |
 | simd_i16x8_arith2.wast                | 172  | 172   | pass                      |
 | simd_i16x8_cmp.wast                   | 465  | 465   | pass                      |
@@ -141,20 +141,20 @@ total pass tatio: 54200/54238 = 99.9%
 | simd_int_to_int_extend.wast           | 253  | 253   | pass                      |
 | simd_lane.wast                        | 475  | 475   | pass                      |
 | simd_linking.wast                     | 3    | 3     | pass                      |
-| simd_load_extend.wast                 | 104  | 104   | pass                      |
-| simd_load_splat.wast                  | 126  | 126   | pass                      |
-| simd_load_zero.wast                   | 39   | 39    | pass                      |
 | simd_load.wast                        | 39   | 39    | pass                      |
-| simd_load8_lane.wast                  | 52   | 52    | pass                      |
 | simd_load16_lane.wast                 | 36   | 36    | pass                      |
 | simd_load32_lane.wast                 | 24   | 24    | pass                      |
 | simd_load64_lane.wast                 | 16   | 16    | pass                      |
+| simd_load8_lane.wast                  | 52   | 52    | pass                      |
+| simd_load_extend.wast                 | 104  | 104   | pass                      |
+| simd_load_splat.wast                  | 126  | 126   | pass                      |
+| simd_load_zero.wast                   | 39   | 39    | pass                      |
 | simd_splat.wast                       | 185  | 185   | pass                      |
 | simd_store.wast                       | 28   | 28    | pass                      |
-| simd_store8_lane.wast                 | 52   | 52    | pass                      |
 | simd_store16_lane.wast                | 36   | 36    | pass                      |
 | simd_store32_lane.wast                | 24   | 24    | pass                      |
 | simd_store64_lane.wast                | 16   | 16    | pass                      |
+| simd_store8_lane.wast                 | 52   | 52    | pass                      |
 
 ## issue found by testsuite
 
@@ -212,7 +212,70 @@ total pass tatio: 54200/54238 = 99.9%
 (assert_return (invoke "call_imported_elem") (i32.const 42))
 ```
 
-* elem.wast
+Need --enable-funcref to use Ref as value
+
+new VMFuncRef layout:
+
+```rust
+pub struct VMFuncRef {
+    /// wasm function: Pointer to native aot code
+    /// native call host function: native function/trampoline
+    /// array call host function: w2a trampoline
+    pub native_call: *const c_void,
+    /// Pointer to VMContext/VMArrayCallContext/VMNativeCallContext
+    pub vmctx: *mut VMContext,
+    /// type index for this function.
+    /// use u32::MAX as invalid value
+    /// index is from caller's module
+    pub type_index: u32,
+    /// Offset of stable address to vmctx?
+    pub offset: u32
+    /// Pointer to caller's VMContext
+    pub caller: *mut VMContext,
+}
+```
+
+* externref in global: full support without issue
+  * import mutable -> u64
+  * import immutable -> u64
+  * mutable -> u64
+  * immutable ref.null -> const 0
+  * immutable global.get -> u64
+
+* funcref in global
+  * import mutable funcref -> pointer
+  * import immutable funcref -> pointer
+  * mutable funcref -> pointer
+  * immutable ref.null -> const null
+  * immutable ref.func -> pointer
+  * immutable global.get -> pointer
+
+* externref in elem: no support at all
+  * ref.null -> null pointer
+  * global.get -> immutable import externref
+
+* funcref in elem
+  * MVP: function index -> import function/defined function
+  * ref.null -> null pointer
+  * ref.func -> import function/defined function
+  * global.get -> immutable import funcref
+
+* pop funcref from stack
+  * ~~ref.is_null~~
+  * table.fill
+  * table.set
+  * table.grow
+  * ref.as_non_null
+  * br_on_null
+  * br_on_non_null
+
+* push funcref to stack
+  * ~~ref.null~~
+  * ref.func
+  * table.get
+  * ref.as_non_null
+
+* elem.wast: 
 * ref_func.wast: not implement
 * table_get.wast: need stable address 
 * table_grow.wast: indirect table is broken after grow
@@ -225,12 +288,14 @@ Those functions will stack overflow
 
 ```wasm
 (module
-(func $runaway (export "runaway") (call $runaway))
-(func $mutual-runaway1 (export "mutual-runaway") (call $mutual-runaway2))
+(type $proc (func))
+(table funcref (elem $runaway2 $mutual-runaway3 $mutual-runaway4))
+(func $runaway1 (export "runaway1") (call $runaway1))
+(func $mutual-runaway1 (export "mutual-runaway1") (call $mutual-runaway2))
 (func $mutual-runaway2 (call $mutual-runaway1))
-(func $runaway (export "runaway") (call_indirect (type $proc) (i32.const 16)))
-(func $mutual-runaway1 (export "mutual-runaway") (call_indirect (type $proc) (i32.const 18)))
-(func $mutual-runaway2 (call_indirect (type $proc) (i32.const 17)))
+(func $runaway2 (export "runaway2") (call_indirect (type $proc) (i32.const 0)))
+(func $mutual-runaway3 (export "mutual-runaway2") (call_indirect (type $proc) (i32.const 2)))
+(func $mutual-runaway4 (call_indirect (type $proc) (i32.const 1)))
 )
 ```
 
@@ -286,13 +351,30 @@ Iterations/Sec   : 26627.612835
 Iterations       : 400000
 ```
 
-### unwind is broken on aarch64-apple-darwin
+### unwind from signal frame is broken on x86_64-unknown-linux-musl with LLVM-libunwind if SA_ONSTACK is enabled
 
-fatal runtime error: failed to initiate panic, error 5
+rsp register is not restored from ucontext
+
+### unwind from signal frame is broken on aarch64-apple-darwin
+
+the signal frame don't have eh_frame info
 
 ### sjlj is broken on aarch64-apple-darwin
 
 __builtin_setjmp is not supported for the current target
+
+# Standardized features in WASM 3.0 release
+
+Those features are standardized in recent Wasm WG meeting (2024-07-10)
+
+* tail call (not implemented)
+* extended constant expressions (need test)
+* typed function references (not implemented)
+* GC (not implemented)
+* multiple memories (not implemented)
+* relaxed SIMD (not implemented)
+* custom annotation (parser only?)
+* branch hinting (not implemented)
 
 # wasm runtime
 
