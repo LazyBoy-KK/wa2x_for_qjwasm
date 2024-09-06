@@ -389,6 +389,7 @@ impl InstanceInner {
                             native_call: addr,
                             vmctx: self.vmctx(),
                             type_index: import_func.type_index,
+                            offset: import_func.offset,
                             caller: self.vmctx(),
                         }
                     }
@@ -405,6 +406,7 @@ impl InstanceInner {
                 native_call: func.addr.as_ptr(),
                 vmctx: self.vmctx(),
                 type_index: func.type_index,
+                offset: 0, // FIXME: load from maps
                 caller: self.vmctx(),
             }
         }
@@ -1373,6 +1375,9 @@ pub struct VMFuncRef {
     /// use u32::MAX as invalid value
     /// index is from caller's module
     pub type_index: u32,
+    /// ABI: u32
+    /// Offset of this funcref in caller's vmctx
+    pub offset: u32,
     // ABI: pointer
     /// Pointer to caller's VMContext
     pub caller: *mut VMContext,
@@ -1402,6 +1407,7 @@ impl VMFuncRef {
             native_call: null(),
             vmctx: null_mut(),
             type_index: u32::MAX,
+            offset: 0,
             caller: null_mut(),
         }
     }

@@ -29,6 +29,7 @@ impl WastInterpreter {
             "--enable-volatile-load".into(),
             "--disable-tail-call".into(),
             "--enable-funcref".into(),
+            "--disable-native-init".into(),
         ];
         config.force_linkage = Some(runtime::ImportFuncLinkage::FuncRef);
         let engine = Engine::new(config)?;

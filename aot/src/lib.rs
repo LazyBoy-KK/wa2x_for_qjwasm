@@ -6,7 +6,7 @@
 #![feature(once_cell_try)]
 #![feature(iterator_try_collect)]
 
-use std::cell::OnceCell;
+use std::{cell::OnceCell, collections::HashMap};
 
 pub use color_eyre::eyre::Report as Error;
 use color_eyre::eyre::{anyhow, bail, ensure, ContextCompat, Result};
@@ -47,9 +47,9 @@ use inkwell::{
 pub use llvm_sys;
 use module::*;
 use wasmparser::{
-    BlockType, BrTable, DataKind, ElementKind, Export, ExternalKind, FuncType, Global, GlobalType,
-    HeapType, Ieee32, Ieee64, LocalsReader, MemArg, MemoryType, Operator, OperatorsReader,
-    Ordering, RefType, Table, TableType, ValType, VisitOperator,
+    BlockType, BrTable, DataKind, ElementKind, Export, ExternalKind, FuncType,
+    Global, GlobalType, HeapType, Ieee32, Ieee64, LocalsReader, MemArg, MemoryType, Operator,
+    OperatorsReader, Ordering, RefType, Table, TableType, ValType, VisitOperator,
 };
 
 #[derive(Debug, Default)]
@@ -115,6 +115,8 @@ struct VMContext<'ctx> {
     import_funcs: Vec<ImportFunc<'ctx>>,
     start_func: Option<u32>,
     tables: Vec<AOTTable>,
+    /// Map func.ref index to (table index, item index)
+    funcref_maps: HashMap<u32, (u32, u32)>,
     elems: Vec<AOTElem<'ctx>>,
     datas: Vec<AOTData<'ctx>>,
     datas_count: u32,
@@ -131,8 +133,6 @@ struct VMContext<'ctx> {
 impl<'ctx> VMContext<'ctx> {
     fn new(ctx: &'ctx LLVMContext, cgopt: ParsedCodeGenOptions) -> Self {
         let ptr_ty = ctx.ptr_type(AddressSpace::default());
-        // TODO: set unwind flag?
-        // TODO: set align flag?
         let array_call_trampoline_ty = ctx
             .void_type()
             .fn_type(&[ptr_ty.into(), ptr_ty.into()], false);
@@ -142,6 +142,7 @@ impl<'ctx> VMContext<'ctx> {
             import_funcs: vec![],
             start_func: None,
             tables: vec![],
+            funcref_maps: HashMap::new(),
             elems: vec![],
             datas: vec![],
             datas_count: 0,
@@ -290,11 +291,7 @@ impl<'ctx> ModuleContext<'ctx> {
             self.vmctx.array_call_trampoline_ty,
             Some(inkwell::module::Linkage::External),
         );
-        utils::set_dso_local(func, true);
-        let probe_stack = self
-            .ctx
-            .create_string_attribute("probe-stack", "inline-asm");
-        func.add_attribute(AttributeLoc::Function, probe_stack);
+        self.apply_function_attrs(func);
 
         let block = self.ctx.append_basic_block(func, "entry");
         self.builder.position_at_end(block);
@@ -403,11 +400,7 @@ impl<'ctx> ModuleContext<'ctx> {
             func_ty,
             Some(inkwell::module::Linkage::External),
         );
-        utils::set_dso_local(func, true);
-        let probe_stack = self
-            .ctx
-            .create_string_attribute("probe-stack", "inline-asm");
-        func.add_attribute(AttributeLoc::Function, probe_stack);
+        self.apply_function_attrs(func);
 
         let block = self.ctx.append_basic_block(func, "entry");
         self.builder.position_at_end(block);
@@ -548,13 +541,11 @@ impl<'ctx> ModuleContext<'ctx> {
             )
         } else {
             // function body is created in finish_vmctx_setup
-            let ptr = self.module.add_function(
+            self.module.add_function(
                 &format!("wa2x.{}.{}.plt", module, name),
                 llvm_ty,
                 Some(inkwell::module::Linkage::External),
-            );
-            utils::set_dso_local(ptr, true);
-            ptr
+            )
         };
         self.vmctx.import_funcs.push(ImportFunc {
             ty,
@@ -656,9 +647,12 @@ impl<'ctx> ModuleContext<'ctx> {
         self.vmctx.tables.push(AOTTable {
             index: VmctxOffset::undef(),
             len_ptr: VmctxOffset::undef(),
+            import: true,
             indirect: true,
             initial: table.initial.try_into().unwrap(),
+            maximum: table.maximum.map(|x| x.try_into().unwrap()),
             ty: table.element_type,
+            immutable: false,
         });
         Ok(())
     }
@@ -666,20 +660,21 @@ impl<'ctx> ModuleContext<'ctx> {
     pub(crate) fn create_table(&mut self, table: &Table) -> Result<()> {
         ensure!(
             self.vmctx.ty.is_opaque(),
-            "can't change global after setup vmctx"
+            "can't change table after setup vmctx"
         );
         ensure!(
             matches!(table.ty.element_type, RefType::FUNCREF | RefType::EXTERNREF),
-            "only funcref is supported"
+            "only funcref/externref is supported"
         );
-        let resizable = table.ty.maximum != Some(table.ty.initial);
         self.vmctx.tables.push(AOTTable {
             index: VmctxOffset::undef(),
             len_ptr: VmctxOffset::undef(),
-            // TODO: set indirect to false when possible
-            indirect: resizable,
+            import: false,
+            indirect: false,
             initial: table.ty.initial.try_into().unwrap(),
+            maximum: table.ty.maximum.map(|x| x.try_into().unwrap()),
             ty: table.ty.element_type,
+            immutable: true,
         });
         Ok(())
     }
@@ -736,7 +731,13 @@ impl<'ctx> ModuleContext<'ctx> {
 
         // keep sync with VMFuncRef
         self.vmctx.funcref.set_body(
-            &[ptr_ty.into(), ptr_ty.into(), i32_ty.into(), ptr_ty.into()],
+            &[
+                ptr_ty.into(),
+                ptr_ty.into(),
+                i32_ty.into(),
+                i32_ty.into(),
+                ptr_ty.into(),
+            ],
             false,
         );
         // keep sync with VMArrayCallContext
@@ -819,7 +820,47 @@ impl<'ctx> ModuleContext<'ctx> {
         Ok(())
     }
 
+    fn apply_function_attrs(&self, func: FunctionValue) {
+        utils::set_dso_local(func, true);
+        if self.vmctx.cgopt.is_aarch64() || self.vmctx.cgopt.is_x86() {
+            let probe_stack = self
+                .ctx
+                .create_string_attribute("probe-stack", "inline-asm");
+            func.add_attribute(AttributeLoc::Function, probe_stack);
+        }
+        if !self.vmctx.cgopt.enable_fastfp {
+            let strictfp = Attribute::get_named_enum_kind_id("strictfp");
+            let strictfp = self.ctx.create_enum_attribute(strictfp, 0);
+            func.add_attribute(AttributeLoc::Function, strictfp);
+        }
+        if self.vmctx.cgopt.disable_tail_call {
+            let probe_stack = self
+                .ctx
+                .create_string_attribute("disable-tail-calls", "true");
+            func.add_attribute(AttributeLoc::Function, probe_stack);
+        }
+        if let Some(count) = self.vmctx.cgopt.patchable_function_entry {
+            let probe_stack = self
+                .ctx
+                .create_string_attribute("patchable-function-entry", &count.to_string());
+            func.add_attribute(AttributeLoc::Function, probe_stack);
+        }
+        if let Some(count) = self.vmctx.cgopt.patchable_function_prefix {
+            let probe_stack = self
+                .ctx
+                .create_string_attribute("patchable-function-prefix", &count.to_string());
+            func.add_attribute(AttributeLoc::Function, probe_stack);
+        }
+        if self.vmctx.cgopt.enable_xray {
+            let xray = self
+                .ctx
+                .create_string_attribute("function-instrument", "xray-always");
+            func.add_attribute(AttributeLoc::Function, xray);
+        }
+    }
+
     fn create_import_func_plt(&self, impfunc: &ImportFunc<'ctx>, idx: usize) -> Result<()> {
+        self.apply_function_attrs(impfunc.ptr);
         let basic_block = self.ctx.append_basic_block(impfunc.ptr, "entry");
         self.builder.position_at_end(basic_block);
 
@@ -872,6 +913,7 @@ impl<'ctx> ModuleContext<'ctx> {
     }
 
     fn create_import_funcref_plt(&self, impfunc: &ImportFunc<'ctx>, idx: usize) -> Result<()> {
+        self.apply_function_attrs(impfunc.ptr);
         let basic_block = self.ctx.append_basic_block(impfunc.ptr, "entry");
         self.builder.position_at_end(basic_block);
 
@@ -1044,22 +1086,7 @@ impl<'ctx> ModuleContext<'ctx> {
             func_ty,
             Some(inkwell::module::Linkage::External),
         );
-        utils::set_dso_local(ptr, true);
-        if !self.vmctx.cgopt.enable_fastfp {
-            let strictfp = Attribute::get_named_enum_kind_id("strictfp");
-            let strictfp = self.ctx.create_enum_attribute(strictfp, 0);
-            ptr.add_attribute(AttributeLoc::Function, strictfp);
-        }
-        let probe_stack = self
-            .ctx
-            .create_string_attribute("probe-stack", "inline-asm");
-        ptr.add_attribute(AttributeLoc::Function, probe_stack);
-        if self.vmctx.cgopt.disable_tail_call {
-            let probe_stack = self
-                .ctx
-                .create_string_attribute("disable-tail-calls", "true");
-            ptr.add_attribute(AttributeLoc::Function, probe_stack);
-        }
+        self.apply_function_attrs(ptr);
         let block = self.ctx.append_basic_block(ptr, "entry");
         let return_block = self.ctx.append_basic_block(ptr, "return");
         self.builder.position_at_end(return_block);
@@ -1194,22 +1221,7 @@ impl<'ctx> ModuleContext<'ctx> {
         let ptr =
             self.module
                 .add_function("__wa2x_init", ty, Some(inkwell::module::Linkage::External));
-        utils::set_dso_local(ptr, true);
-        if !self.vmctx.cgopt.enable_fastfp {
-            let strictfp = Attribute::get_named_enum_kind_id("strictfp");
-            let strictfp = self.ctx.create_enum_attribute(strictfp, 0);
-            ptr.add_attribute(AttributeLoc::Function, strictfp);
-        }
-        let probe_stack = self
-            .ctx
-            .create_string_attribute("probe-stack", "inline-asm");
-        ptr.add_attribute(AttributeLoc::Function, probe_stack);
-        if self.vmctx.cgopt.disable_tail_call {
-            let probe_stack = self
-                .ctx
-                .create_string_attribute("disable-tail-calls", "true");
-            ptr.add_attribute(AttributeLoc::Function, probe_stack);
-        }
+        self.apply_function_attrs(ptr);
         let block = self.ctx.append_basic_block(ptr, "entry");
         self.builder.position_at_end(block);
         let func_ctx = FunctionContext::new(block, block, vec![], FuncType::new([], []), ptr);
@@ -1290,7 +1302,7 @@ impl<'ctx> ModuleContext<'ctx> {
                     data_index as u32,
                     *memory_index,
                     offset_expr.clone(),
-                    data.len,
+                    data.data.len(),
                 ))
             }
         }
@@ -6092,6 +6104,38 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
                 .builder
                 .build_load(self.ptr_ty(), func_ptr, "table.get.native_call")?
                 .into_pointer_value();
+            let table_item_ptr = if self.vmctx.tables[table as usize].immutable {
+                table_item_ptr
+            } else {
+                let caller_ptr = self.builder.build_struct_gep(
+                    self.vmctx.funcref,
+                    table_item_ptr,
+                    VMFUNCREF_CALLER,
+                    "table.get.caller.ptr",
+                )?;
+                let offset_ptr = self.builder.build_struct_gep(
+                    self.vmctx.funcref,
+                    table_item_ptr,
+                    VMFUNCREF_OFFSET,
+                    "table.get.offset.ptr",
+                )?;
+                let caller = self
+                    .builder
+                    .build_load(self.ptr_ty(), func_ptr, "table.get.caller")?
+                    .into_pointer_value();
+                let offset = self
+                    .builder
+                    .build_load(self.ctx.i32_type(), func_ptr, "table.get.native_call")?
+                    .into_int_value();
+                unsafe {
+                    self.builder.build_gep(
+                        self.ctx.i8_type(),
+                        caller,
+                        &[offset],
+                        "stable_address",
+                    )?
+                }
+            };
             let null = self.ctx.ptr_type(AddressSpace::default()).const_null();
             let func_is_null = self.builder.build_int_compare(
                 IntPredicate::EQ,
@@ -6230,7 +6274,11 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
     // wasm 2.0 reference_types
     fn visit_table_grow(&mut self, table: u32) -> Self::Output {
         if !self.vmctx.tables[table as usize].indirect {
-            log::warn!("call table.grow on non-indirect table");
+            if !self.vmctx.cgopt.enable_funcref {
+                bail!("table.grow is not supported, pass --enable-funcref to enable it");
+            } else {
+                log::warn!("call table.grow on non-indirect table");
+            }
         }
         let size = self.frame_pop().context("table.grow")?.get_i32()?;
         let init = self.frame_pop().context("table.grow")?.get_ref()?;
@@ -6377,7 +6425,7 @@ impl<'ctx> VisitOperator<'ctx> for ModuleContext<'ctx> {
         let addr = self.get_memory_ptr(&memarg, 4, "memory.atomic.notify.addr", true)?;
         if self.vmctx.cgopt.memory_mode == MemoryMode::Hardware {
             // do hardware bound check
-            // FIXME: without this, the outofbound will happend in atomic_wait, then unwind will deallocate the memory
+            // without this, the outofbound will happend in atomic_wait, then unwind will deallocate the memory
             let _ = self
                 .builder
                 .build_load(self.ctx.i32_type(), addr, "dummy_load")?;

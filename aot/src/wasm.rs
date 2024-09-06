@@ -1,7 +1,7 @@
 // Copyright (C) 2023-2024 韩朴宇.  All rights reserved.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use color_eyre::{
     eyre::{bail, ensure},
@@ -33,36 +33,11 @@ struct Encoder<'wasm> {
     types: wasm_encoder::TypeSection,
     imports: wasm_encoder::ImportSection,
     functions: wasm_encoder::FunctionSection,
-    tables: wasm_encoder::TableSection,
     memories: wasm_encoder::MemorySection,
     globals: wasm_encoder::GlobalSection,
     exports: wasm_encoder::ExportSection,
     start: Option<wasm_encoder::StartSection>,
-    elements: wasm_encoder::ElementSection,
-    datas: wasm_encoder::DataSection,
     customs: Vec<wasm_encoder::CustomSection<'wasm>>,
-}
-
-impl<'wasm> Encoder<'wasm> {
-    fn finish(self) -> Vec<u8> {
-        let mut module = wasm_encoder::Module::new();
-        module.section(&self.types);
-        module.section(&self.imports);
-        module.section(&self.functions);
-        module.section(&self.tables);
-        module.section(&self.memories);
-        module.section(&self.globals);
-        module.section(&self.exports);
-        if let Some(start) = self.start {
-            module.section(&start);
-        }
-        module.section(&self.elements);
-        module.section(&self.datas);
-        for custom in self.customs {
-            module.section(&custom);
-        }
-        module.finish()
-    }
 }
 
 impl<'wasm> CoreWasmContext<'wasm> {
@@ -202,8 +177,6 @@ impl<'wasm> CoreWasmContext<'wasm> {
 
                         // encoding_tables
                         // .table_with_init(table.ty.try_into().unwrap(), &constexpr.try_into()?);
-                    } else {
-                        self.encoding.tables.table(table.ty.try_into().unwrap());
                     }
                 }
                 log::debug!("Table section parsed");
@@ -263,58 +236,25 @@ impl<'wasm> CoreWasmContext<'wasm> {
             Payload::ElementSection(elems) => {
                 for elem in elems {
                     let elem = elem?;
-                    let encoding_const_expr: wasm_encoder::ConstExpr;
-                    let encoding_funcs: Vec<u32>;
-                    let mut encoding_exprs: Vec<wasm_encoder::ConstExpr>;
-                    let len;
-                    self.encoding
-                        .elements
-                        .segment(wasm_encoder::ElementSegment {
-                            mode: match elem.kind.clone() {
-                                wasmparser::ElementKind::Active {
-                                    table_index,
-                                    offset_expr,
-                                } => {
-                                    encoding_const_expr = offset_expr.try_into()?;
-                                    wasm_encoder::ElementMode::Active {
-                                        table: table_index,
-                                        offset: &encoding_const_expr,
-                                    }
-                                }
-                                wasmparser::ElementKind::Declared => {
-                                    wasm_encoder::ElementMode::Declared
-                                }
-                                wasmparser::ElementKind::Passive => {
-                                    wasm_encoder::ElementMode::Passive
-                                }
-                            },
-                            elements: match elem.items {
-                                wasmparser::ElementItems::Functions(funcs) => {
-                                    encoding_funcs = funcs.into_iter().try_collect()?;
-                                    len = encoding_funcs.len() as u32;
-                                    wasm_encoder::Elements::Functions(&encoding_funcs)
-                                }
-                                wasmparser::ElementItems::Expressions(ty, exprs) => {
-                                    encoding_exprs = vec![];
-                                    for e in exprs {
-                                        let e = e?;
-                                        self.check.visit_elem_const_expr(
-                                            e.clone(),
-                                            &self.llvm.vmctx.globals,
-                                        )?;
-                                        encoding_exprs.push(e.try_into()?)
-                                    }
-                                    len = encoding_exprs.len() as u32;
-                                    wasm_encoder::Elements::Expressions(
-                                        ty.try_into().unwrap(),
-                                        &encoding_exprs,
-                                    )
-                                }
-                            },
-                        });
+                    if let wasmparser::ElementItems::Expressions(ty, exprs) = &elem.items {
+                        for e in exprs.clone() {
+                            let e = e?;
+                            self.check.visit_elem_const_expr(
+                                e.clone(),
+                                &self.llvm.vmctx.globals,
+                                true,
+                            )?;
+                        }
+                    }
+                    let len = match &elem.items {
+                        wasmparser::ElementItems::Expressions(_, exprs) => exprs.count(),
+                        wasmparser::ElementItems::Functions(funcs) => funcs.count(),
+                    };
                     self.llvm.vmctx.elems.push(AOTElem {
                         kind: elem.kind,
                         len,
+                        items: elem.items,
+                        init: None,
                     });
                 }
                 log::debug!("Element section parsed");
@@ -333,25 +273,9 @@ impl<'wasm> CoreWasmContext<'wasm> {
                 for data in datas {
                     let data = data?;
                     self.llvm.vmctx.datas.push(AOTData {
-                        kind: data.kind.clone(),
-                        len: data.data.len() as u32,
-                    });
-                    let constexpr;
-                    self.encoding.datas.segment(wasm_encoder::DataSegment {
-                        mode: match data.kind {
-                            wasmparser::DataKind::Active {
-                                memory_index,
-                                offset_expr,
-                            } => {
-                                constexpr = offset_expr.try_into()?;
-                                wasm_encoder::DataSegmentMode::Active {
-                                    memory_index,
-                                    offset: &constexpr,
-                                }
-                            }
-                            wasmparser::DataKind::Passive => wasm_encoder::DataSegmentMode::Passive,
-                        },
-                        data: data.data.to_owned(),
+                        kind: data.kind,
+                        data: data.data,
+                        init: None,
                     });
                 }
                 log::debug!("DataSection parsed")
@@ -376,6 +300,7 @@ impl<'wasm> CoreWasmContext<'wasm> {
             }
             Payload::End(..) => {
                 log::info!("Parsing WebAssembly core module completed");
+                self.check()?;
                 self.compile()?;
             }
             p => todo!("unknown section: {:?}", p),
@@ -383,15 +308,70 @@ impl<'wasm> CoreWasmContext<'wasm> {
         Ok(())
     }
 
-    fn compile(&mut self) -> Result<()> {
+    fn check(&mut self) -> Result<()> {
+        if self.check.checked {
+            return Ok(());
+        }
         for func in &self.functions {
             let ops = func.get_operators_reader()?;
             self.check.visit_operator(ops.clone())?;
         }
         self.check.fill_table(&self.llvm.vmctx.tables);
-        if self.check.need_ref_func {
+        if self.check.need_ref_func && !self.llvm.vmctx.cgopt.enable_funcref {
             bail!("ref.func is not supported, pass --enable-funcref to enable it");
         }
+        if (self.check.need_ref_func
+            || !self.check.funcs.is_empty()
+            || !self.check.tables_get.is_empty())
+            && self.llvm.vmctx.cgopt.enable_funcref
+        {
+            log::warn!("funcref is WIP: {:?}", self.check)
+        }
+        for (idx, table) in self.llvm.vmctx.tables.iter_mut().enumerate() {
+            // import or export in module
+            if table.indirect {
+                continue;
+            }
+            // handle table.grow
+            if self.check.tables_growable.contains(&(idx as u32)) {
+                log::warn!("table.grow is broken in runtime side");
+                if table.maximum == Some(table.initial) {
+                    log::warn!("this table has initial size: {} and maximum size: {}, but table.grow is used, table.grow can't do anything", table.initial, table.maximum.unwrap());
+                } else {
+                    // it's indirect now
+                    table.indirect = true;
+                    table.immutable = false;
+                }
+            } else {
+                // not import or export, don't have table.grow
+                // we can safely set maximum to initial size to make it direct
+                if table.maximum.is_none() {
+                    table.maximum = Some(table.initial);
+                } else {
+                    log::warn!("this table has maximum size: {}, but table.grow is not used, rewrite to initial size {}", table.maximum.unwrap(), table.initial);
+                    table.maximum = Some(table.initial);
+                }
+            }
+            // handle table.set
+            if self.check.tables_set.contains(&(idx as u32)) {
+                table.immutable = false;
+            }
+            if self.check.tables_init.contains_key(&(idx as u32)) {
+                let elem_index = self.check.tables_init[&(idx as u32)];
+                let elem = &self.llvm.vmctx.elems[elem_index as usize];
+                if let wasmparser::ElementKind::Active { .. } = elem.kind {
+                    table.immutable = false;
+                }
+            }
+            if !table.immutable {
+                // TODO: func maps???
+            }
+        }
+        self.check.checked = true;
+        Ok(())
+    }
+
+    fn compile(&mut self) -> Result<()> {
         self.llvm.finish_vmctx_setup()?;
         let mut have_wtoa = vec![false; self.llvm.types.len()];
         for (i, fty) in self.llvm.types.iter().enumerate() {
@@ -433,21 +413,109 @@ impl<'wasm> CoreWasmContext<'wasm> {
         Ok(())
     }
 
-    pub fn finish(self) -> (inkwell::module::Module<'wasm>, Vec<u8>) {
-        let module = self.llvm.module;
-        let encoded = self.encoding.finish();
-        (module, encoded)
+    pub fn finish(self) -> Result<(inkwell::module::Module<'wasm>, Vec<u8>)> {
+        let mut module = wasm_encoder::Module::new();
+        module.section(&self.encoding.types);
+        module.section(&self.encoding.imports);
+        module.section(&self.encoding.functions);
+        let mut tables = wasm_encoder::TableSection::new();
+        for table in &self.llvm.vmctx.tables {
+            if !table.import {
+                tables.table(table.ty().try_into()?);
+            }
+        }
+        module.section(&tables);
+        module.section(&self.encoding.memories);
+        module.section(&self.encoding.globals);
+        module.section(&self.encoding.exports);
+        if let Some(start) = self.encoding.start {
+            module.section(&start);
+        }
+        if self.llvm.vmctx.cgopt.disable_native_init {
+            let mut elems = wasm_encoder::ElementSection::new();
+            for elem in &self.llvm.vmctx.elems {
+                let encoding_const_expr: wasm_encoder::ConstExpr;
+                let encoding_funcs: Vec<u32>;
+                let mut encoding_exprs: Vec<wasm_encoder::ConstExpr>;
+                elems.segment(wasm_encoder::ElementSegment {
+                    mode: match elem.kind.clone() {
+                        wasmparser::ElementKind::Active {
+                            table_index,
+                            offset_expr,
+                        } => {
+                            encoding_const_expr = offset_expr.try_into()?;
+                            wasm_encoder::ElementMode::Active {
+                                table: table_index,
+                                offset: &encoding_const_expr,
+                            }
+                        }
+                        wasmparser::ElementKind::Declared => wasm_encoder::ElementMode::Declared,
+                        wasmparser::ElementKind::Passive => wasm_encoder::ElementMode::Passive,
+                    },
+                    elements: match &elem.items {
+                        wasmparser::ElementItems::Functions(funcs) => {
+                            encoding_funcs = funcs.clone().into_iter().try_collect()?;
+                            wasm_encoder::Elements::Functions(&encoding_funcs)
+                        }
+                        wasmparser::ElementItems::Expressions(ty, exprs) => {
+                            encoding_exprs = vec![];
+                            for e in exprs.clone() {
+                                encoding_exprs.push(e?.try_into()?)
+                            }
+                            wasm_encoder::Elements::Expressions(
+                                ty.clone().try_into()?,
+                                &encoding_exprs,
+                            )
+                        }
+                    },
+                });
+            }
+            module.section(&elems);
+            let mut datas = wasm_encoder::DataSection::new();
+            for data in &self.llvm.vmctx.datas {
+                let constexpr;
+                datas.segment(wasm_encoder::DataSegment {
+                    mode: match data.kind.clone() {
+                        wasmparser::DataKind::Active {
+                            memory_index,
+                            offset_expr,
+                        } => {
+                            constexpr = offset_expr.try_into()?;
+                            wasm_encoder::DataSegmentMode::Active {
+                                memory_index,
+                                offset: &constexpr,
+                            }
+                        }
+                        wasmparser::DataKind::Passive => wasm_encoder::DataSegmentMode::Passive,
+                    },
+                    data: data.data.to_owned(),
+                });
+            }
+            module.section(&datas);
+        }
+        for custom in self.encoding.customs {
+            module.section(&custom);
+        }
+        Ok((self.llvm.module, module.finish()))
     }
 }
 
 #[derive(Debug, Default)]
 pub struct PreCheckContext {
+    /// check is finished
+    checked: bool,
     /// have ref.func or table.get
     need_ref_func: bool,
-    /// have table.grow $t or import or export
+    /// have table.grow
+    /// if the table has indirect: false, set to true
     tables_growable: HashSet<u32>,
     /// have table.get
     tables_get: HashSet<u32>,
+    /// have table.{copy, fill, set}
+    tables_set: HashSet<u32>,
+    /// have table.init
+    /// map table index to elem index
+    tables_init: HashMap<u32, u32>,
     /// need stable address
     funcs: HashSet<u32>,
 }
@@ -476,6 +544,7 @@ impl PreCheckContext {
         &mut self,
         expr: ConstExpr<'wasm>,
         global: &[AOTGlobal],
+        immutable: bool,
     ) -> Result<()> {
         let mut ops = expr.get_operators_reader();
         while !ops.eof() {
@@ -486,6 +555,12 @@ impl PreCheckContext {
                         if global.ty.as_reference_type() == Some(RefType::FUNCREF) {
                             self.need_ref_func = true;
                         }
+                    }
+                }
+                Operator::RefFunc { function_index } => {
+                    if !immutable {
+                        self.need_ref_func = true;
+                        self.funcs.insert(function_index);
                     }
                 }
                 _ => {}
@@ -506,6 +581,23 @@ impl PreCheckContext {
                 }
                 Operator::TableGrow { table } => {
                     self.tables_growable.insert(table);
+                }
+                Operator::TableInit { elem_index, table } => {
+                    self.tables_init.insert(table, elem_index);
+                }
+                Operator::TableCopy {
+                    dst_table,
+                    src_table,
+                } => {
+                    self.tables_set.insert(dst_table);
+                }
+                Operator::TableFill { table } | Operator::TableSet { table } => {
+                    self.tables_set.insert(table);
+                }
+                Operator::TableAtomicSet { table_index, .. }
+                | Operator::TableAtomicRmwXchg { table_index, .. }
+                | Operator::TableAtomicRmwCmpxchg { table_index, .. } => {
+                    self.tables_set.insert(table_index);
                 }
                 Operator::RefFunc { function_index } => {
                     self.need_ref_func = true;

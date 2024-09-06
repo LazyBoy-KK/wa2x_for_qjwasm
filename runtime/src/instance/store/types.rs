@@ -813,6 +813,7 @@ impl Instance {
                                 native_call: native_call.as_ptr(),
                                 vmctx: inst.vmctx(),
                                 type_index: import_ty.type_index,
+                                offset: import_ty.offset,
                                 caller: inst.vmctx(),
                             }
                         }
@@ -846,6 +847,7 @@ impl Instance {
                                 native_call: trampoline.as_ptr(),
                                 vmctx,
                                 type_index: import_ty.type_index,
+                                offset: import_ty.offset,
                                 caller: inst.vmctx(),
                             };
                             let new_func = Func::from_raw(store, StoredFuncRef::Wasm(funcref));

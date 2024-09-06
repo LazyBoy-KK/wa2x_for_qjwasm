@@ -97,10 +97,26 @@ pub struct CodeGenOptions {
     /// Disable tail call optimization
     #[arg(long)]
     pub disable_tail_call: bool,
+    /// Generate the number of NOPs before the function entry
+    /// only supported on i386/x86-64/aarch64{,be}/loongarch{32,64}/riscv{32,64}/ppc{,64}-linux targets as of LLVM 19.
+    /// On i386/x86-64, it specifies the bytes of NOPs. On other RISC architectures, it specifies the number of NOPs.
+    #[arg(long)]
+    pub patchable_function_entry: Option<u8>,
+    /// Generate the number of NOPs after the function entry
+    /// only supported on i386/x86-64/aarch64{,be}/loongarch{32,64}/riscv{32,64}/ppc{,64}-linux targets as of LLVM 19.
+    /// On i386/x86-64, it specifies the bytes of NOPs. On other RISC architectures, it specifies the number of NOPs.
+    #[arg(long)]
+    pub patchable_function_prefix: Option<u8>,
+    /// Enable LLVM XRay instrumentation support
+    #[arg(long)]
+    pub enable_xray: bool,
     /// enable reference types support
     /// include ref.func, table.get
     #[arg(long)]
     pub enable_funcref: bool,
+    /// disable native memory.init and table.init
+    #[arg(long)]
+    pub disable_native_init: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -123,7 +139,11 @@ pub struct ParsedCodeGenOptions {
     pub enable_volatile_load: bool,
     pub nan_canon_mode: NanCanonMode,
     pub disable_tail_call: bool,
+    pub patchable_function_entry: Option<u8>,
+    pub patchable_function_prefix: Option<u8>,
+    pub enable_xray: bool,
     pub enable_funcref: bool,
+    pub disable_native_init: bool,
 }
 
 impl ParsedCodeGenOptions {
@@ -149,6 +169,17 @@ impl ParsedCodeGenOptions {
         )
     }
 
+    pub fn has_minmax_intrinsic(&self, is_f32: bool) -> bool {
+        let rv_feature = if is_f32 { "f" } else { "d" };
+        matches!(
+            self.arch,
+            Architecture::Aarch64
+                | Architecture::X86_64
+                | Architecture::Arm
+                | Architecture::PowerPc64
+        ) || self.is_riscv() && self.has_feature(rv_feature)
+    }
+
     pub fn has_feature(&self, feature: &str) -> bool {
         let feature = format!("+{feature}");
         self.features.contains(&feature)
@@ -171,7 +202,11 @@ impl From<ParsedCodeGenOptions> for CodeGenOptions {
             enable_volatile_load: value.enable_volatile_load,
             nan_canon_mode: value.nan_canon_mode,
             disable_tail_call: value.disable_tail_call,
+            patchable_function_entry: value.patchable_function_entry,
+            patchable_function_prefix: value.patchable_function_prefix,
+            enable_xray: value.enable_xray,
             enable_funcref: value.enable_funcref,
+            disable_native_init: value.disable_native_init,
         }
     }
 }
@@ -252,43 +287,43 @@ pub enum VMContextMode {
     #[default]
     FirstParam,
     /// use thread local pointer register as address to vmctx struct
-    /// 
+    ///
     /// On x86_64, the register is `fs`, the CPU need FSGSBASE feature to
-    /// write fs register on user mode. 
+    /// write fs register on user mode.
     /// Intel Ivybridge (3rd gen Core-I series), Goldmont(Apollo Lake), AMD Steamroller, Zen and later support it.
-    /// 
+    ///
     /// It also need kernel support to allow this instruction, otherwise it will cause a #UD exception.
     /// See https://www.kernel.org/doc/html/v6.10/arch/x86/x86_64/fsgs.html#fsgsbase-instructions-enablement
     /// The upstream kernel suport it since 5.9, Linux 5.4 and 4.9 don't support it.
     /// See https://github.com/gregkh/linux/commit/4da9f3302615f4191814f826054846bf843e24fa
-    /// 
+    ///
     /// See also https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/best-practices/guidance-enabling-fsgsbase.html
-    /// 
+    ///
     /// On AArch64, the register is `tpidr_el0`, EL0 Read/Write Software Thread ID Register
     /// See https://developer.arm.com/documentation/ddi0595/2021-06/AArch64-Registers/TPIDR-EL0--EL0-Read-Write-Software-Thread-ID-Register
     /// It should be supported on all AArch64 CPUs and kernels.
-    /// 
+    ///
     /// On Arm32, the register is `TPIDRURW`, User Read/Write Thread ID Register
     /// See https://developer.arm.com/documentation/ddi0406/c/System-Level-Architecture/System-Control-Registers-in-a-VMSA-implementation/VMSA-System-control-registers-descriptions--in-register-order/TPIDRURW--User-Read-Write-Thread-ID-Register--VMSA?lang=en
     /// It need ARMv6k and later CPU, but we don't have ARMv6k hardware to test it.
     /// All ARMv7a CPU should support it.
-    /// 
+    ///
     /// This commit in Linux 3.11 is needed to support run it on Arm32 kernel
     /// https://github.com/gregkh/linux/commit/a4780adeefd042482f624f5e0d577bf9cdcbb760
     /// This commit in Linux 4.2 is needed to support run Arm32 code on AArch64 kernel
     /// https://github.com/gregkh/linux/commit/d00a3810c16207d2541b7796a73cca5a24ea3742
-    /// 
+    ///
     /// On RISC-V, the register is `tp`, the thread pointer register, also known as x4 register
     // LLVM Features
     // X86: +fsgsbase
     // Arm: +read-tp-tpidrurw
-    // GCC docs:-mtp=name Specify the access model for the thread local storage pointer. 
+    // GCC docs:-mtp=name Specify the access model for the thread local storage pointer.
     // The model ‘soft’ generates calls to __aeabi_read_tp. Other accepted models are ‘tpidrurw’,
-    // ‘tpidruro’ and ‘tpidrprw’ which fetch the thread pointer from the corresponding system register directly 
-    // (supported from the arm6k architecture and later). These system registers are accessed through the CP15 
+    // ‘tpidruro’ and ‘tpidrprw’ which fetch the thread pointer from the corresponding system register directly
+    // (supported from the arm6k architecture and later). These system registers are accessed through the CP15
     // co-processor interface and the argument ‘cp15’ is also accepted as a convenience alias of ‘tpidruro’.
     //  The argument ‘auto’ uses the best available method for the selected processor. The default setting is ‘auto’.
-    // 
+    //
     ThreadLocal,
     /// use global pointer register as address to vmctx struct
     GlobalPointer,
@@ -458,7 +493,7 @@ impl CodeGenContext {
             Architecture::Aarch64
         } else if triple_string.starts_with("arm") || triple_string.starts_with("thumb") {
             Architecture::Arm
-        } else if triple_string.starts_with("i386") {
+        } else if triple_string.starts_with("i") && triple_string.contains("86") {
             Architecture::I386
         } else {
             todo!("Unknown triple: {}", triple) // mips, power, sparc
@@ -516,6 +551,17 @@ impl CodeGenContext {
             } else {
                 PointerWidth::Bit64
             };
+        let force_linkage = if codegen_opt.enable_funcref {
+            if !codegen_opt
+                .force_linkage
+                .is_none_or(|l| l == Linkage::FuncRef)
+            {
+                bail!("enable_funcref must use FuncRef linkage")
+            }
+            Some(Linkage::FuncRef)
+        } else {
+            codegen_opt.force_linkage
+        };
         let opt = ParsedCodeGenOptions {
             arch,
             features,
@@ -533,7 +579,11 @@ impl CodeGenContext {
             enable_volatile_load,
             nan_canon_mode: codegen_opt.nan_canon_mode,
             disable_tail_call: codegen_opt.disable_tail_call,
+            patchable_function_entry: codegen_opt.patchable_function_entry,
+            patchable_function_prefix: codegen_opt.patchable_function_prefix,
+            enable_xray: codegen_opt.enable_xray,
             enable_funcref: codegen_opt.enable_funcref,
+            disable_native_init: codegen_opt.disable_native_init,
         };
         if opt.pointer_width == PointerWidth::Bit32 && opt.memory_mode == MemoryMode::Hardware {
             bail!("32bit CPU don't support hardware bround check")
@@ -544,6 +594,11 @@ impl CodeGenContext {
                 || (opt.arch == Architecture::X86_64 && os == EnvOs::Linux))
         {
             bail!("Only x86_64 Linux, AArch64 Linux or RISC-V support thread local mode")
+        }
+        if opt.enable_xray
+            && (opt.patchable_function_entry.is_some() || opt.patchable_function_prefix.is_some())
+        {
+            bail!("XRay and patchable function is imcompatible")
         }
         Ok(Self {
             opt_level: compile_opt.level,
@@ -586,8 +641,7 @@ impl CodeGenContext {
         } else if wasmparser::Parser::is_core_wasm(buf) {
             let mut ctx = CoreWasmContext::new(llvm_ctx, opt, module_name);
             ctx.parse_core_wasm_bytes(buf)?;
-            let (module, metadata) = ctx.finish();
-            Ok((module, metadata))
+            ctx.finish()
         } else {
             bail!("Unknown input file");
         }

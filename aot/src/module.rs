@@ -7,7 +7,7 @@ use indexmap::IndexSet;
 use inkwell::{
     context::Context as LLVMContext, types::VectorType, values::FunctionValue, AddressSpace,
 };
-use wasmparser::{ConstExpr, DataKind, ElementKind, FuncType, RefType, ValType, V128};
+use wasmparser::{ConstExpr, DataKind, ElementItems, ElementKind, FuncType, RefType, ValType, V128};
 
 use crate::{
     driver::Linkage,
@@ -17,7 +17,8 @@ use crate::{
 pub(crate) const VMFUNCREF_NATIVE_CALL: u32 = 0;
 pub(crate) const VMFUNCREF_VMCTX: u32 = 1;
 pub(crate) const VMFUNCREF_TYPE_INDEX: u32 = 2;
-pub(crate) const VMFUNCREF_CALLER: u32 = 3;
+pub(crate) const VMFUNCREF_OFFSET: u32 = 2;
+pub(crate) const VMFUNCREF_CALLER: u32 = 4;
 pub(crate) const VMARRAY_CALL_CONTEXT_TRAMPOLINE: u32 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -47,10 +48,6 @@ impl TypeIndex {
 
     pub fn get(&self) -> usize {
         self.0 as _
-    }
-
-    pub fn undef() -> Self {
-        Self(u32::MAX)
     }
 
     pub fn new(index: u32) -> Self {
@@ -249,22 +246,45 @@ pub struct AOTTable {
     /// index of pointer to length in vmctx struct
     /// only when indirect
     pub(crate) len_ptr: VmctxOffset,
+    /// this table is import
+    pub(crate) import: bool,
     /// indirect: table is accessed via indirect pointer
-    /// when initial != maximum or is import or export
+    /// indirect is true when table is import or export,
+    /// and if funcref is enabled, when initial != maximum
     /// true: index is pointer to {ptr,ptr,ptr}
     /// false: index is [{ptr,ptr,ptr} x i32]
     pub(crate) indirect: bool,
     /// initial size of this table
     /// maximum of this table if !indirect
     pub(crate) initial: u32,
+    /// maximum size of this table
+    pub maximum: Option<u32>,
     /// type of value
     pub(super) ty: RefType,
+    /// whether or not the table is mutable
+    /// indirect table is not immutable.
+    /// immutable table is not allowed to grow and set
+    pub(crate) immutable: bool,
+}
+
+impl AOTTable {
+    pub fn ty(&self) -> wasmparser::TableType {
+        wasmparser::TableType {
+            element_type: self.ty,
+            initial: self.initial as _,
+            maximum: self.maximum.map(|x| x as _),
+            table64: false,
+            shared: false,
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct AOTElem<'wasm> {
     pub(crate) kind: ElementKind<'wasm>,
     pub(crate) len: u32,
+    pub(crate) items: ElementItems<'wasm>,
+    pub(crate) init: Option<FunctionValue<'wasm>>,
 }
 
 impl Debug for AOTElem<'_> {
@@ -281,7 +301,8 @@ impl Debug for AOTElem<'_> {
 #[derive(Clone)]
 pub struct AOTData<'wasm> {
     pub(crate) kind: DataKind<'wasm>,
-    pub(crate) len: u32,
+    pub(crate) data: &'wasm [u8],
+    pub(crate) init: Option<FunctionValue<'wasm>>,
 }
 
 impl Debug for AOTData<'_> {
