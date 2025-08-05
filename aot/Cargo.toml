@@ -49,7 +49,7 @@ features = ["std", "validate"]
 cc = "1.1"
 
 [features]
-default = ["wat", "prefer-dynamic", "target-all"]
+default = ["wat", "prefer-dynamic", "target-all", "disable-alltargets-init"]
 wat = ["dep:wat"]
 
 # how to link to libllvm
@@ -73,3 +73,4 @@ target-all = [
     "target-loongarch",
     "target-riscv",
 ]
+disable-alltargets-init = ["llvm-sys/disable-alltargets-init", "inkwell/disable-alltargets-init"]

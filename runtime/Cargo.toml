@@ -91,7 +91,7 @@ optional = true
 cc = "1.1"
 
 [features]
-default = ["std", "external_aot", "wat", "mmap", "wasi", "libloading", "threads"]
+default = ["std", "mmap", "wasi", "libloading", "threads", "quickjs-wasm", "validate"]
 
 # parse wat
 wat = ["dep:wat", "wasm-llvm?/wat"]
@@ -139,6 +139,8 @@ softmmu = []
 softmmu_32bit_pte = []
 softmmu_64bit_pte = []
 
+quickjs-wasm = []
+
 prefer-dynamic = ["wasm-llvm?/prefer-dynamic"]
 force-dynamic = ["wasm-llvm?/force-dynamic"]
 prefer-static = ["wasm-llvm?/prefer-static"]
@@ -155,3 +157,4 @@ target-all = [
     "target-aarch64",
     "target-riscv",
 ]
+disable-alltargets-init = ["wasm-llvm?/disable-alltargets-init"]

@@ -654,7 +654,10 @@ pub enum Val {
     F64(f64),
     V128(V128),
     FuncRef(Option<NonNull<VMFuncRef>>),
+	#[cfg(not(feature = "quickjs-wasm"))]
     ExternRef(Option<ExternRef>),
+	#[cfg(feature = "quickjs-wasm")]
+	ExternRef(Option<CustomExternRef>),
 }
 
 #[derive(Debug, PartialEq, Clone, Copy, Default)]
@@ -690,7 +693,7 @@ macro_rules! val_enum_impl {
         #[inline]
         pub fn $get(&self) -> Option<$ty> {
             match self {
-                Val::$var(val) => Some(*val),
+                Val::$var(val) => Some(val.clone()),
                 _ => None
             }
         }
@@ -708,6 +711,7 @@ macro_rules! val_enum_impl {
 }
 
 impl Val {
+	#[cfg(not(feature = "quickjs-wasm"))]
     val_enum_impl! {
         val,
         {I32, i32, i32, unwrap_i32, get_i32_unchecked},
@@ -717,6 +721,18 @@ impl Val {
         {V128, V128, v128, unwrap_v128, get_v128_unchecked},
         {FuncRef, Option<NonNull<VMFuncRef>>, funcref, unwrap_func, get_func_unchecked},
         {ExternRef, Option<ExternRef>, externref, unwrap_externref, get_externref_unchecked}
+    }
+
+	#[cfg(feature = "quickjs-wasm")]
+    val_enum_impl! {
+        val,
+        {I32, i32, i32, unwrap_i32, get_i32_unchecked},
+        {I64, i64, i64, unwrap_i64, get_i64_unchecked},
+        {F32, f32, f32, unwrap_f32, get_f32_unchecked},
+        {F64, f64, f64, unwrap_f64, get_f64_unchecked},
+        {V128, V128, v128, unwrap_v128, get_v128_unchecked},
+        {FuncRef, Option<NonNull<VMFuncRef>>, funcref, unwrap_func, get_func_unchecked},
+        {ExternRef, Option<CustomExternRef>, externref, unwrap_externref, get_externref_unchecked}
     }
 
     pub fn zero(ty: ValType) -> Val {

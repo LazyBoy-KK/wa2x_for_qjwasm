@@ -27,6 +27,24 @@ fn test_externref_size() {
     assert!(core::mem::align_of::<ExternRef>() <= core::mem::align_of::<usize>());
 }
 
+#[cfg(feature = "quickjs-wasm")]
+#[derive(Debug, Clone, PartialEq, Copy)]
+#[repr(C)]
+pub struct CustomExternRef(NonZeroU64);
+
+#[cfg(feature = "quickjs-wasm")]
+impl CustomExternRef {
+	pub fn new(val: usize) -> Self {
+		unsafe {
+			Self(NonZeroU64::new(val as _).unwrap_unchecked())
+		}
+    }
+
+	pub fn data(&self) -> usize {
+		self.0.get() as _
+	}
+}
+
 #[derive(Debug, PartialEq, Clone, Copy)]
 #[repr(transparent)]
 pub struct VMExternRef(pub Option<NonZeroU64>);
@@ -53,6 +71,20 @@ impl From<Option<ExternRef>> for VMExternRef {
 impl From<VMExternRef> for Option<ExternRef> {
     fn from(val: VMExternRef) -> Self {
         val.0.map(|val| ExternRef(Stored::from_nonzero(val)))
+    }
+}
+
+#[cfg(feature = "quickjs-wasm")]
+impl From<Option<CustomExternRef>> for VMExternRef {
+	fn from(val: Option<CustomExternRef>) -> Self {
+		Self(val.map(|val| val.0))
+	}
+}
+
+#[cfg(feature = "quickjs-wasm")]
+impl From<VMExternRef> for Option<CustomExternRef> {
+	fn from(val: VMExternRef) -> Self {
+        val.0.map(|val| CustomExternRef(val))
     }
 }
 

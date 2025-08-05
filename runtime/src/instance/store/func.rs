@@ -109,12 +109,12 @@ impl Func {
                     }
                     match ty {
                         ValType::V128 => {
-                            let [low, high] = res.v128_into_raw();
+                            let [low, high] = res.clone().v128_into_raw();
                             *valraws.next().unwrap() = low;
                             *valraws.next().unwrap() = high;
                         }
                         _ => {
-                            *valraws.next().unwrap() = res.into_raw();
+                            *valraws.next().unwrap() = res.clone().into_raw();
                         }
                     }
                 }

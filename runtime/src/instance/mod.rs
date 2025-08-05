@@ -17,3 +17,5 @@ pub use store::{
     InstanceHandle, Linker, Memory, SharedMemory, Store, StoreContext, StoreContextMut, Table,
     VMExternRef,
 };
+#[cfg(feature = "quickjs-wasm")]
+pub use store::CustomExternRef;

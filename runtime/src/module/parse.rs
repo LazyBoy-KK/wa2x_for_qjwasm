@@ -3,6 +3,7 @@
 
 use alloc::sync::Arc;
 use core::{ffi::c_void, ptr::NonNull};
+use std::io::Write;
 #[cfg(feature = "std")]
 use std::{ffi::OsStr, path::Path};
 
@@ -281,6 +282,24 @@ impl Module {
         wasmparser::validate(binary).context(BinarySnafu)?;
         Ok(())
     }
+
+	#[cfg(all(not(feature = "validate"), feature = "external_aot"))]
+	pub fn validate(engine: &Engine, binary: &[u8]) -> Result<()> {
+		let tmpdir = tempfile::tempdir_in(&engine.config().cache).context(IOSnafu)?;
+        let wasm_path = tmpdir.path().join("module.wasm");
+        std::fs::write(&wasm_path, binary).context(IOSnafu)?;
+		let config = engine.config();
+		let mut cmd = std::process::Command::new(&config.aot_compiler);
+		cmd.arg("--validate-only").arg(wasm_path);
+		let output = cmd.output().context(IOSnafu)?;
+		ensure!(
+            output.status.success(),
+            AOTSnafu {
+                msg: String::from_utf8_lossy(&output.stderr)
+            }
+        );
+		Ok(())
+	}
 
     #[cfg(all(unix, feature = "libloading"))]
     pub(crate) fn load_library(path: impl AsRef<OsStr>) -> Result<AOTLibrary> {

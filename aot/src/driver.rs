@@ -14,11 +14,7 @@ use color_eyre::{
     Result,
 };
 use inkwell::{
-    attributes::{Attribute, AttributeLoc},
-    module::Module,
-    passes::PassBuilderOptions,
-    targets::{FileType, Target, TargetMachine, TargetTriple},
-    OptimizationLevel,
+    attributes::{Attribute, AttributeLoc}, module::Module, passes::PassBuilderOptions, targets::{FileType, Target, TargetMachine, TargetTriple}, OptimizationLevel
 };
 use object::Architecture;
 use tempfile::NamedTempFile;

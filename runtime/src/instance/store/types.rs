@@ -623,7 +623,7 @@ impl Table {
             Err(Box::new(Error::InvalidValue))
         } else {
             let [dst, src] = unsafe {
-                tables.get_many_unchecked_mut([dst_table.0.index(), src_table.0.index()])
+                tables.get_disjoint_unchecked_mut([dst_table.0.index(), src_table.0.index()])
             };
             VMTableInstance::copy(dst, dst_index, src, src_index, len)
         }
@@ -951,7 +951,7 @@ impl Instance {
                         VMGlobal::Const(g) => {
                             let g = VMGlobalInstance::new(
                                 GlobalType::new(g.val.ty(), false.into()),
-                                g.val,
+                                g.val.clone(),
                             )
                             .unwrap();
                             let id = Global::from_raw(store, g);

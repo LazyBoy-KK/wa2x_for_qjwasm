@@ -26,5 +26,7 @@ fn main() {
             )
         }
     }
-    cc::Build::new().file("c/sjlj.c").compile("wa2x_wrapper");
+    if var("CARGO_FEATURE_DISABLE_UNWIND").is_ok() {
+        cc::Build::new().file("c/sjlj.c").compile("wa2x_wrapper");
+    }
 }

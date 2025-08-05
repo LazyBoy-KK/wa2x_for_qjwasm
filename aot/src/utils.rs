@@ -7,6 +7,9 @@ use inkwell::{
     values::{AsValueRef, FunctionValue},
 };
 
+#[cfg(not(feature = "disable-alltargets-init"))]
+use inkwell::{targets::Target, targets::InitializationConfig};
+
 #[cfg(not(target_family = "wasm"))]
 pub fn get_default_target_triple() -> TargetTriple {
     TargetMachine::get_default_triple()

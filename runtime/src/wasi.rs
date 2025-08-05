@@ -2,9 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 use std::{
-    env,
-    prelude::rust_2021::*,
-    time::{Instant, SystemTime},
+    env, io::Write, prelude::rust_2021::*, time::{Instant, SystemTime}
 };
 
 use crate::{
@@ -39,7 +37,7 @@ impl WasiState {
     #[cfg(feature = "std")]
     pub fn new() -> Self {
         Self {
-            args: env::args().collect(),
+            args: env::args().skip(1).collect(),
             envs: env::vars().collect(),
             now: Instant::now(),
         }
@@ -142,6 +140,18 @@ pub unsafe extern "C-unwind" fn fd_close(_vmctx: *mut VMContext, fd: i32) -> i32
         todo!("Unsupported fd: {}", fd);
     }
     0i32
+}
+
+#[no_mangle]
+#[export_name = "wasi_snapshot_preview1.fd_prestat_get"]
+pub unsafe extern "C" fn fd_prestat_get(vmctx: *mut VMContext, _: i32, _: i32) -> i32 {
+    todo!()
+}
+
+#[no_mangle]
+#[export_name = "wasi_snapshot_preview1.fd_prestat_dir_name"]
+pub unsafe extern "C" fn fd_prestat_dir_name(vmctx: *mut VMContext, _: i32, _: i32, _: i32) -> i32 {
+    todo!()
 }
 
 #[no_mangle]
@@ -278,7 +288,11 @@ pub unsafe extern "C-unwind" fn fd_write(
                 let ptr: MemPtr<u8> = MemPtr::new(*ptr);
                 let bytes = std::slice::from_raw_parts_mut(mem.get(ptr), *len as _);
                 size += *len;
-                print!("{}", String::from_utf8_lossy(bytes))
+                if fd == 1 {
+                    std::io::stdout().write(bytes).unwrap();
+                } else {
+                    std::io::stderr().write(bytes).unwrap();
+                }
             }
             mem.get(rp).write(size);
         }

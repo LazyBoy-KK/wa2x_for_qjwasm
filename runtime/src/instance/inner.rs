@@ -256,7 +256,7 @@ impl InstanceInner {
         host_state.downcast_ref::<T>()
     }
 
-    fn vmctx_layout(offsets: &VMOffsets) -> Layout {
+    pub fn vmctx_layout(offsets: &VMOffsets) -> Layout {
         let size = size_of::<InstanceInner>()
             .checked_add(offsets.size.get())
             .unwrap();
@@ -1081,6 +1081,15 @@ impl VMMemoryInstance {
         self
     }
 
+	pub unsafe fn convert_ref_to_import(&self) -> VMRawMemoryInstance {
+        let mem = if let VMRawMemoryInstance::Defined(mem) = &self.raw {
+            mem.clone()
+        } else {
+            return self.raw.clone();
+        };
+        VMRawMemoryInstance::Import(mem)
+    }
+
     pub unsafe fn drop_manually(&mut self, engine: &Engine) {
         match &self.raw {
             VMRawMemoryInstance::Defined(mem) => {
@@ -1393,6 +1402,10 @@ impl VMFuncRef {
         };
         ptr.as_ref().unwrap()
     }
+
+	pub fn is_same_func(&self, funcref: &VMFuncRef) -> bool {
+		self.caller == funcref.caller && self.offset == funcref.offset
+	}
 
     pub fn type_check(&self, index: u32) -> Result<()> {
         if self.type_index != index {

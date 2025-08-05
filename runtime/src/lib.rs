@@ -29,7 +29,8 @@ pub use engine::{Config, Engine};
 pub use instance::*;
 pub use module::{
     ExportType, ExternType, GlobalType, ImportFuncLinkage, ImportType, MemoryType, Module,
-    Mutability, TableType, VMGlobal, Val, ValRaw, V128,
+    Mutability, TableType, VMGlobal, Val, ValRaw, V128, Metadata, CustomSection, InternalFunc,
+	DataItem, ExportItem, ImportItem, ElementItem
 };
 use snafu::prelude::*;
 pub use unwind::{catch_unwind, panic_any};

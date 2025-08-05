@@ -5,8 +5,9 @@
 
 use std::{ffi::c_void, mem::ManuallyDrop, path::Path, ptr::NonNull, sync::Arc};
 
+use alloc::{borrow::ToOwned, string::ToString};
 use wasm_llvm::{
-    inkwell::{self, passes::PassManager},
+    inkwell::{self, passes::{PassBuilderOptions, PassManager}},
     llvm_sys, CodeGenContext,
 };
 
@@ -90,9 +91,15 @@ impl Module {
         inkwell::execution_engine::ExecutionEngine::link_in_mc_jit();
         wasm_llvm::CodeGenContext::init();
         let llvm_ctx = inkwell::context::Context::create();
-        let mut opt = wasm_llvm::ParsedCodeGenOptions::default();
+        let mut opt = wasm_llvm::CodeGenOptions::default();
+        // let mut opt = wasm_llvm::ParsedCodeGenOptions::default();
         if let Some(linkage) = engine.config().force_linkage {
             opt.force_linkage = Some(linkage.into());
+        }
+        let mut compile_opt = wasm_llvm::CompileOptions::default();
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        {
+            compile_opt.features = Some(String::from("+fp-armv8,+lse,+neon"));
         }
         #[cfg(target_pointer_width = "32")]
         {
@@ -100,22 +107,25 @@ impl Module {
             opt.pointer_width = wasm_llvm::MemoryMode::SoftMMU;
         }
         let code_gen_ctx = wasm_llvm::CodeGenContext::new(
-            wasm_llvm::CompileOptions::default(),
+            compile_opt,
             opt.clone().into(),
         )?;
-        let opt = opt.into();
+        // let opt = opt.into();
         let (module, metadata) = wasm_llvm::CodeGenContext::parse_raw(
             unsafe { std::mem::transmute(&llvm_ctx) },
-            opt,
+            code_gen_ctx.opt.clone(),
             "jit_module".to_string(),
             binary.as_ref(),
         )?;
         if let Err(e) = module.verify() {
             return Err(wasm_llvm::Error::msg(e.to_string()));
         }
-        let pm = PassManager::create(());
-        code_gen_ctx.pm.populate_module_pass_manager(&pm);
-        pm.run_on(&module);
+        let options = PassBuilderOptions::create();
+        options.set_verify_each(true);
+        let passes = "default<O2>";
+        module
+            .run_passes(passes, &code_gen_ctx.tm, options)
+            .map_err(|e| wasm_llvm::Error::msg(e.to_string()))?;
         let execution_engine = module
             .create_jit_execution_engine(inkwell::OptimizationLevel::Default)
             .map_err(|e| wasm_llvm::Error::msg(e.to_string()));

@@ -14,6 +14,9 @@ use crate::{engine::Engine, instance::VMMemoryInstance, Error, Result};
 #[cfg(target_pointer_width = "64")]
 pub const MAX_MEM: NonZeroUsize = NonZeroUsize::new(8 * 1024 * 1024 * 1024).unwrap();
 
+#[cfg(target_pointer_width = "32")]
+pub const MAX_MEM: NonZeroUsize = NonZeroUsize::new(1 * 1024 * 1024 * 1024).unwrap();
+
 #[cfg(not(feature = "mmap"))]
 extern "C" {
     static mut __wa2x_memory_start: u8;
