@@ -20,28 +20,28 @@ version = "181.0"
 features = ["disable-alltargets-init"]
 
 [dependencies.inkwell]
-git = 'https://github.com/12101111/inkwell.git'
-branch = "new_module4"
+git = 'https://github.com/LazyBoy-KK/inkwell.git'
+branch = "quickjs-wasm"
 default-features = false
 features = ["llvm18-0", "disable-alltargets-init"]
 
 [dependencies.wat]
 # version = "1.215"
-git = 'https://github.com/12101111/wasm-tools.git'
-branch = "vendor"
+git = 'https://github.com/LazyBoy-KK/wasm-tools.git'
+branch = "quickjs-wasm"
 default-features = false
 optional = true
 
 [dependencies.wasm-encoder]
 # version = "0.215"
-git = 'https://github.com/12101111/wasm-tools.git'
-branch = "vendor"
+git = 'https://github.com/LazyBoy-KK/wasm-tools.git'
+branch = "quickjs-wasm"
 features = ["wasmparser"]
 
 [dependencies.wasmparser]
 # version = "0.215"
-git = 'https://github.com/12101111/wasm-tools.git'
-branch = "vendor"
+git = 'https://github.com/LazyBoy-KK/wasm-tools.git'
+branch = "quickjs-wasm"
 default-features = false
 features = ["std", "validate"]
 
