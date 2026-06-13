@@ -30,7 +30,7 @@ pub use instance::*;
 pub use module::{
     ExportType, ExternType, GlobalType, ImportFuncLinkage, ImportType, MemoryType, Module,
     Mutability, TableType, VMGlobal, Val, ValRaw, V128, Metadata, CustomSection, InternalFunc,
-	DataItem, ExportItem, ImportItem, ElementItem
+	DataItem, ExportItem, ImportItem, ElementItem, ImportFunc,
 };
 use snafu::prelude::*;
 pub use unwind::{catch_unwind, panic_any};
@@ -146,3 +146,5 @@ impl Error {
 }
 
 pub type Result<T> = core::result::Result<T, Box<Error>>;
+
+pub struct ProcExitCode(pub i32);

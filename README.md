@@ -98,3 +98,13 @@ $ cargo r -p testsuite -- ./tests/wasm-core/align.wast
 ```
 
 see result in TODO.md
+
+## build for lichee
+
+When building the runtime to lichee zero, all the compilation processes need to be completed within the lichee zero docker environment. AOT files also need to be compiled in this environment.
+
+To build the compiler in the lichee zero docker, you need to first build an LLVM 15 in this environment and link it to the wa2x wasm compiler.
+
+## trouble shooting
+
+If you can not run AOT files, try to build the wasm file with --disable-native-init
